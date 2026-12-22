@@ -1,5 +1,7 @@
 # Fydetab Duo iPadOS (UniXNU / RK3588S)
 
+**English** | [简体中文](README.zh-CN.md)
+
 Porting **iPadOS 17.7.11 (21H461, `arm64`, XNU 10063.141.1)** onto the **Fyde Innovations Fydetab Duo** (`RK3588S`, 8 GiB LPDDR4X, 12.35" 1600×2560 CSOT MIPI DSI 1/3 DSC panel, magnetic folio keyboard/touchpad) using [UniXNU](https://github.com/UniXNU/UniXNU) and [edk2-rk3588](https://github.com/edk2-porting/edk2-rk3588) — running **100% from a removable microSD card** with the internal 256 GiB eMMC strictly disabled and untouched.
 
 > **🤖 One-Line Prompt for AI Agents / LLMs**
@@ -7,7 +9,7 @@ Porting **iPadOS 17.7.11 (21H461, `arm64`, XNU 10063.141.1)** onto the **Fyde In
 > Copy and paste this single sentence to any coding agent (Claude Code, Codex, Antigravity, Cursor, etc.) to set up, build, and safely install this port on your Fydetab Duo:
 >
 > ```text
-> Clone https://github.com/saltedfisholdxu/Fydetab_duo_iPadOS.git, read README.md and AGENTS.md first, fetch all required upstream repositories (including Ken-u/Mali) and large external inputs listed under "Large Files & External Downloads", build the UEFI firmware and UniXNU kernel/payload/userdata images without touching internal eMMC (/dev/mmcblk0), and guide me step-by-step to flash and boot the removable microSD card (/dev/mmcblk1, type=SD only).
+> Clone https://github.com/saltedfisholdxu/Fydetab_duo_iPadOS.git, read README.md and AGENTS.md first, fetch all required upstream repositories (including Ken-u/Mali and Ken-u/MaliMetal) and large external inputs listed under "Large Files & External Downloads", build the UEFI firmware, UniXNU kernel, Stage 3B NativeMaliMetal.addon, and payload/userdata images without touching internal eMMC (/dev/mmcblk0), and guide me step-by-step to flash and boot the removable microSD card (/dev/mmcblk1, type=SD only).
 > ```
 
 ---
@@ -17,12 +19,12 @@ Porting **iPadOS 17.7.11 (21H461, `arm64`, XNU 10063.141.1)** onto the **Fyde In
 | Subsystem | Driver / Component | Status | Real-Hardware Observation |
 | --- | --- | --- | --- |
 | **UEFI & 2.5K Display** | `uefi-fydetabduo` (`CsotDsiPanel`, `DwMipiDsi2Lib` override, `Vop2Dxe`) | ✅ Verified | EL1 handoff, 1600×2560 linear BGRX8888 GOP (`0xE6C20000`), 40 kHz PWM14 backlight, 4096 MiB contiguous RAM above 4 GiB, folio keyboard works in DarwinBoot menu |
-| **XNU Kernel & SMP** | `xnu-10063.141.1` + `ArmCpu` (`smp=1`, `cpumask=31`) | ✅ Verified | 4× Cortex-A76 + boot Cortex-A55 active (`evb10: smp running 4 conduit 1`), boots iPadOS 17.7.11 past PID 292 (`launchd`, `UserEventAgent`, `mediaserverd`, `bluetoothd`, `fairplayd.H2`) |
-| **microSD Root Storage** | `UniXNU-fydetabduo/package/Rk3588Sdmmc` (`0xFE2C0000`) | ✅ Verified | 4-bit DW-MSHC v2.70a polled PIO; **4.33 GiB read across 262,719 requests with 0 errors**; all 53 dyld shared cache files hashed in 3.87 s; internal eMMC (`0xFE2E0000`) disabled in DTS |
-| **Folio Keyboard & Touchpad** | `UniXNU-fydetabduo/package/FydetabUsb` (`0xFC8C0000`) | ✅ Verified | Asserts `POGO_EN_SOC` (`GPIO0_D0`), hands off EHCI→OHCI, traverses `GL852G` (`05e3:0610`) Hub, polls `1c4f:007c` keyboard + touchpad live (`kbd_seq=11 mouse_seq=316 errors=0`) |
-| **Display + Native HID + Mali-G610 Kernel** | `FydetabDisplay`, `FydetabVopDirect`, `FydetabHid`, `Mali` | 🧪 Built & Audited | Pass B (`fydetabduo_display_defconfig`) compiles cleanly and passes all `IOStorageFamily` / `IOMobileGraphicsFamily` / `IOHIDFamily` ABI audits; awaiting live on-device test |
-| **Mali-G610 Metal Userspace** | `NativeMaliMetal.addon` (Mesa PanVK + `metal2vulkan`) | 🚧 Planned (Stage 3B) | Required for full GPU-composited SpringBoard Lock Screen / Home Screen |
-| **Touchscreen / Audio / Wi-Fi** | Himax (`I2C4 0x48`), ES8323 (`I2C7 0x11`), AP6275P (PCIe) | 🚧 Planned (Stage 3C) | Hardware registers & firmware inventory captured in `docs/hw-live-dump/` |
+| **XNU Kernel & SMP** | `xnu-10063.141.1` + `ArmCpu` (`smp=1`, `cpumask=31`) | ✅ Verified | 4× Cortex-A76 + boot Cortex-A55 active (`evb10: smp running 4 conduit 1`), boots iPadOS 17.7.11 userland cleanly |
+| **microSD Root Storage** | `UniXNU-fydetabduo/package/Rk3588Sdmmc` (`0xFE2C0000`) | ✅ Verified | 4-bit DW-MSHC v2.70a polled PIO; **4.33 GiB read / 0 errors**, persistent 2 GiB APFS Data volume initialized; internal eMMC (`0xFE2E0000`) disabled in DTS |
+| **Folio Keyboard & Touchpad** | `UniXNU-fydetabduo/package/FydetabUsb` (`0xFC8C0000`) + `FydetabHid` | ✅ Verified | Asserts `POGO_EN_SOC` (`GPIO0_D0`), hands off EHCI→OHCI, traverses `GL852G` (`05e3:0610`) Hub, polls `1c4f:007c` keyboard + touchpad live (`errors=0`) |
+| **Display & iPadOS GUI** | `FydetabDisplay`, `FydetabVopDirect`, `Mali` (`mali_csffw.bin`) | ✅ Verified | **Boots directly to Apple logo and full 1600×2560 iPadOS 17.7.11 Lock Screen** with VOP2 direct scanout (`0` swap failures) and Mali-G610 CSF initialized |
+| **Mali-G610 Metal GPU Stack** | `NativeMaliMetal.addon` (Mesa 26.1 PanVK + Rust `metal2vulkan`) | 🧪 Built & Packaged | Compiled for `arm64-apple-ios17.0` (`NGPUADD2` + 4 KiB Owner TrustCache); Stage 3B on-device verification in progress |
+| **Touchscreen / Audio / Wi-Fi** | Himax (`I2C4 0x48`), ES8323 (`I2C7 0x11`), AP6275P (PCIe) | 🚧 Planned (Stage 3C) | Hardware registers & firmware inventory captured in [docs/hw-live-dump/](docs/hw-live-dump/) |
 
 ---
 
@@ -30,7 +32,8 @@ Porting **iPadOS 17.7.11 (21H461, `arm64`, XNU 10063.141.1)** onto the **Fyde In
 
 ```text
 Fydetab_duo_iPadOS/
-├── README.md                    # This guide (setup, large downloads, build & flash)
+├── README.md                    # English documentation (default)
+├── README.zh-CN.md              # Simplified Chinese documentation (简体中文)
 ├── AGENTS.md                    # Structured technical instructions for AI agents / LLMs
 ├── uefi-fydetabduo/             # EDK II UEFI board package for Fydetab Duo (CSOT 2.5K DSC + DarwinBoot)
 │   ├── UniXNUFydetabDuo/        # Board DSC/FDF, CsotDsiPanel, DwMipiDsi2Lib override, UniXNUMemMapDxe
@@ -48,7 +51,7 @@ Fydetab_duo_iPadOS/
 │   │   ├── FydetabVopDirect/    # Auto-detecting VOP2 IOMMU zero-copy scanout (32 MiB slots)
 │   │   ├── FydetabHid/          # NativeHidInput (IOHIDFamily keyboard + touchpad mouse pointer)
 │   │   └── Mali/                # Cloned from Ken-u/Mali (Mali-G610 CSF kernel driver; see Downloads below)
-│   └── scripts/                 # Two-pass kernel build, ABI audits, GPT/SD flashers, LAN flasher
+│   └── scripts/                 # Two-pass kernel build, ABI audits, trust cache packer, SD/LAN flashers
 ├── docs/hw-live-dump/           # Real Fydetab Duo hardware dumps & golden FydeOS VOP2/DSI/DSC registers
 └── scripts/                     # Hardware probing & Phase 1 microSD helpers
 ```
@@ -69,14 +72,14 @@ git clone --recurse-submodules https://github.com/edk2-porting/edk2-rk3588.git r
 git clone https://github.com/UniXNU/DarwinBoot.git refs/DarwinBoot && git -C refs/DarwinBoot checkout 28bf7aead2e1
 # Mali-G610 kernel driver (placed inside UniXNU-fydetabduo/package/Mali, not committed because upstream is SHA-1):
 git clone https://github.com/Ken-u/Mali.git UniXNU-fydetabduo/package/Mali && git -C UniXNU-fydetabduo/package/Mali checkout 7167b67ccb20
-# Optional (for Stage 3B MaliMetal userspace GPU stack):
-git clone https://github.com/Ken-u/MaliMetal.git refs/MaliMetal && git -C refs/MaliMetal checkout ed4d549635fe
+# Stage 3B MaliMetal userspace GPU stack (Mesa PanVK + metal2vulkan):
+git clone https://github.com/Ken-u/MaliMetal.git refs/Ken-u-MaliMetal && git -C refs/Ken-u-MaliMetal checkout ed4d549635fe
 ```
 
 ### 2. Apple iPadOS 17.7.11 IPSW (~6.4 GiB)
 
 - **Required file**: `iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw` (iPadOS **17.7.11**, build **21H461**, `arm64`, XNU `10063.141.1`)
-- **Where to download**: Search `iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw` on [ipsw.me](https://ipsw.me) (iPad Pro 10.5" / 12.9" 2nd Gen — official Apple CDN link `updates.cdn-apple.com`).
+- **Where to download**: Search `iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw` on [ipsw.me](https://ipsw.me) (iPad Pro 10.5" / 12.9" 2nd Gen — official Apple CDN `updates.cdn-apple.com`).
 - **Verify archive integrity**:
   ```bash
   unzip -tq /path/to/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw
@@ -106,6 +109,8 @@ sudo apt-get update && sudo apt-get install -y \
 python3 refs/UniXNU/scripts/linux/setup-toolchain.py --prefix /opt/unixnu-linux
 ```
 
+For **Stage 3B (`NativeMaliMetal.addon`)**, also install Ubuntu 24.04's LLVM/Clang 20 + SPIR-V packages (`clang-20 lld-20 llvm-20-dev libclang-20-dev libclc-20-dev libllvmspirvlib-20-dev llvm-spirv-20 spirv-headers spirv-tools glslang-dev glslang-tools libdrm-dev python3-venv python3-mako python3-yaml python3-ply`), `iPhoneOS16.5.sdk`, AOSP `mesa3d` (`875160ed`), and Rust (`aarch64-apple-ios`) + `steelbrain/metal2vulkan` (`720ef1ce9ae2a2068999a8675717418b9416283e`).
+
 > **Storage Tip (macOS hosts)**: XNU build trees + IPSW + the 8.74 GiB `userdata-root.img` need ~35–40 GiB of **case-sensitive** storage. On macOS, create a case-sensitive APFS sparsebundle on an external SSD (`hdiutil create -size 120g -type SPARSEBUNDLE -fs "Case-sensitive APFS" -volname UnixnuWork ...`) and set `UNIXNU_OUT=/Volumes/UnixnuWork/out`.
 
 ---
@@ -123,7 +128,7 @@ cd uefi-fydetabduo && ./build.sh
 #   uefi-fydetabduo/out/unixnu-fydetabduo_EFI.itb
 ```
 
-### Step 2: Build XNU Kernel (Two-Pass: Console Pass A -> Display+HID+Mali Pass B)
+### Step 2: Build XNU Kernel (Two-Pass: Console Pass A → Display + HID + Mali Pass B)
 
 ```bash
 cp UniXNU-fydetabduo/local.toml.example UniXNU-fydetabduo/local.toml
@@ -145,12 +150,16 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
    cd refs/UniXNU
    ./unixnu build userdata -D ../../UniXNU-fydetabduo --out "$UNIXNU_OUT" --ipsw "$UNIXNU_IPSW"
    ```
-2. **Prepare static TrustCache bundle** (`original-static-system.bundle`, SHA-256 `7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7`) and a **trimmed 2048 MiB raw APFS Data seed** (`owner-data-2048.trim.img`, volume UUID `3E8C2B1A-5D47-4F90-A6C3-9B1D7E0F2A48`, verified with `fsck_apfs -n` on macOS).
+2. **Prepare TrustCache & 2048 MiB raw APFS Data seed**:
+   - Without GPU addon (Phase 3A): use `original-static-system.bundle` (SHA-256 `7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7`).
+   - With Stage 3B `NativeMaliMetal.addon`: generate an owner TrustCache bundle (4 KiB `page_shift=12` checked) using `UniXNU-fydetabduo/scripts/make-owner-trust-bundle.py` and add its SHA-256 to `trust_cache_sha256` in `UniXNU-fydetabduo/board.toml`.
+   - Create a trimmed 2048 MiB raw APFS Data seed (`owner-data-2048.trim.img`, volume UUID `3E8C2B1A-5D47-4F90-A6C3-9B1D7E0F2A48`, verified with `fsck_apfs -n` on macOS).
 3. **Build 256 MiB ESP (`payload.img`) and add boot menu variants**:
    ```bash
    cd refs/UniXNU
    ./unixnu build payload -D ../../UniXNU-fydetabduo --out "$UNIXNU_OUT" --ipsw "$UNIXNU_IPSW" \
-     --trust-cache /path/to/original-static-system.bundle \
+     --trust-cache /path/to/owner-mali-trust.bundle \
+     --gpu-addon /path/to/NativeMaliMetal.addon \
      --data-ramdisk /path/to/owner-data-2048.trim.img \
      --unique-chip-id 0xF1DE7AB035880001
    python3 ../../UniXNU-fydetabduo/scripts/patch-fydetab-toml.py \
@@ -168,7 +177,7 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
 | --- | --- | --- | --- |
 | Rockchip SPL | `64 .. 2047` | ~1 MiB | `idblock.bin` |
 | Part 1 `uboot` | `2048 .. 18431` | 8 MiB | `unixnu-fydetabduo_EFI.itb` + UEFI NV store @ LBA `15872` |
-| Part 2 `ESP` | `20480 .. 544767` | 256 MiB | FAT32 UniXNU payload (`kernel.macho`, ADT, trustcache, `unixnu.toml`) |
+| Part 2 `ESP` | `20480 .. 544767` | 256 MiB | FAT32 UniXNU payload (`kernel.macho`, `.gpuaddon`, `.trustcache`, ADT, `unixnu.toml`) |
 | Part 3 `userdata` | `544768 .. 134762495` | 64 GiB | `userdata-root.img` (`SHNGROOT`: `OS` + `SystemOS`) + persistent 2 GiB APFS Data window at end |
 
 ### Option A: Direct microSD Flash via USB Card Reader (macOS / Linux)

@@ -11,10 +11,10 @@ MTOOLS = os.environ.get("MTOOLS_BIN", "")
 TOML = "::/EFI/UniXNU/unixnu.toml"
 
 VARIANTS = (
-    ("xnu-gui-log", "UniXNU Fydetab Duo (GUI + live log overlay)", {"fydetab-vc-keep": "1", "evb10-ps": "15"}),
-    ("xnu-cpu-fb", "UniXNU Fydetab Duo (GUI via CPU GOP copy)", {"rk3588-vop-direct": "0"}),
-    ("xnu-ram", "UniXNU Fydetab Duo (GUI + read-only SD RAM Data)", {"sdmmc-data-persist": "0", "sdmmc-data-size": "512"}),
-    ("xnu-console", "UniXNU Fydetab Duo (console + keyboard echo)", {"offline-legacy-register": "0", "fydetab-vc-keep": "1", "fydetab-usb-echo": "1", "evb10-ps": "15"}),
+    ("xnu-gui-log", "iPadOS (GUI + Log)", {"fydetab-vc-keep": "1", "evb10-ps": "15"}),
+    ("xnu-cpu-fb", "iPadOS (CPU FB)", {"rk3588-vop-direct": "0"}),
+    ("xnu-ram", "iPadOS (RAM Data)", {"sdmmc-data-persist": "0", "sdmmc-data-size": "512"}),
+    ("xnu-console", "Console + Kbd", {"offline-legacy-register": "0", "fydetab-vc-keep": "1", "fydetab-usb-echo": "1", "evb10-ps": "15"}),
 )
 
 

@@ -54,7 +54,7 @@ dram_size = "0xF8000000"
 panic_screen = false
 trust_cache_sha256 = [
   "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
-  "df91b6d7607238f0856b862020be8201018f0a61790f0d10ce9d0a544212b0b9",
+  "6e7c5aecc652cf634f537f973a10b11dcc5234a4515bbc27f949b2e2533fe434",
 ]
 
 # Phase 3 default boot arguments (under 1000-byte limit):
@@ -102,6 +102,11 @@ kernel_args = [
   "sheng-touch-hid=1",
   "fydetab-usb=5",
   "mali=8",
+  "mali-metal=1",
+  "evb10-gpu-addon=1",
+  "mali-sched-wait=2",
+  "mali-ycbcr-filter=device",
+  "mali-aflush=1",
 ]
 
 [payload.adt]
