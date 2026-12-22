@@ -1,38 +1,106 @@
 --- a/metal-plugin/frontend/NativeBridgeMetalFrontend.mm
 +++ b/metal-plugin/frontend/NativeBridgeMetalFrontend.mm
-@@ -70,6 +70,8 @@
+@@ -51,13 +51,13 @@
+ // lines: measured on the board, a surface the CPU had written and "flushed" read back stale after the GPU wrote it): clean AND invalidate to the
+ // point of coherency, DC CIVAC by line (EL0 may: SCTLR_EL1.UCI; the line size from CTR_EL0, readable through UCT).
+ // Defined here with libSystem's name: the bridge's own references (its self-test, the surface flushes) resolve to this one in the linked image.
+-extern "C" void sys_dcache_flush(void *start, size_t length) {
++static void sys_dcache_flush_mode(void *start, size_t length, bool cleanReadOnly) {
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  const size_t line = 4u << ((ctr >> 16) & 0xf);
+- // Only the writable pages of the range: DC CIVAC on a page that is unmapped or mapped read-only (an IOSurface another process made, mapped coherent and read-only,
+- // which SpringBoard draws from while it makes the snapshots of the apps) is a data abort in this task, and the signal 11 ended SpringBoard over and over right
+- // after it started (the second start of a Data volume that had no snapshots). Such a page holds no stale line to clean.
++ // Writable pages get DC CIVAC (clean + invalidate). Read-only pages only get DC CVAC (clean to PoC, legal at EL0
++ // without write permission) when cleanReadOnly is set (once per IOSurface seed change or no-copy buffer creation),
++ // avoiding re-cleaning static read-only wallpapers/atlases on every frame.
+  uintptr_t from = (uintptr_t)start;
+  const uintptr_t to = from + length;
+  while (from < to) {
+@@ -70,10 +70,15 @@
    const uintptr_t end = std::min<uintptr_t>(to, (uintptr_t)address + size);
    if (info.protection & VM_PROT_WRITE)
     for (uintptr_t p = std::max<uintptr_t>(from, (uintptr_t)address) & ~(uintptr_t)(line - 1); p < end; p += line) __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
-+  else if (info.protection & VM_PROT_READ)
++  else if (cleanReadOnly && (info.protection & VM_PROT_READ))
 +   for (uintptr_t p = std::max<uintptr_t>(from, (uintptr_t)address) & ~(uintptr_t)(line - 1); p < end; p += line) __asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
    from = (uintptr_t)address + size;
   }
   __asm__ volatile("dsb sy" : : : "memory");
-@@ -1234,8 +1236,20 @@
+ }
++extern "C" void sys_dcache_flush(void *start, size_t length) {
++ sys_dcache_flush_mode(start, length, false);
++}
+ 
+ static NmbDevice *gDevice;
+ static id gDeviceObject;
+@@ -1230,21 +1235,56 @@
+ #endif
+ // Diagnostic: while /private/var/ngpu/debug/no-surface-flush exists when the process starts, no surface is flushed here either.
+ static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
++static std::mutex gRoSeedLock;
++static auto &gRoCleanedSeeds = *new std::map<uint32_t, uint32_t>();
++static bool needsReadOnlyClean(IOSurfaceRef surface) {
++ const uint32_t sid = IOSurfaceGetID(surface);
++ const uint32_t seed = IOSurfaceGetSeed(surface);
++ if (!sid) return true;
++ std::lock_guard<std::mutex> lock(gRoSeedLock);
++ auto it = gRoCleanedSeeds.find(sid);
++ if (it != gRoCleanedSeeds.end() && it->second == seed) return false;
++ if (gRoCleanedSeeds.size() > 1024) gRoCleanedSeeds.clear();
++ gRoCleanedSeeds[sid] = seed;
++ return true;
++}
+ static void flushSurfaces(NSSet *surfaces,const char *when="submit") {
   if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return;
-  std::vector<std::pair<uintptr_t,size_t>> ranges;
+- std::vector<std::pair<uintptr_t,size_t>> ranges;
++ const bool onSubmit = (when && when[0] == 's');
++ struct FlushRange { uintptr_t addr; size_t size; bool cleanRo; };
++ std::vector<FlushRange> ranges;
   ranges.reserve(surfaces.count);
 - for(NBTexture *texture in surfaces)if(texture.surface)
 -  ranges.emplace_back(reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface));
+- std::sort(ranges.begin(),ranges.end());
+- const auto last=std::unique(ranges.begin(),ranges.end());
 + for(id obj in surfaces) {
 +  if([obj isKindOfClass:[NBTexture class]]) {
 +   NBTexture *texture=(NBTexture *)obj;
-+   if(texture.surface)
-+    ranges.emplace_back(reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface));
-+   else if(texture.buffer && texture.buffer.wrapped) {
++   if(texture.surface) {
++    const bool cleanRo = onSubmit && needsReadOnlyClean(texture.surface);
++    ranges.push_back({reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface),cleanRo});
++   } else if(onSubmit && texture.buffer && texture.buffer.wrapped) {
 +    const size_t span=(texture.rowBytes && texture.descriptor.height)?(size_t)texture.rowBytes*(size_t)texture.descriptor.height:(size_t)texture.buffer.length;
-+    if(span)ranges.emplace_back(reinterpret_cast<uintptr_t>(texture.buffer.wrapped)+texture.offset,span);
++    if(span && span <= (4u << 20))ranges.push_back({reinterpret_cast<uintptr_t>(texture.buffer.wrapped)+texture.offset,span,false});
 +   }
-+  } else if([obj isKindOfClass:[NBBuffer class]]) {
++  } else if(onSubmit && [obj isKindOfClass:[NBBuffer class]]) {
 +   NBBuffer *buffer=(NBBuffer *)obj;
-+   if(buffer.wrapped && buffer.length)ranges.emplace_back(reinterpret_cast<uintptr_t>(buffer.wrapped),(size_t)buffer.length);
++   if(buffer.wrapped && buffer.length && buffer.length <= (4u << 20))
++    ranges.push_back({reinterpret_cast<uintptr_t>(buffer.wrapped),(size_t)buffer.length,false});
 +  }
 + }
-  std::sort(ranges.begin(),ranges.end());
-  const auto last=std::unique(ranges.begin(),ranges.end());
++ std::sort(ranges.begin(),ranges.end(),[](const FlushRange &a,const FlushRange &b){
++  if(a.addr!=b.addr)return a.addr<b.addr;
++  if(a.size!=b.size)return a.size<b.size;
++  return a.cleanRo>b.cleanRo;
++ });
++ auto last=std::unique(ranges.begin(),ranges.end(),[](const FlushRange &a,const FlushRange &b){
++  return a.addr==b.addr && a.size==b.size;
++ });
   gSurfaceFlushDuplicates+=(uint64_t)(ranges.end()-last);
-@@ -2265,6 +2279,7 @@
+  for(auto it=ranges.begin();it!=last;++it) {
+   const uint64_t began=nowUs();
+-  sys_dcache_flush(reinterpret_cast<void *>(it->first),it->second);
+-  gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
+-  probeSurface(it->first,it->second);
+-  probeBands(it->first,it->second,when);
++  sys_dcache_flush_mode(reinterpret_cast<void *>(it->addr),it->size,it->cleanRo);
++  gSurfaceFlushBytes+=it->size;gTimeSurfaceFlush.add(began);
++  probeSurface(it->addr,it->size);
++  probeBands(it->addr,it->size,when);
+  }
+ }
+ // NATIVE_METAL_ASYNC_FLUSH=1 (boot-arg mali-aflush=1): the flush of a command buffer's render targets that its submission does before it hands the work
+@@ -2265,6 +2305,7 @@
  - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
   if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
   if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
@@ -40,7 +108,7 @@
   if(stage==1 && index==1){_vertexBuffer1=buffer;_vertexOffset1=offset;}
   if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
   if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
-@@ -2290,7 +2305,7 @@
+@@ -2290,7 +2331,7 @@
   if(stage==2 && index<16)_fragmentWallpaper[index]=wallpaperFit() && texture && _fragmentFormats[index]==500 && wallpaperTexture((NBTexture *)texture);
   if(texture)[_commandBuffer.resourceOwners addObject:texture];
   [self dumpBind:texture index:index stage:stage+4];
@@ -49,7 +117,7 @@
   if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
   ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
  }
-@@ -2596,7 +2611,10 @@
+@@ -2596,7 +2637,10 @@
  #define NB_OBJECTS(...) ((__unsafe_unretained id[]){__VA_ARGS__})
  - (bool)buffers:(__unsafe_unretained id *)objects count:(size_t)count {
   for(size_t i=0;i<count;i++)if(![objects[i] isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"missing or foreign blit buffer"];return false;}
@@ -61,7 +129,7 @@
   return true;
  }
  - (bool)textures:(__unsafe_unretained id *)objects count:(size_t)count {
-@@ -2604,7 +2622,7 @@
+@@ -2604,7 +2648,7 @@
    id o=objects[i];
    if(![o isKindOfClass:[NBTexture class]]){[self.commandBuffer refuse:@"missing or foreign blit texture"];return false;}
    [self.commandBuffer.resourceOwners addObject:o];
@@ -70,11 +138,11 @@
   }
   return true;
  }
-@@ -4170,6 +4188,7 @@
+@@ -4170,6 +4214,7 @@
    NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
   }
   gNoCopyAll++;if(context)gNoCopyMade++;
-+ if(pointer && length)sys_dcache_flush(pointer,length);
++ if(pointer && length)sys_dcache_flush_mode(pointer,length,true);
   NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.wrapped=pointer;
   return (id<MTLBuffer>)buffer;
  }

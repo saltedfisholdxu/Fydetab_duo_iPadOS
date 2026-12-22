@@ -274,7 +274,17 @@ class NativeHidInput : public IOHIDDevice {
             if(part)__atomic_fetch_sub(total,part,__ATOMIC_RELAXED);
             return (signed char)part;
         };
-        const signed char dx=take(&native_usb_mouse_dx),dy=take(&native_usb_mouse_dy),wheel=take(&native_usb_mouse_wheel);
+        const signed char rawDx=take(&native_usb_mouse_dx),rawDy=take(&native_usb_mouse_dy),wheel=take(&native_usb_mouse_wheel);
+        // Fydetab Duo mounts its 1600x2560 portrait panel 90 deg CCW when docked on the magnetic keyboard
+        // (panel +X = physical UP, panel +Y = physical RIGHT). Default rotation 90 maps touchpad (dx,dy) -> (-dy,+dx).
+        // Override with boot-arg fydetab-mouse-rot=0|90|180|270.
+        static int mouseRot=-1;
+        if(mouseRot<0){unsigned v=90;PE_parse_boot_argn("fydetab-mouse-rot",&v,sizeof(v));mouseRot=int(v);}
+        auto neg8=[](int v)->signed char {int r=-v;return (signed char)(r>127?127:(r<-127?-127:r));};
+        signed char dx=rawDx,dy=rawDy;
+        if(mouseRot==90){dx=neg8(rawDy);dy=rawDx;}
+        else if(mouseRot==270){dx=rawDy;dy=neg8(rawDx);}
+        else if(mouseRot==180){dx=neg8(rawDx);dy=neg8(rawDy);}
         if(mseq!=lastUsbMouseSeq || dx || dy || wheel) {
             lastUsbMouseSeq=mseq;
             unsigned char report[5]={4,native_usb_mouse[0],(unsigned char)dx,(unsigned char)dy,(unsigned char)wheel};
