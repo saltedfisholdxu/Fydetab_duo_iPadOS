@@ -50,6 +50,8 @@ constexpr uint32_t kRegPldmnd     = 0x084;
 constexpr uint32_t kRegDbaddr     = 0x088;
 constexpr uint32_t kRegIdsts      = 0x08c;
 constexpr uint32_t kRegIdinten    = 0x090;
+constexpr uint32_t kRegDscaddr    = 0x094;
+constexpr uint32_t kRegBufaddr    = 0x098;
 constexpr uint32_t kRegCardthrctl = 0x100;
 constexpr uint32_t kRegFifo       = 0x200;
 
@@ -299,16 +301,13 @@ class Host {
     wr(kRegIdinten, 0u);
     wr(kRegIdsts, 0xffffffffu);
 
-    // Detect FIFO depth (RK3588 DW-MSHC has 256 x 32-bit words; fall back cleanly if register reads 0).
+    // Configure FIFO threshold for 8-word bursts (MSIZE=2, RX_WMark=7, TX_WMark=64).
+    // Note: CTRL_RESET does not clear FIFOTH (UEFI leaves 0x007f0080 on RK3588's 256-word FIFO).
     uint32_t fifoth = rd(kRegFifoth);
     uint32_t rxWmark = (fifoth >> 16) & 0xfffu;
-    if (rxWmark == 0) {
-      wr(kRegFifoth, 0x0fff0000u);
-      rxWmark = (rd(kRegFifoth) >> 16) & 0xfffu;
-    }
-    fifoDepth_ = (rxWmark >= 15 && rxWmark <= 1024) ? (rxWmark + 1u) : 256u;
-    const uint32_t half = fifoDepth_ / 2u;
-    wr(kRegFifoth, (2u << 28) | ((half - 1u) << 16) | half);
+    fifoDepth_ = (rxWmark == 127u) ? 256u : ((rxWmark >= 15u && rxWmark <= 1024u) ? (rxWmark + 1u) : 256u);
+    const uint32_t txMark = (fifoDepth_ >= 128u) ? 64u : (fifoDepth_ / 2u);
+    wr(kRegFifoth, (2u << 28) | (7u << 16) | txMark);
 
     wr(kRegTmout, 0xffffffffu);
     wr(kRegDebnce, 0x00ffffffu);
@@ -815,7 +814,9 @@ class Host {
     wr(kRegBmod, kBmodSwr);
     for (uint32_t spin = 0; spin < 1000 && (rd(kRegBmod) & kBmodSwr); ++spin) plat_->delayUs(1);
     wr(kRegIdsts, kIdstsClearAll);
-    wr(kRegIdinten, 0u);
+    // Critical DW-MSHC contract (matches edk2-rk3588 DwMmcHci.c:134): IDINTEN gates IDSTS status latching.
+    // Global CTRL.INT_EN stays 0 so no CPU IRQ is raised in polled mode.
+    wr(kRegIdinten, kIdstsClearAll);
     wr(kRegDbaddr, dmaPool_.descPhys);
     wr(kRegCtrl, kCtrlIdmacEn);
     wr(kRegBmod, kBmodFb | kBmodDe);
@@ -840,6 +841,10 @@ class Host {
       const uint32_t idsts = rd(kRegIdsts);
       if (rint & kIntCmdDone) cmdDone = true;
       if ((rint & (kIntCmdErr | kIntDataErr)) || (idsts & kIdstsErr)) {
+        if (plat_->log && stats.dmaFailures < 4) {
+          plat_->log("NativeSdmmc: dma err rint=0x%08x idsts=0x%08x sts=0x%08x dsc=0x%08x buf=0x%08x ctrl=0x%08x bmod=0x%x\n",
+                     rint, idsts, rd(kRegStatus), rd(kRegDscaddr), rd(kRegBufaddr), rd(kRegCtrl), rd(kRegBmod));
+        }
         stopIdmac();
         return (rint & (kIntRto | kIntDrt)) ? kErrDataTimeout : kErrDataError;
       }
@@ -853,6 +858,10 @@ class Host {
         return kOk;
       }
       if ((++idleSpins & 0x3fu) == 0 && plat_->nowUs() >= deadline) {
+        if (plat_->log && stats.dmaFailures < 4) {
+          plat_->log("NativeSdmmc: dma timeout rint=0x%08x idsts=0x%08x sts=0x%08x dsc=0x%08x buf=0x%08x ctrl=0x%08x bmod=0x%x\n",
+                     rint, idsts, rd(kRegStatus), rd(kRegDscaddr), rd(kRegBufaddr), rd(kRegCtrl), rd(kRegBmod));
+        }
         stopIdmac();
         return kErrDataTimeout;
       }

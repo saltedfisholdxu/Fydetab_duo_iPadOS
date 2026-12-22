@@ -202,7 +202,10 @@ struct MockDwMshc {
           }
           assert(copied == bytes);
           dmaTransfers++;
-          regs[sdmmc::kRegIdsts / 4] |= sdmmc::kIdstsRi;
+          // Real DW-MSHC only latches IDSTS.RI when IDINTEN enables RI.
+          if (regs[sdmmc::kRegIdinten / 4] & sdmmc::kIdstsRi) {
+            regs[sdmmc::kRegIdsts / 4] |= sdmmc::kIdstsRi;
+          }
           regs[sdmmc::kRegRintsts / 4] |= sdmmc::kIntDto | (autoStop ? sdmmc::kIntAcd : 0u);
           break;
         }

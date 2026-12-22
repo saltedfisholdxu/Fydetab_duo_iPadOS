@@ -297,7 +297,8 @@ void initHardwareClocksAndMux(bool wantI2c4, bool wantI2c5, bool wantI2c6) {
     ungateCruClock(172);  // PCLK_I2C5_GATE
     ungateCruClock(180);  // CLK_I2C5_GATE
     if (gBusIoc) wr32(gBusIoc, kBusIocGpio1BH, (0xff00u << 16) | 0x9900u);  // GPIO1_PB6/PB7 = func 9 (i2c5m3)
-    gI2c5.init(kI2c5Base, 100);
+    // 50 kHz assuming 100 MHz clk (yields 50-100 kHz SMBus even if CLK_I2C5_SEL is 200 MHz).
+    gI2c5.init(kI2c5Base, 50);
   }
   if (wantI2c6) {
     ungateCruClock(173);  // PCLK_I2C6_GATE
@@ -378,10 +379,15 @@ void hym8563Write(uint64_t secs) {
 }
 
 // ---- SBS-1.1 Smart Battery (I2C5 @ 0x0b) -> IOPMPowerSource ----
+int gLastSbsErr = 0;
+
 int sbsReadWord(uint8_t cmd, uint16_t *out) {
   uint8_t b[2] = {};
   for (unsigned attempt = 0; attempt < 3; ++attempt) {
-    if (gI2c5.readReg(kAddrSbs, cmd, b, 2) == 0) {
+    // Force proper 50-100 kHz SMBus CLKDIV: UEFI leaves I2C5 CLKDIV at reset garbage 0x0006 (~2 MHz).
+    const int r = gI2c5.readReg(kAddrSbs, cmd, b, 2, true);
+    gLastSbsErr = r;
+    if (r == 0) {
       *out = static_cast<uint16_t>(b[0] | (static_cast<uint16_t>(b[1]) << 8));
       return 0;
     }
@@ -498,8 +504,8 @@ void batteryThread(void *, wait_result_t) {
     IOSleep(100);
   }
   if (!ok) {
-    printf("fydetab-power: sbs-battery @ I2C5 0x0b did not respond (CLKDIV=%#x)\n",
-           gI2c5.base ? rd32(gI2c5.base, kClkDiv) : 0u);
+    printf("fydetab-power: sbs-battery @ I2C5 0x0b did not respond (err=%d CLKDIV=%#x IPD=%#x)\n",
+           gLastSbsErr, gI2c5.base ? rd32(gI2c5.base, kClkDiv) : 0u, gI2c5.base ? rd32(gI2c5.base, kIpd) : 0u);
     return;
   }
   printf("fydetab-power: sbs-battery online: %u%% %u mV %d mA (%u/%u mAh, status=%#x, cycles=%u)\n",
@@ -601,6 +607,7 @@ void touchThread(void *, wait_result_t) {
 
   unsigned active = 0;
   unsigned logged = 0;
+  unsigned badLogged = 0;
   unsigned idleTicks = 0;
 
   for (;;) {
@@ -629,6 +636,11 @@ void touchThread(void *, wait_result_t) {
     if (himaxChecksumOk(buf, 68)) pktLen = 68;
     else if (himaxChecksumOk(buf, 56)) pktLen = 56;
     if (!pktLen) {
+      if (badLogged < 3) {
+        ++badLogged;
+        printf("fydetab-touch: irq packet bad csum: %02x %02x %02x %02x | [52..55]=%02x %02x %02x %02x\n",
+               buf[0], buf[1], buf[2], buf[3], buf[52], buf[53], buf[54], buf[55]);
+      }
       IOSleep(4);
       continue;
     }
