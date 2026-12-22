@@ -17,7 +17,7 @@
 namespace sdmmc {
 
 constexpr uint32_t kBlockBytes = 512;
-constexpr uint32_t kMaxRunBlocks = 128;  // 64 KiB per multi-block command
+constexpr uint32_t kMaxRunBlocks = 512;  // 256 KiB per multi-block command (fits 64 x 4 KiB IDMAC descriptors)
 
 // ---- Synopsys DW-MSHC register offsets (verified against edk2-rk3588 DwMmcHci.h) ----
 constexpr uint32_t kRegCtrl       = 0x000;
@@ -46,6 +46,8 @@ constexpr uint32_t kRegVerid      = 0x06c;
 constexpr uint32_t kRegHcon       = 0x070;
 constexpr uint32_t kRegUhsreg     = 0x074;
 constexpr uint32_t kRegBmod       = 0x080;
+constexpr uint32_t kRegPldmnd     = 0x084;
+constexpr uint32_t kRegDbaddr     = 0x088;
 constexpr uint32_t kRegIdsts      = 0x08c;
 constexpr uint32_t kRegIdinten    = 0x090;
 constexpr uint32_t kRegCardthrctl = 0x100;
@@ -56,11 +58,43 @@ constexpr uint32_t kCtrlReset     = 1u << 0;
 constexpr uint32_t kCtrlFifoReset = 1u << 1;
 constexpr uint32_t kCtrlDmaReset  = 1u << 2;
 constexpr uint32_t kCtrlIntEn     = 1u << 4;
+constexpr uint32_t kCtrlDmaEn     = 1u << 5;
 constexpr uint32_t kCtrlIdmacEn   = 1u << 25;
 constexpr uint32_t kCtrlResetAll  = kCtrlReset | kCtrlFifoReset | kCtrlDmaReset;
 
-// ---- BMOD bits ----
-constexpr uint32_t kBmodSwr = 1u << 0;
+// ---- BMOD / IDMAC bits ----
+constexpr uint32_t kBmodSwr       = 1u << 0;
+constexpr uint32_t kBmodFb        = 1u << 1;
+constexpr uint32_t kBmodDe        = 1u << 7;
+constexpr uint32_t kIdstsTi       = 1u << 0;
+constexpr uint32_t kIdstsRi       = 1u << 1;
+constexpr uint32_t kIdstsFbe      = 1u << 2;
+constexpr uint32_t kIdstsDu       = 1u << 4;
+constexpr uint32_t kIdstsCes      = 1u << 5;
+constexpr uint32_t kIdstsErr      = kIdstsFbe | kIdstsDu | kIdstsCes;
+constexpr uint32_t kIdstsClearAll = 0x337u;
+
+constexpr uint32_t kIdmacDic      = 1u << 1;
+constexpr uint32_t kIdmacLd       = 1u << 2;
+constexpr uint32_t kIdmacFs       = 1u << 3;
+constexpr uint32_t kIdmacCh       = 1u << 4;
+constexpr uint32_t kIdmacOwn      = 1u << 31;
+
+struct IdmacDesc {
+  uint32_t des0;
+  uint32_t des1;
+  uint32_t des2;
+  uint32_t des3;
+};
+
+struct DmaPool {
+  uint32_t descPhys = 0;
+  IdmacDesc *descVirt = nullptr;
+  uint32_t maxDescs = 0;
+  uint32_t dataPhys = 0;
+  uint8_t *dataVirt = nullptr;
+  uint32_t maxBytes = 0;
+};
 
 // ---- CTYPE bits ----
 constexpr uint32_t kCtype1Bit = 0u;
@@ -174,7 +208,9 @@ struct Stats {
   uint64_t readUs = 0;
   uint64_t writeBlocks = 0;
   uint64_t writeUs = 0;
+  uint64_t dmaBlocks = 0;
   uint32_t runFailures = 0;
+  uint32_t dmaFailures = 0;
 };
 
 struct CardInfo {
@@ -201,6 +237,8 @@ class Host {
     baseClkKhz_ = baseClkKhz ? baseClkKhz : 52000;
     ready_ = false;
     multiBlock_ = false;
+    dmaEnabled_ = false;
+    dmaPool_ = DmaPool{};
     writeEnabled_ = false;
     writeFirst_ = 0;
     writeLast_ = 0;
@@ -209,6 +247,13 @@ class Host {
     card = CardInfo{};
   }
 
+  void attachDma(const DmaPool &pool) { dmaPool_ = pool; }
+  void setDma(bool enable) {
+    dmaEnabled_ = enable && dmaPool_.descVirt != nullptr && dmaPool_.dataVirt != nullptr &&
+                  dmaPool_.maxDescs > 0 && dmaPool_.maxBytes >= kBlockBytes;
+  }
+  bool dmaEnabled() const { return dmaEnabled_; }
+  uint32_t dmaFailures() const { return stats.dmaFailures; }
   void setMultiBlock(bool enable) { multiBlock_ = enable; }
   bool multiBlock() const { return multiBlock_; }
   uint32_t runFailures() const { return stats.runFailures; }
@@ -442,6 +487,8 @@ class Host {
   uint32_t fifoDepth_ = 256;
   bool ready_ = false;
   bool multiBlock_ = false;
+  bool dmaEnabled_ = false;
+  DmaPool dmaPool_ = {};
   bool writeEnabled_ = false;
   uint64_t writeFirst_ = 0;
   uint64_t writeLast_ = 0;
@@ -719,14 +766,118 @@ class Host {
     return waitCardTran(1000000);
   }
 
+  bool canUseDma(uint32_t totalBytes) const {
+    if (!dmaEnabled_ || !totalBytes || totalBytes > dmaPool_.maxBytes) return false;
+    const uint32_t needDescs = (totalBytes + 4095u) / 4096u;
+    return needDescs > 0 && needDescs <= dmaPool_.maxDescs;
+  }
+
+  void stopIdmac() {
+    wr(kRegCtrl, kCtrlFifoReset | kCtrlDmaReset);
+    (void)waitReset(kCtrlFifoReset | kCtrlDmaReset);
+    wr(kRegBmod, kBmodSwr);
+    for (uint32_t spin = 0; spin < 1000 && (rd(kRegBmod) & kBmodSwr); ++spin) plat_->delayUs(1);
+    wr(kRegBmod, 0u);
+    wr(kRegCtrl, 0u);
+    wr(kRegIdsts, kIdstsClearAll);
+    wr(kRegRintsts, 0xffffffffu);
+  }
+
+  void fillIdmacDescs(uint32_t totalBytes) {
+    const uint32_t n = (totalBytes + 4095u) / 4096u;
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint32_t off = i * 4096u;
+      const uint32_t len = (totalBytes - off > 4096u) ? 4096u : (totalBytes - off);
+      const bool first = (i == 0);
+      const bool last = (i + 1u == n);
+      uint32_t des0 = kIdmacOwn;
+      if (first) des0 |= kIdmacFs;
+      if (last) {
+        des0 |= kIdmacLd;  // last descriptor: no CH, no DIC -> asserts IDSTS_RI on completion
+      } else {
+        des0 |= kIdmacCh | kIdmacDic;
+      }
+      volatile IdmacDesc *d = &dmaPool_.descVirt[i];
+      d->des1 = len & 0x1fffu;
+      d->des2 = dmaPool_.dataPhys + off;
+      d->des3 = last ? 0u : (dmaPool_.descPhys + (i + 1u) * static_cast<uint32_t>(sizeof(IdmacDesc)));
+      d->des0 = des0;
+    }
+  }
+
+  int dmaRead(uint32_t cmdIdx, uint32_t arg, uint32_t blkSize, uint32_t totalBytes, uint8_t *dst, bool autoStop) {
+    int r = waitCardNotBusy(500000);
+    if (r != kOk) return r;
+    r = waitReset(kCtrlFifoReset | kCtrlDmaReset);
+    if (r != kOk) return r;
+
+    fillIdmacDescs(totalBytes);
+    wr(kRegBmod, kBmodSwr);
+    for (uint32_t spin = 0; spin < 1000 && (rd(kRegBmod) & kBmodSwr); ++spin) plat_->delayUs(1);
+    wr(kRegIdsts, kIdstsClearAll);
+    wr(kRegIdinten, 0u);
+    wr(kRegDbaddr, dmaPool_.descPhys);
+    wr(kRegCtrl, kCtrlIdmacEn);
+    wr(kRegBmod, kBmodFb | kBmodDe);
+
+    wr(kRegRintsts, 0xffffffffu);
+    wr(kRegBlksiz, blkSize);
+    wr(kRegBytcnt, totalBytes);
+    wr(kRegCmdarg, arg);
+
+    uint32_t cmd = (cmdIdx & 0x3fu) | kCmdRespExpect | kCmdCheckCrc | kCmdDataExpected |
+                   kCmdWaitPrvData | kCmdUseHoldReg | kCmdStart;
+    if (autoStop) cmd |= kCmdAutoStop;
+    wr(kRegCmd, cmd);
+    wr(kRegPldmnd, 1u);
+    stats.commands++;
+
+    bool cmdDone = false;
+    uint32_t idleSpins = 0;
+    const uint64_t deadline = plat_->nowUs() + 2000000ull;
+    while (true) {
+      const uint32_t rint = rd(kRegRintsts);
+      const uint32_t idsts = rd(kRegIdsts);
+      if (rint & kIntCmdDone) cmdDone = true;
+      if ((rint & (kIntCmdErr | kIntDataErr)) || (idsts & kIdstsErr)) {
+        stopIdmac();
+        return (rint & (kIntRto | kIntDrt)) ? kErrDataTimeout : kErrDataError;
+      }
+      const bool dto = (rint & kIntDto) != 0;
+      const bool acdOk = !autoStop || ((rint & kIntAcd) != 0);
+      const bool dmaDone = (idsts & kIdstsRi) != 0;
+      if (cmdDone && dto && acdOk && dmaDone) {
+        stopIdmac();
+        // Fast copy out from non-cacheable 32-bit DMA bounce pool into caller buffer.
+        __builtin_memcpy(dst, dmaPool_.dataVirt, totalBytes);
+        return kOk;
+      }
+      if ((++idleSpins & 0x3fu) == 0 && plat_->nowUs() >= deadline) {
+        stopIdmac();
+        return kErrDataTimeout;
+      }
+    }
+  }
+
   int readChunkWithRetry(uint64_t lba, uint32_t blocks, uint8_t *dst) {
     const bool multi = blocks > 1;
     const uint32_t cmd = multi ? 18u : 17u;
-    int r = pioRead(cmd, blockArg(lba), kBlockBytes, blocks * kBlockBytes, dst, multi);
+    const uint32_t totalBytes = blocks * kBlockBytes;
+    if (canUseDma(totalBytes)) {
+      int r = dmaRead(cmd, blockArg(lba), kBlockBytes, totalBytes, dst, multi);
+      if (r == kOk) {
+        stats.dmaBlocks += blocks;
+        return kOk;
+      }
+      stats.dmaFailures++;
+      stats.retries++;
+      recoverAfterError();
+    }
+    int r = pioRead(cmd, blockArg(lba), kBlockBytes, totalBytes, dst, multi);
     if (r == kOk) return kOk;
     stats.retries++;
     recoverAfterError();
-    return pioRead(cmd, blockArg(lba), kBlockBytes, blocks * kBlockBytes, dst, multi);
+    return pioRead(cmd, blockArg(lba), kBlockBytes, totalBytes, dst, multi);
   }
 
   int writeChunkWithRetry(uint64_t lba, uint32_t blocks, const uint8_t *src) {

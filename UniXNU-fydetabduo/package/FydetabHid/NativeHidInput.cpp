@@ -32,6 +32,8 @@ extern volatile uint8_t native_usb_mouse[4] __attribute__((weak_import));
 extern volatile int32_t native_usb_mouse_dx __attribute__((weak_import));
 extern volatile int32_t native_usb_mouse_dy __attribute__((weak_import));
 extern volatile int32_t native_usb_mouse_wheel __attribute__((weak_import));
+extern volatile uint32_t native_usb_consumer_seq __attribute__((weak_import));
+extern volatile uint8_t native_usb_consumer_bits __attribute__((weak_import));
 }
 // Keyboard Application collection ensures the original generic keyboard
 // personality can match. Report 2 carries the Consumer buttons, bit 0 Menu (Home),
@@ -194,22 +196,70 @@ class NativeHidInput : public IOHIDDevice {
     unsigned char lastRaw[4]={};
     IOReturn lastMouseResult=0;
     uint32_t lastSeq=0;
-    uint32_t lastUsbKbdSeq=0,lastUsbMouseSeq=0;
+    uint32_t lastUsbKbdSeq=0,lastUsbMouseSeq=0,lastUsbConsumerSeq=0;
+    uint8_t lastConsumer=0;
+    bool kbdHomeHeld=false;
     // Fingers sent as down in the previous report; a vanished identifier gets one explicit tip-up report.
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
     void usbHidFlush() {
         if(mouseOnly){mouseFlush();return;}
-        if(!&native_usb_kbd_seq || !hasEventDriverCached())return;
-        const uint32_t kseq=native_usb_kbd_seq;
-        if(kseq!=lastUsbKbdSeq) {
-            lastUsbKbdSeq=kseq;
-            unsigned char report[9]={1};
-            for(unsigned i=0;i<8;++i)report[1+i]=native_usb_kbd[i];
-            IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
-            IOReturn result=buffer?handleReport(buffer,0,0):kIOReturnNoMemory;
-            OSSafeReleaseNULL(buffer);
-            native_hid_input_observed(7,result);
+        if(touchOnly)return;
+        if(!hasEventDriverCached())return;
+        bool consumerChanged=false;
+        if(&native_usb_kbd_seq) {
+            const uint32_t kseq=native_usb_kbd_seq;
+            if(kseq!=lastUsbKbdSeq) {
+                lastUsbKbdSeq=kseq;
+                unsigned char report[9]={1};
+                const uint8_t mod=native_usb_kbd[0];
+                report[1]=mod;
+                report[2]=native_usb_kbd[1];
+                bool homeNow=false;
+                const bool guiHeld=(mod&0x88)!=0;
+                unsigned outIdx=0;
+                for(unsigned i=2;i<8;++i) {
+                    const uint8_t key=native_usb_kbd[i];
+                    // Map F11 (physically labeled "home" on Fydetab Duo folio), HID Home (0x4A),
+                    // or Cmd/Super+H to iPadOS hardware Consumer Menu (Home button, Report 2 bit 0).
+                    if(key==0x44 || key==0x4a) {
+                        homeNow=true;
+                        continue;
+                    }
+                    if(guiHeld && key==0x0b) {
+                        homeNow=true;
+                    }
+                    report[3+outIdx++]=key;
+                }
+                if(homeNow!=kbdHomeHeld) {
+                    kbdHomeHeld=homeNow;
+                    consumerChanged=true;
+                }
+                IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+                IOReturn result=buffer?handleReport(buffer,0,0):kIOReturnNoMemory;
+                OSSafeReleaseNULL(buffer);
+                native_hid_input_observed(7,result);
+            }
+        }
+        uint8_t usbCons=0;
+        if(&native_usb_consumer_seq && &native_usb_consumer_bits) {
+            const uint32_t cseq=native_usb_consumer_seq;
+            usbCons=native_usb_consumer_bits&0x0f;
+            if(cseq!=lastUsbConsumerSeq) {
+                lastUsbConsumerSeq=cseq;
+                consumerChanged=true;
+            }
+        }
+        if(consumerChanged) {
+            const uint8_t cbits=static_cast<uint8_t>((usbCons&0x0f)|(kbdHomeHeld?1u:0u)|(down?1u:0u)|buttons);
+            if(cbits!=lastConsumer) {
+                lastConsumer=cbits;
+                unsigned char crep[]={2,cbits};
+                IOBufferMemoryDescriptor *cbuf=IOBufferMemoryDescriptor::withBytes(crep,sizeof(crep),kIODirectionNone);
+                IOReturn cres=cbuf?handleReport(cbuf,0,0):kIOReturnNoMemory;
+                OSSafeReleaseNULL(cbuf);
+                native_hid_input_observed(4,cres);
+            }
         }
     }
     // The mouse device: report 4 (buttons, dx, dy, wheel) for every report the USB driver published.
@@ -614,8 +664,11 @@ public:
         // Request the normal generic HID event personality for this owned
         // keyboard. This is a matching property, not a client entitlement.
         if(!setProperty("HIDDefaultBehavior",true))return false;
-        unsigned touch=0;
-        touchEnabled=!mouseOnly && PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)) && touch==1;   // the mouse is no digitizer
+        unsigned touch=0,split=1;
+        PE_parse_boot_argn("sheng-touch-split",&split,sizeof(split));
+        // Keep the keyboard+consumer service separate from the built-in touch digitizer when split=1 (default),
+        // so backboardd never misclassifies the keyboard as a digitizer and drops key/Home events.
+        touchEnabled=touchOnly || (!mouseOnly && !split && PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)) && touch==1);
         if(mouseOnly) {
             PE_parse_boot_argn("opi5-mouse-demo",&demoSecs,sizeof(demoSecs));
             PE_parse_boot_argn("opi5-mouse-click",&demoClick,sizeof(demoClick));

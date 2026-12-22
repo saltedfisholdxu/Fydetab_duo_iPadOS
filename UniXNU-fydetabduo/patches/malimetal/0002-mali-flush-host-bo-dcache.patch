@@ -1,0 +1,25 @@
+--- a/Mali.cpp
++++ b/Mali.cpp
+@@ -292,6 +292,7 @@
+ 
+ extern "C" void pmap_set_cache_attributes(unsigned int pn, unsigned int attributes);
+ extern "C" vm_offset_t ml_static_ptovirt(vm_offset_t paddr);
++extern "C" void FlushPoC_DcacheRegion(vm_offset_t addr, unsigned length);
+ 
+ const unsigned char kFirmware[] = {
+ #include "mali_csffw.inc"
+@@ -1110,9 +1111,13 @@
+     IOByteCount length = 0;
+     const uint64_t pa = bo->host->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
+     if (!pa || (pa & 0xfff) || length < 0x1000 || pa + length > (1ull << 40)) { boFree(bo); return refuse("physical segment", pa, length); }
+-    for (IOByteCount in = 0; in + 0x1000 <= length && off < bo->size; in += 0x1000, off += 0x1000)
+-      bo->pages[off >> 12] = pa + in;
++    for (IOByteCount in = 0; in + 0x1000 <= length && off < bo->size; in += 0x1000, off += 0x1000) {
++      const uint64_t pagePa = pa + in;
++      bo->pages[off >> 12] = pagePa;
++      if (vm_offset_t kv = ml_static_ptovirt(static_cast<vm_offset_t>(pagePa))) FlushPoC_DcacheRegion(kv, 0x1000);
++    }
+   }
++  __asm__ volatile("dsb sy" ::: "memory");
+   return bo;
+ }

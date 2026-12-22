@@ -41,11 +41,11 @@ void native_hid_live_checkpoint(IOService *device);
 bool native_hid_input_requested(void);
 void evb10_hid_input_start(IOService *resource);
 }
-// No touch controller on this board yet: empty finger set so NativeHidInput still publishes a digitizer.
+// Weak touch controller symbols: overridden by FydetabPower (Himax HX83121 on I2C4) when linked.
 extern "C" {
-volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
-volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
-void native_touch_set_sink(void (*)(void *), void *) {}
+__attribute__((weak)) volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
+__attribute__((weak)) volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
+__attribute__((weak)) void native_touch_set_sink(void (*)(void *), void *) {}
 }
 static unsigned autoConfigured,autoFirst,autoCount,autoInterval,autoSent;
 static uint64_t autoNext,autoFrequency;
@@ -171,7 +171,7 @@ void evb10_hid_input_start(IOService *resource) {
         if(attached)device->detach(resource);
         OSSafeReleaseNULL(device);native_hid_input_object=0;
     }
-    unsigned touchHid=0,split=0;
+    unsigned touchHid=0,split=1;
     PE_parse_boot_argn("sheng-touch-split",&split,sizeof(split));
     if(started && split==1 && PE_parse_boot_argn("sheng-touch-hid",&touchHid,sizeof(touchHid)) && touchHid==1) {
         IOService *touch=native_hid_touch_allocate();

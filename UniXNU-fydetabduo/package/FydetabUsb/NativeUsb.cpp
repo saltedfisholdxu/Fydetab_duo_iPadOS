@@ -43,6 +43,8 @@ volatile int32_t native_usb_mouse_dy = 0;
 volatile int32_t native_usb_mouse_wheel = 0;
 volatile uint32_t native_usb_mouse_wheel_total = 0;
 volatile uint32_t native_usb_mouse_report_protocol = 0;
+volatile uint32_t native_usb_consumer_seq = 0;
+volatile uint8_t native_usb_consumer_bits = 0;
 }
 
 namespace {
@@ -585,7 +587,31 @@ void publishReport(HidDev *d, const uint8_t *data) {
   if (d->isMouse && d->layout.valid) {
     const MouseLayout &l = d->layout;
     const unsigned skip = l.hasId ? 1 : 0;
-    if (l.hasId && data[0] != l.reportId) return;
+    if (l.hasId && data[0] != l.reportId) {
+      // Composite HID If1 on 1c4f:007c also carries System Control (rid=1) and Consumer Control (rid=2)
+      // for the top-row folio keys (home, power/lock, volume up/down). Decode them into native_usb_consumer_bits
+      // so NativeHidInput emits hardware Report 2 (bit 0 Menu/Home, bit 1 Power, bit 2 Vol+, bit 3 Vol-).
+      static unsigned consumerLog = 0;
+      const uint8_t rid = data[0];
+      const uint16_t u16 = static_cast<uint16_t>(data[1] | (static_cast<uint16_t>(data[2]) << 8));
+      if (consumerLog++ < 16) {
+        printf("fydetab-usb: if1 consumer rid=%u u16=%#x raw=%02x %02x %02x %02x\n",
+               rid, u16, data[0], data[1], data[2], data[3]);
+      }
+      uint8_t bits = 0;
+      if (rid == 1) {
+        if (data[1] & 0x03) bits |= (1u << 1);  // System Power Down / Sleep -> Power
+      } else {
+        if (u16 == 0x0223 || u16 == 0x0040) bits |= (1u << 0);       // AC Home / Menu -> Home
+        else if (u16 == 0x0030 || u16 == 0x019e) bits |= (1u << 1);  // Power / AL Terminal Lock -> Power
+        else if (u16 == 0x00e9) bits |= (1u << 2);                   // Volume Increment
+        else if (u16 == 0x00ea) bits |= (1u << 3);                   // Volume Decrement
+      }
+      native_usb_consumer_bits = bits;
+      bumpSeq(&native_usb_consumer_seq);
+      bumpSeq(&native_usb_hid_reports);
+      return;
+    }
     const unsigned length = (d->maxPacket > skip ? d->maxPacket - skip : 0);
     const int32_t buttons = fieldValue(data + skip, length, l.buttons), dx = fieldValue(data + skip, length, l.x),
                   dy = fieldValue(data + skip, length, l.y), wheel = fieldValue(data + skip, length, l.wheel);

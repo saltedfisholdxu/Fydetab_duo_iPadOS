@@ -42,6 +42,7 @@ archives = [
   "build-fydetabduo-drivers.py Mali",
   "build-fydetab-vop-direct.py",
   "build-fydetabduo-usb.py",
+  "build-fydetabduo-power.py",
   "build-fydetabduo-display.py",
 ]
 
@@ -54,7 +55,7 @@ dram_size = "0xF8000000"
 panic_screen = false
 trust_cache_sha256 = [
   "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
-  "6e7c5aecc652cf634f537f973a10b11dcc5234a4515bbc27f949b2e2533fe434",
+  "bc783b9cadee7619139350c931c14943fa67d2365fc79c76176f072bb70a4d30",
 ]
 
 # Phase 3 default boot arguments (under 1000-byte limit):
@@ -107,6 +108,9 @@ kernel_args = [
   "mali-sched-wait=2",
   "mali-ycbcr-filter=device",
   "mali-aflush=1",
+  "mali-pll=1",
+  "mali-div=1",
+  "mali-epri=50",
 ]
 
 [payload.adt]

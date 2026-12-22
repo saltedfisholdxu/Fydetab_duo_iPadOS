@@ -789,6 +789,8 @@ static void opi5_hid_load(void) {
 }
 // package/FydetabUsb: OHCI + GL852G Hub + 1c4f:007c magnetic folio keyboard & touchpad.
 extern "C" void fydetab_usb_start(void);
+// package/FydetabPower: HYM8563 RTC (I2C6 0x51), SBS Battery (I2C5 0x0b), Himax HX83121 Touch (I2C4 0x48).
+extern "C" void fydetab_power_start(void) __attribute__((weak_import));
 // package/Mali: the Mali-G610 bring-up (mali=<milestone>); returns at once without that argument.
 extern "C" void mali_start(void);
 void native_legacy_display_late_probe(void);
@@ -802,6 +804,7 @@ static void legacy_late_probe_body(void) {
     native_keystore_probe();
     opi5_hid_load();
     fydetab_usb_start();
+    if(&fydetab_power_start)fydetab_power_start();
     mali_start();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");

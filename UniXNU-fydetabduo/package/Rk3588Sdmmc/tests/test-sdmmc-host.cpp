@@ -28,6 +28,16 @@ struct MockDwMshc {
   uint32_t busWidth = 1;
   bool highSpeed = false;
 
+  // Synthetic 32-bit IDMAC address space mapped onto host arrays
+  uint32_t dmaDescBasePhys = 0x62100000u;
+  sdmmc::IdmacDesc *dmaDescs = nullptr;
+  uint32_t dmaDescCap = 0;
+  uint32_t dmaDataBasePhys = 0x62101000u;
+  uint8_t *dmaData = nullptr;
+  uint32_t dmaDataCap = 0;
+  bool injectDmaFbe = false;
+  uint32_t dmaTransfers = 0;
+
   MockDwMshc() : disk(static_cast<size_t>(cardBlocks) * sdmmc::kBlockBytes, 0) {
     regs[sdmmc::kRegVerid / 4] = 0x5342270au;
     regs[sdmmc::kRegFifoth / 4] = (255u << 16) | 128u;
@@ -69,6 +79,15 @@ struct MockDwMshc {
     }
     if (off == sdmmc::kRegRintsts) {
       regs[off / 4] &= ~val;
+      return;
+    }
+    if (off == sdmmc::kRegIdsts) {
+      regs[off / 4] &= ~val;
+      return;
+    }
+    if (off == sdmmc::kRegBmod) {
+      // SWR self-clears immediately
+      regs[off / 4] = val & ~sdmmc::kBmodSwr;
       return;
     }
     if (off == sdmmc::kRegCtrl) {
@@ -146,6 +165,47 @@ struct MockDwMshc {
         const uint32_t bytes = regs[sdmmc::kRegBytcnt / 4];
         const bool autoStop = (cmd & sdmmc::kCmdAutoStop) != 0;
         assert(autoStop == (idx == 18));
+        const bool idmac = (regs[sdmmc::kRegCtrl / 4] & sdmmc::kCtrlIdmacEn) != 0 &&
+                           (regs[sdmmc::kRegBmod / 4] & sdmmc::kBmodDe) != 0;
+        if (idmac) {
+          if (injectDmaFbe) {
+            injectDmaFbe = false;
+            regs[sdmmc::kRegIdsts / 4] |= sdmmc::kIdstsFbe;
+            break;
+          }
+          assert(dmaDescs != nullptr && dmaData != nullptr);
+          uint32_t curPhys = regs[sdmmc::kRegDbaddr / 4];
+          uint32_t copied = 0;
+          uint32_t steps = 0;
+          while (curPhys != 0 && steps < dmaDescCap) {
+            assert(curPhys >= dmaDescBasePhys);
+            const uint32_t idxDesc = (curPhys - dmaDescBasePhys) / static_cast<uint32_t>(sizeof(sdmmc::IdmacDesc));
+            assert(idxDesc < dmaDescCap);
+            sdmmc::IdmacDesc &d = dmaDescs[idxDesc];
+            assert((d.des0 & sdmmc::kIdmacOwn) != 0);
+            if (steps == 0) assert((d.des0 & sdmmc::kIdmacFs) != 0);
+            const uint32_t len = d.des1 & 0x1fffu;
+            assert(d.des2 >= dmaDataBasePhys && (d.des2 - dmaDataBasePhys) + len <= dmaDataCap);
+            memcpy(dmaData + (d.des2 - dmaDataBasePhys),
+                   disk.data() + static_cast<size_t>(arg) * 512 + copied, len);
+            d.des0 &= ~sdmmc::kIdmacOwn;
+            copied += len;
+            steps++;
+            if (d.des0 & sdmmc::kIdmacLd) {
+              assert((d.des0 & sdmmc::kIdmacCh) == 0);
+              assert((d.des0 & sdmmc::kIdmacDic) == 0);
+              assert(d.des3 == 0);
+              break;
+            }
+            assert((d.des0 & sdmmc::kIdmacCh) != 0);
+            curPhys = d.des3;
+          }
+          assert(copied == bytes);
+          dmaTransfers++;
+          regs[sdmmc::kRegIdsts / 4] |= sdmmc::kIdstsRi;
+          regs[sdmmc::kRegRintsts / 4] |= sdmmc::kIntDto | (autoStop ? sdmmc::kIntAcd : 0u);
+          break;
+        }
         rxFifo.resize(bytes / 4);
         for (uint32_t i = 0; i < bytes / 4; ++i) {
           const size_t off = static_cast<size_t>(arg) * 512 + i * 4;
@@ -199,14 +259,47 @@ int main() {
   assert(host.card.clockKhz == 52000);
   assert(host.card.capacityBlocks == 65536);
 
-  // Single-block and multi-block read equality
-  uint8_t bufA[512 * 8] = {}, bufB[512 * 8] = {};
+  // Single-block and multi-block PIO read equality
+  uint8_t bufA[512 * 24] = {}, bufB[512 * 24] = {}, bufDma[512 * 24] = {};
   host.setMultiBlock(false);
-  assert(host.readBlocks(4, 8, bufA) == sdmmc::kOk);
+  assert(host.readBlocks(4, 24, bufA) == sdmmc::kOk);
   host.setMultiBlock(true);
-  assert(host.readBlocks(4, 8, bufB) == sdmmc::kOk);
+  assert(host.readBlocks(4, 24, bufB) == sdmmc::kOk);
   assert(memcmp(bufA, bufB, sizeof(bufA)) == 0);
   assert(bufA[0] == static_cast<uint8_t>((4 * 37) & 0xff));
+
+  // 32-bit IDMAC multi-descriptor (3 x 4 KiB = 24 blocks) DMA read + CRC equality + automatic PIO fallback on FBE
+  std::vector<sdmmc::IdmacDesc> descPool(64);
+  std::vector<uint8_t> dataPool(256 * 1024, 0);
+  mock.dmaDescs = descPool.data();
+  mock.dmaDescCap = static_cast<uint32_t>(descPool.size());
+  mock.dmaData = dataPool.data();
+  mock.dmaDataCap = static_cast<uint32_t>(dataPool.size());
+
+  sdmmc::DmaPool pool;
+  pool.descPhys = mock.dmaDescBasePhys;
+  pool.descVirt = descPool.data();
+  pool.maxDescs = static_cast<uint32_t>(descPool.size());
+  pool.dataPhys = mock.dmaDataBasePhys;
+  pool.dataVirt = dataPool.data();
+  pool.maxBytes = static_cast<uint32_t>(dataPool.size());
+  host.attachDma(pool);
+  host.setDma(true);
+  assert(host.dmaEnabled());
+
+  assert(host.readBlocks(4, 24, bufDma) == sdmmc::kOk);
+  assert(memcmp(bufA, bufDma, sizeof(bufA)) == 0);
+  assert(mock.dmaTransfers == 1);
+  assert(host.stats.dmaBlocks == 24);
+  assert(host.dmaFailures() == 0);
+
+  // Inject an IDMAC fatal bus error -> verify seamless fallback to PIO with intact data!
+  memset(bufDma, 0, sizeof(bufDma));
+  mock.injectDmaFbe = true;
+  assert(host.readBlocks(4, 24, bufDma) == sdmmc::kOk);
+  assert(memcmp(bufA, bufDma, sizeof(bufA)) == 0);
+  assert(host.dmaFailures() == 1);
+  host.setDma(false);
 
   // Write safety gate must refuse writes by default and outside allowed window
   uint8_t pattern[512 * 2];
@@ -224,6 +317,6 @@ int main() {
   host.clearWriteRange();
   assert(host.writeBlocks(200, 1, pattern) == sdmmc::kErrWriteDenied);
 
-  printf("PASS: test-sdmmc-host (init, CSD v2, 4-bit HS, single/multi PIO read/write, write gate)\n");
+  printf("PASS: test-sdmmc-host (init, CSD v2, 4-bit HS, PIO, 32-bit IDMAC DMA + FBE fallback, write gate)\n");
   return 0;
 }

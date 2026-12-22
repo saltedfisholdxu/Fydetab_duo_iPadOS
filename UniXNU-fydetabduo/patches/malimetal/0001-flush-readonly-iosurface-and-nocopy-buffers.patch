@@ -1,0 +1,80 @@
+--- a/metal-plugin/frontend/NativeBridgeMetalFrontend.mm
++++ b/metal-plugin/frontend/NativeBridgeMetalFrontend.mm
+@@ -70,6 +70,8 @@
+   const uintptr_t end = std::min<uintptr_t>(to, (uintptr_t)address + size);
+   if (info.protection & VM_PROT_WRITE)
+    for (uintptr_t p = std::max<uintptr_t>(from, (uintptr_t)address) & ~(uintptr_t)(line - 1); p < end; p += line) __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
++  else if (info.protection & VM_PROT_READ)
++   for (uintptr_t p = std::max<uintptr_t>(from, (uintptr_t)address) & ~(uintptr_t)(line - 1); p < end; p += line) __asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
+   from = (uintptr_t)address + size;
+  }
+  __asm__ volatile("dsb sy" : : : "memory");
+@@ -1234,8 +1236,20 @@
+  if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return;
+  std::vector<std::pair<uintptr_t,size_t>> ranges;
+  ranges.reserve(surfaces.count);
+- for(NBTexture *texture in surfaces)if(texture.surface)
+-  ranges.emplace_back(reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface));
++ for(id obj in surfaces) {
++  if([obj isKindOfClass:[NBTexture class]]) {
++   NBTexture *texture=(NBTexture *)obj;
++   if(texture.surface)
++    ranges.emplace_back(reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface));
++   else if(texture.buffer && texture.buffer.wrapped) {
++    const size_t span=(texture.rowBytes && texture.descriptor.height)?(size_t)texture.rowBytes*(size_t)texture.descriptor.height:(size_t)texture.buffer.length;
++    if(span)ranges.emplace_back(reinterpret_cast<uintptr_t>(texture.buffer.wrapped)+texture.offset,span);
++   }
++  } else if([obj isKindOfClass:[NBBuffer class]]) {
++   NBBuffer *buffer=(NBBuffer *)obj;
++   if(buffer.wrapped && buffer.length)ranges.emplace_back(reinterpret_cast<uintptr_t>(buffer.wrapped),(size_t)buffer.length);
++  }
++ }
+  std::sort(ranges.begin(),ranges.end());
+  const auto last=std::unique(ranges.begin(),ranges.end());
+  gSurfaceFlushDuplicates+=(uint64_t)(ranges.end()-last);
+@@ -2265,6 +2279,7 @@
+ - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
+  if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
++ if(buffer && [(NBBuffer *)buffer wrapped])[_commandBuffer.surfaces addObject:buffer];
+  if(stage==1 && index==1){_vertexBuffer1=buffer;_vertexOffset1=offset;}
+  if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
+  if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
+@@ -2290,7 +2305,7 @@
+  if(stage==2 && index<16)_fragmentWallpaper[index]=wallpaperFit() && texture && _fragmentFormats[index]==500 && wallpaperTexture((NBTexture *)texture);
+  if(texture)[_commandBuffer.resourceOwners addObject:texture];
+  [self dumpBind:texture index:index stage:stage+4];
+- if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
++ if(texture && ([(NBTexture *)texture surface] || ([(NBTexture *)texture buffer] && [[(NBTexture *)texture buffer] wrapped])))[_commandBuffer.surfaces addObject:texture];
+  if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
+  ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+ }
+@@ -2596,7 +2611,10 @@
+ #define NB_OBJECTS(...) ((__unsafe_unretained id[]){__VA_ARGS__})
+ - (bool)buffers:(__unsafe_unretained id *)objects count:(size_t)count {
+  for(size_t i=0;i<count;i++)if(![objects[i] isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"missing or foreign blit buffer"];return false;}
+- for(size_t i=0;i<count;i++)[self.commandBuffer.resourceOwners addObject:objects[i]];
++ for(size_t i=0;i<count;i++) {
++  [self.commandBuffer.resourceOwners addObject:objects[i]];
++  if([(NBBuffer *)objects[i] wrapped])[self.commandBuffer.surfaces addObject:objects[i]];
++ }
+  return true;
+ }
+ - (bool)textures:(__unsafe_unretained id *)objects count:(size_t)count {
+@@ -2604,7 +2622,7 @@
+   id o=objects[i];
+   if(![o isKindOfClass:[NBTexture class]]){[self.commandBuffer refuse:@"missing or foreign blit texture"];return false;}
+   [self.commandBuffer.resourceOwners addObject:o];
+-  if([(NBTexture *)o surface])[self.commandBuffer.surfaces addObject:o];
++  if([(NBTexture *)o surface] || ([(NBTexture *)o buffer] && [[(NBTexture *)o buffer] wrapped]))[self.commandBuffer.surfaces addObject:o];
+  }
+  return true;
+ }
+@@ -4170,6 +4188,7 @@
+   NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
+  }
+  gNoCopyAll++;if(context)gNoCopyMade++;
++ if(pointer && length)sys_dcache_flush(pointer,length);
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.wrapped=pointer;
+  return (id<MTLBuffer>)buffer;
+ }

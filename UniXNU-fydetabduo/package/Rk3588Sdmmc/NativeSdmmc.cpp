@@ -51,10 +51,12 @@
 #include "SdmmcHost.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" vm_offset_t ml_static_ptovirt(vm_offset_t paddr);
 extern "C" unsigned long gPhysBase, gPhysSize;
 extern "C" void fydetab_usb_start(void) __attribute__((weak_import));
+extern "C" void fydetab_rtc_early_init(void) __attribute__((weak_import));
 
 static_assert(sizeof(IOService) == 0x88, "IOService layout differs from the original kernelcache");
 static_assert(sizeof(IOBlockStorageDevice) == 0x90, "IOBlockStorageDevice layout differs from the original kernelcache");
@@ -114,9 +116,15 @@ __attribute__((weak)) bool sheng_sched_has_active_gpu_render(void) { return fals
 
 namespace {
 
-constexpr uint32_t kChunkBlocks = sdmmc::kMaxRunBlocks;  // 64 KiB bounce buffer
+constexpr uint32_t kChunkBlocks = sdmmc::kMaxRunBlocks;  // 256 KiB bounce buffer (matches 64 x 4 KiB IDMAC)
 constexpr uint32_t kChunkBytes = kChunkBlocks * sdmmc::kBlockBytes;
-constexpr unsigned kRequestLogLines = 48;
+constexpr unsigned kRequestLogLines = 4;
+
+// Free lower-bank 32-bit DRAM (FydetabUsb uses 0x62000000..0x6201FFFF; UEFI free lower bank is 0x40000000..0xE6189000).
+constexpr uint32_t kSdmmcDmaPhys = 0x62100000u;
+constexpr uint32_t kSdmmcDmaDescBytes = 0x1000u;           // 4 KiB = up to 256 descriptors (we use 64)
+constexpr uint32_t kSdmmcDmaDataBytes = 256u * 1024u;      // 256 KiB = 512 blocks
+constexpr uint32_t kSdmmcDmaTotalBytes = kSdmmcDmaDescBytes + kSdmmcDmaDataBytes;
 
 constexpr uint64_t kSysGrfSocCon6Phys = 0xfd58c318ull;
 constexpr uint64_t kGpio4Phys = 0xfec50000ull;
@@ -238,6 +246,7 @@ class NativeSdmmc : public IOService {
     native_emmc_read_calls = native_emmc_read_calls + 1;
     native_emmc_read_blocks = host.stats.blocks;
     native_emmc_read_us = host.stats.readUs;
+    native_emmc_dma_blocks = host.stats.dmaBlocks;
     IOLockUnlock(gate);
     if (result == sdmmc::kOk) return kIOReturnSuccess;
     return (result == sdmmc::kErrCmdTimeout || result == sdmmc::kErrDataTimeout) ? kIOReturnTimeout : kIOReturnIOError;
@@ -1117,11 +1126,14 @@ void NativeSdmmc::probeUserdata() {
   if (host.readBlocks(userdataFirst, 1, block) != sdmmc::kOk) return;
   hexLine("userdata head", userdataFirst, block, 16);
 
-  uint32_t want = bootArg("sdmmc-probe", 1024);
+  uint32_t want = bootArg("sdmmc-probe", 128);
   if (!want) {
     const bool multi = bootArg("sdmmc-multi", 1) != 0;
+    const bool wantDma = bootArg("sdmmc-dma", 1) != 0;
     host.setMultiBlock(multi);
     native_emmc_multi_block = multi ? 1 : 0;
+    host.setDma(wantDma);
+    native_emmc_dma = host.dmaEnabled() ? 1 : 0;
     return;
   }
   const uint32_t chunk = sdmmc::kMaxRunBlocks;
@@ -1141,8 +1153,9 @@ void NativeSdmmc::probeUserdata() {
   auto rate = [&](uint64_t us) {
     return us ? ull(static_cast<uint64_t>(want) * sdmmc::kBlockBytes * 1000000ull / 1024 / us) : 0ull;
   };
-  uint32_t crcA = 0, crcB = 0, crcC = 0;
-  uint64_t usA = 0, usB = 0, usC = 0;
+  uint32_t crcA = 0, crcB = 0, crcC = 0, crcD = 0;
+  uint64_t usA = 0, usB = 0, usC = 0, usD = 0;
+  host.setDma(false);
   host.setMultiBlock(false);
   if (pass(userdataFirst, crcA, usA) && pass(userdataFirst, crcB, usB)) {
     IOLog("NativeSdmmc: probe %u blocks 1-by-1: crc 0x%08x/0x%08x (%s) %llu KiB/s\n", want, crcA, crcB,
@@ -1155,6 +1168,17 @@ void NativeSdmmc::probeUserdata() {
             ranOk ? "ok" : "FAIL", crcC, crcC == crcA ? "match" : "MISMATCH", rate(usC));
       host.setMultiBlock(keep);
       native_emmc_multi_block = keep ? 1 : 0;
+      if (keep && bootArg("sdmmc-dma", 1)) {
+        host.setDma(true);
+        if (host.dmaEnabled()) {
+          bool dmaOk = pass(userdataFirst, crcD, usD);
+          bool keepDma = dmaOk && crcD == crcA && host.dmaFailures() == 0;
+          IOLog("NativeSdmmc: probe %u blocks dma(%u): %s crc 0x%08x (%s) %llu KiB/s\n", want, chunk,
+                dmaOk ? "ok" : "FAIL", crcD, crcD == crcA ? "match" : "MISMATCH", rate(usD));
+          host.setDma(keepDma);
+          native_emmc_dma = keepDma ? 1 : 0;
+        }
+      }
     }
   }
   IOFreeData(buffer, chunk * sdmmc::kBlockBytes);
@@ -1178,6 +1202,8 @@ bool NativeSdmmc::start(IOService *provider) {
     thread_t thread = nullptr;
     if (kernel_thread_start(pmgrNubPublisher, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
   }
+  // Register HYM8563 hardware RTC early so wall-clock time is real before APFS/SpringBoard start.
+  if (&fydetab_rtc_early_init) fydetab_rtc_early_init();
   // Start magnetic folio keyboard/touchpad OHCI+Hub driver early (works in Phase 2 console & Phase 3 GUI).
   if (&fydetab_usb_start) fydetab_usb_start();
 
@@ -1205,6 +1231,19 @@ bool NativeSdmmc::start(IOService *provider) {
 
   ensureSdmmcPins();
   host.attach(&kPlatform, reinterpret_cast<void *>(static_cast<uintptr_t>(mapping->getVirtualAddress())), 52000);
+  if (bootArg("sdmmc-dma", 1)) {
+    if (vm_offset_t dmaVirt = ml_io_map_wcomb(static_cast<vm_offset_t>(kSdmmcDmaPhys), kSdmmcDmaTotalBytes)) {
+      sdmmc::DmaPool pool;
+      pool.descPhys = kSdmmcDmaPhys;
+      pool.descVirt = reinterpret_cast<sdmmc::IdmacDesc *>(dmaVirt);
+      pool.maxDescs = 64;
+      pool.dataPhys = kSdmmcDmaPhys + kSdmmcDmaDescBytes;
+      pool.dataVirt = reinterpret_cast<uint8_t *>(dmaVirt + kSdmmcDmaDescBytes);
+      pool.maxBytes = kSdmmcDmaDataBytes;
+      host.attachDma(pool);
+      IOLog("NativeSdmmc: 32-bit IDMAC bounce pool phys 0x%08x (%u KiB)\n", kSdmmcDmaPhys, kSdmmcDmaDataBytes >> 10);
+    }
+  }
   gate = IOLockAlloc();
   if (!gate) return false;
 
