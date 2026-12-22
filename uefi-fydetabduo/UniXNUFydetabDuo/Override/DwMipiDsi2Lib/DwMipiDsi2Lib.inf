@@ -1,0 +1,63 @@
+#/** @file
+#
+#  Synopsys DesignWare MIPI DSI2 controller driver (UniXNU Fydetab Duo override)
+#
+#  Shadows upstream Silicon/Rockchip/Library/DisplayLib/DwMipiDsi2Lib.inf via
+#  PACKAGES_PATH without modifying refs/edk2-rk3588:
+#    1. Calls rockchip_panel_init() BEFORE dw_mipi_dsi2_enable() so CSOT
+#       PNC357DB1-4 resets while MIPI lanes are in LP11 and receives PPS + all
+#       DCS init commands + SLPOUT/DISPON cleanly in COMMAND_MODE.
+#    2. Increases CMD_PKT_STATUS_TIMEOUT_US from 1 ms to 20 ms for long LPM cmds.
+#    3. Records exact init telemetry in volatile UEFI variable "Dsi2Diag".
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+#**/
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = DwMipiDsi2Lib
+  FILE_GUID                      = aa11f6f3-96a8-45f9-b757-47e1c793d409
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = DwMipiDsi2Init
+
+[Sources.common]
+  DwMipiDsi2Lib.c
+  drm_dsc.c
+  drm_mipi_dsi.c
+  rockchip_phy.c
+  samsung_mipi_dcphy.c
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiLib
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  TimerLib
+  DebugLib
+  IoLib
+  BaseLib
+  BaseMemoryLib
+  MemoryAllocationLib
+  RockchipDisplayLib
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  Silicon/Rockchip/RockchipPkg.dec
+  Silicon/Rockchip/RK3588/RK3588.dec
+
+[Pcd]
+  gRK3588TokenSpaceGuid.PcdDisplayConnectorsMask
+
+[Protocols]
+  gRockchipConnectorProtocolGuid        ## PRODUCES
+  gRockchipDsiPanelProtocolGuid         ## CONSUMES
+
+[BuildOptions]
+  GCC:*_*_AARCH64_CC_FLAGS        = -Wno-error=unused-function -Wno-error=unused-variable
+  CLANGDWARF:*_*_AARCH64_CC_FLAGS = -Wno-error=unused-function -Wno-error=unused-variable
+
+[Depex]
+  gRockchipPlatformConfigAppliedProtocolGuid

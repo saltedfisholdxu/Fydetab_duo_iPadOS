@@ -1,0 +1,136 @@
+schema_version = 2
+
+[board]
+name = "fydetabduo"
+soc = "RK3588"
+description = "Fyde Innovations Fydetab Duo (Rockchip RK3588S)"
+kit = "fydetabduo"
+soc_source = "rk3588"
+os_profile = "ipados-17.7.11-21H461"
+
+# Samsung 256 GiB microSD layout (zero-brick bring-up; internal eMMC untouched):
+#   LBA 64..2047          : Rockchip SPL idblock.bin
+#   LBA 2048..18431       : Part 1 'uboot' (8 MiB, uefi-fydetabduo FIT + NV store @ 0x7C0000)
+#   LBA 20480..544767     : Part 2 'ESP'   (256 MiB FAT32, UniXNU payload & unixnu.toml)
+#   LBA 544768..134762495 : Part 3 'userdata' (64 GiB, 1 MiB aligned: SHNGROOT + Data window at end)
+[userdata]
+first_lba = 544768
+last_lba = 134762495
+lba_bytes = 512
+windows = [
+  { name = "OS", component = "OS" },
+  { name = "SystemOS", component = "Cryptex1,SystemOS" },
+]
+
+[kernel]
+defconfig = "fydetabduo_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/rk3588.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+archives = [
+  "build-libpthread-kernel.py",
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "apply-fydetab-armcpu-patches.py",
+  "component:ArmCpu",
+  "component:AppleKeyStoreState",
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  "build-fydetabduo-drivers.py Rk3588Sdmmc",
+  "bind-sdmmc-storage.py",
+  "build-mali-firmware.py",
+  "build-fydetabduo-drivers.py Mali",
+  "build-fydetab-vop-direct.py",
+  "build-fydetabduo-usb.py",
+  "build-fydetabduo-display.py",
+]
+
+[payload]
+volume = "FYDEESP"
+size_mib = 256
+loader = "firmware"
+title = "UniXNU Fydetab Duo"
+dram_size = "0xF8000000"
+panic_screen = false
+trust_cache_sha256 = [
+  "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
+  "df91b6d7607238f0856b862020be8201018f0a61790f0d10ce9d0a544212b0b9",
+]
+
+# Phase 3 default boot arguments (under 1000-byte limit):
+#   console  : -v serial=3 vc_mirror=1 (auto hands screen to UI when NativeLegacyDisplay starts)
+#   storage  : sdmmc=4 persistent 2048 MiB Data window on microSD (internal eMMC disabled in DTS)
+#   cpu      : smp=1 (4x Cortex-A76 + boot A55), wdt-kick=1800
+#   display  : NativeLegacyDisplay on native 1600x2560 CSOT panel (@2x = 800x1280 pt), auto-detected VOP2 direct scanout
+#   input    : IOHIDFamily + NativeHidInput (keyboard + touchpad mouse pointer) fed by FydetabUsb (GL852G + 1c4f:007c)
+#   gpu      : Mali-G610 CSF bring-up (mali=8); Metal addon added in Stage 3B
+kernel_args = [
+  "-v",
+  "serial=3",
+  "vc_mirror=1",
+  "debug=0x144",
+  "-enable_kprintf_spam",
+  "sdmmc=4",
+  "offline-apfs-load=1",
+  "sdmmc-root-trust=1",
+  "emmc-systemos-union=1",
+  "emmc-data-mount=1",
+  "sdmmc-data-size=2048",
+  "sdmmc-data-persist=1",
+  "smp=1",
+  "armcpu-self-ipi=1",
+  "armcpu-mmio-sgi=0",
+  "cpumask=31",
+  "sched-slowcpus=240",
+  "wdt-kick=1800",
+  "offline-mobile-graphics-load=1",
+  "offline-legacy-register=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-gop=1",
+  "rk3588-vop-direct=1",
+  "rk3588-vop-fence=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-key-events=1",
+  "sheng-aks=1",
+  "sheng-vsync=60",
+  "fydetab-hid=1",
+  "fydetab-hid-input=1",
+  "sheng-touch-hid=1",
+  "fydetab-usb=5",
+  "mali=8",
+]
+
+[payload.adt]
+chip_id = "0x1"
+unique_chip_id = "required"
+owned_memory_size = "0xF8000000"
+packed_data_ramdisk = false
+# APFS OS volume UUID of iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw
+root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
+
+[device_tree]
+source = "device:dts/fydetabduo.dts"
+include_dirs = ["soc:dts"]
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "GopFramebuffer", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot"]
+
+[adt]
+
+[adt.defaults]
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+
+[adt.product]
+
+[adt.product.string]
+model = "fyde,fydetab-duo"
+
+[adt.product.u32]
+thin-bezel = 1

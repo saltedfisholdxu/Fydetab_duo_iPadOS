@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+/dts-v1/;
+/include/ "rk3588.dtsi"
+
+/ {
+	model = "Fyde Innovations Fydetab Duo";
+	compatible = "fyde,fydetab-duo", "rockchip,rk3588s", "rockchip,rk3588";
+
+	// Verified live UEFI memory map on Fydetab Duo (uefi-fydetabduo v3/v4):
+	//   - Lower bank: 2657 MiB contiguous conventional RAM at 0x40000000..0xE6189000
+	//   - Upper bank: 4096 MiB contiguous conventional RAM at 0x100000000..0x200000000
+	// XNU owns 3.875 GiB (0xF8000000, leaving 128 MiB margin) in the upper 4 GiB run.
+	// 32-bit DMA peripherals (OHCI at 0xfc8c0000) allocate a small non-cacheable bounce
+	// pool in the free lower bank (0x62000000), matching Orange Pi 5.
+	memory@100000000 {
+		device_type = "memory";
+		reg = <1 0x00000000 0 0xF8000000>;
+	};
+};
+
+// UART2 at 0xfeb50000 (1.5 Mbaud, internal test pads). Kept enabled as the primary
+// serial console; vc_mirror=1 mirrors every console character onto the 1600x2560
+// CSOT MIPI DSI framebuffer so boot logs are visible directly on the tablet screen.
+&uart2 { status = "okay"; };
+
+// Internal 256 GiB eMMC (0xfe2e0000) is STRICTLY DISABLED during Phase 2 so FydeOS
+// cannot be modified or damaged while bringing up XNU on the removable microSD card.
+&emmc { status = "disabled"; };
+
+/ {
+	soc {
+		// Removable microSD slot (Synopsys DesignWare MSHC v2.70a at 0xfe2c0000).
+		// SPI 203: NO `interrupts` property (see the note at the top of rk3588.dtsi —
+		// ADT interrupt-parent without AAPL,phandle causes a NULL dereference in IOKit).
+		// Matched by NativeSdmmc (package/Rk3588Sdmmc) via patches/xnu/fydetabduo-sdmmc-personality.patch.
+		sdmmc: mmc@fe2c0000 {
+			compatible = "rockchip,rk3588-dw-mshc";
+			unixnu,adt-name = "sdmmc";
+			reg = <0 0xfe2c0000 0 0x4000>;
+			status = "okay";
+		};
+	};
+};

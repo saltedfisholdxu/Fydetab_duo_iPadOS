@@ -1,0 +1,21 @@
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -72,6 +72,18 @@
+     "     'IONameMatch'     = 'rockchip,rk3588-dwcmshc';"
+     "     'IOProbeScore'    = 1000:32;"
+     "   },"
++    /*
++     * Fydetab Duo: the Synopsys DesignWare MSHC v2.70a removable microSD slot at 0xfe2c0000
++     * (package/Rk3588Sdmmc, class NativeSdmmc). Force-loaded via CONFIG_XNU_EXTRA_LD_ARCHIVES.
++     * Matches /arm-io/sdmmc in dts/fydetabduo.dts while /arm-io/emmc stays disabled for
++     * zero-brick Phase 2 bring-up.
++     */
++    "   {"
++    "     'IOClass'         = NativeSdmmc;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'rockchip,rk3588-dw-mshc';"
++    "     'IOProbeScore'    = 1000:32;"
++    "   },"
+     "   {"
+     "     'IOClass'         = IOExclaveProxy;"
+     "     'IOProviderClass' = IOService;"

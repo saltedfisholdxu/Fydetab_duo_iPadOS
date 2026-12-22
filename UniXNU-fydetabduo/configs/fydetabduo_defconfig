@@ -1,0 +1,20 @@
+# Phase 2 kernel configuration for Fyde Innovations Fydetab Duo (RK3588S).
+# Console + vc_mirror on internal 1600x2560 CSOT panel + Rk3588Sdmmc microSD + FydetabUsb folio keyboard.
+
+CONFIG_XNU_NATIVE_ADRENO=n
+CONFIG_XNU_SOURCE_MOCKFS=n
+CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_NATIVE_UFS=n
+CONFIG_XNU_NATIVE_VIRTIO_BLOCK=n
+CONFIG_XNU_NATIVE_RAM_BLOCK=n
+CONFIG_XNU_NATIVE_VIRTIO_CONSOLE=n
+
+# Force-load Fydetab Duo microSD block driver and USB OHCI+Hub folio HID driver.
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/rk3588-sdmmc/libRk3588Sdmmc.a -Wl,-force_load,{tree}/build/fydetab-usb/libFydetabUsb.a"
+
+# Required for 4 KiB pages on iPadOS 17.7.11 and AMFI trust cache lookup.
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
+CONFIG_XNU_TRUST_CACHE_RUNTIME=y
+CONFIG_XNU_DT_PANIC_REGION=n

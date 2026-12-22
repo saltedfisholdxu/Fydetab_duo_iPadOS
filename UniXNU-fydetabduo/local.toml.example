@@ -1,0 +1,5 @@
+# Copy to local.toml to use a local UniXNU-rk3588-common checkout instead of fetching over the network.
+[[source]]
+kind = "soc"
+name = "rk3588"
+local = "../refs/UniXNU-rk3588-common"

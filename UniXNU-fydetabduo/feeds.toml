@@ -1,0 +1,5 @@
+[[source]]
+kind = "soc"
+name = "rk3588"
+git = "https://github.com/Ken-u/UniXNU-rk3588-common.git"
+commit = "10df4ce8b58a32c80ff08017ea5cca56c83abf90"

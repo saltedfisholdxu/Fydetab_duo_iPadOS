@@ -1,0 +1,42 @@
+# Local caches, upstream reference checkouts, and large build artifacts
+refs/
+out/
+build/
+build-launcher/
+.cache/
+**/.cache/
+.alma-snapshots/
+PLAN.md
+
+# Local machine environment and symlinks
+.env
+**/.env
+UniXNU-fydetabduo/local.toml
+uefi-fydetabduo/upstream
+uefi-fydetabduo/build/
+uefi-fydetabduo/out/
+
+# Generated firmware / GPU binary includes and upstream Mali checkout (cloned via README)
+UniXNU-fydetabduo/package/Mali/
+**/mali_csffw.inc
+**/gpu_files.inc
+
+# Large binary images and Apple IPSW files
+*.ipsw
+*.dmg
+*.img
+*.fd
+*.Fv
+*.itb
+*.macho
+*.bin
+*.blob
+*.addon
+*.tar.gz
+*.o
+*.a
+
+# OS / Python noise
+.DS_Store
+__pycache__/
+*.pyc

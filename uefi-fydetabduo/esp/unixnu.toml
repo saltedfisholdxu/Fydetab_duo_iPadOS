@@ -1,0 +1,46 @@
+version = 1
+
+[boot]
+# Wait indefinitely in Phase 1 so we can verify the 2.5K screen, folio keyboard,
+# and let UniXNUMemMapDxe flush \EFI\UniXNU\boot-diag.txt to this ESP.
+timeout = -1
+rotate = 0
+fallback_timeout = 30
+connect_all = true
+default = "setup"
+
+[ui]
+title = "UniXNU - Fydetab Duo (Phase 1)"
+scale = 3
+logo = true
+layout = "portrait"
+console = "graphics"
+theme = "default"
+
+[[entry]]
+id = "setup"
+title = "Exit to UEFI Setup / Boot Manager"
+type = "action"
+action = "exit"
+enabled = true
+
+[[entry]]
+id = "tools"
+title = "UniXNU Tools"
+type = "action"
+action = "tools"
+enabled = true
+
+[[entry]]
+id = "reboot"
+title = "Reboot Tablet"
+type = "action"
+action = "reset"
+enabled = true
+
+[[entry]]
+id = "shutdown"
+title = "Power Off"
+type = "action"
+action = "shutdown"
+enabled = true

@@ -1,0 +1,14 @@
+# Series of Fydetab Duo board patches, applied after ARM64, SoC (rk3588) and OS (iPadOS 17) series.
+
+# Removable microSD controller (0xfe2c0000): NativeSdmmc personality right after NativeEmmc
+fydetabduo-sdmmc-personality.patch
+# Process exit tracer (evb10-ps=N)
+evb10-exit-trace.patch
+# Owner mmap(PROT_EXEC) grant
+evb10-mmap-grant.patch
+# User-stack thread sampler (evb10-bt*)
+evb10-thread-sample.patch
+# Userland hook: SystemOS union mount, writable Data volume on /private/var, setup skip prefs
+evb10-userland-mounts.patch
+# Framebuffer console mirror (vc_mirror=1) and -v text mode
+evb10-vc-mirror.patch

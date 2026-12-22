@@ -1,0 +1,1382 @@
+Fydetab Duo Read-Only Hardware Probe
+Date: 2026-12-22T11:31:21+08:00
+Kernel: Linux localhost 6.12.54-01180-gb4e10020ba49-dirty #1 SMP PREEMPT Wed, 15 Jul 2026 06:52:15 -0700 aarch64 GNU/Linux
+OS: CHROMEOS_RELEASE_APPID={48AAD24D-4168-41CB-83F0-12BDE4F4EEE3}
+CHROMEOS_BOARD_APPID={48AAD24D-4168-41CB-83F0-12BDE4F4EEE3}
+CHROMEOS_CANARY_APPID={EA8CF5A8-4055-473C-9377-87434B4DFF49}
+DEVICETYPE=CHROMEBOOK
+CHROMEOS_RELEASE_NAME=Chromium OS
+CHROMEOS_AUSERVER=https://up.fydeos.com/service/update2
+CHROMEOS_DEVSERVER=https://devserver.fydeos.com:9999
+CHROMEOS_ARC_VERSION=11931109
+CHROMEOS_ARC_ANDROID_SDK_VERSION=33
+CHROMEOS_RELEASE_BUILDER_PATH=fydetab_duo-fydeos/R56-16700.56.0
+CHROMEOS_RELEASE_KEYSET=devkeys
+CHROMEOS_RELEASE_TRACK=stable-channel
+CHROMEOS_RELEASE_BUILD_TYPE=Release Build v23.1
+CHROMEOS_RELEASE_DESCRIPTION=16700.56.23.24 (Release Build v23.1) stable-channel fydetab_duo-fydeos-com
+CHROMEOS_RELEASE_BOARD=fydetab_duo-fydeos-com
+
+================================================================
+### 1. CPU & Features (/proc/cpuinfo)
+================================================================
+processor	: 0
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x2
+CPU part	: 0xd05
+CPU revision	: 0
+
+processor	: 1
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x2
+CPU part	: 0xd05
+CPU revision	: 0
+
+processor	: 2
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x2
+CPU part	: 0xd05
+CPU revision	: 0
+
+processor	: 3
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x2
+CPU part	: 0xd05
+CPU revision	: 0
+
+processor	: 4
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x4
+CPU part	: 0xd0b
+CPU revision	: 0
+
+processor	: 5
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x4
+CPU part	: 0xd0b
+CPU revision	: 0
+
+processor	: 6
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x4
+CPU part	: 0xd0b
+CPU revision	: 0
+
+processor	: 7
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x4
+CPU part	: 0xd0b
+CPU revision	: 0
+
+
+================================================================
+### 2. Memory & IOMEM (/proc/meminfo & /proc/iomem)
+================================================================
+MemTotal:        7851024 kB
+MemFree:         3011288 kB
+MemAvailable:    5321656 kB
+Buffers:           77272 kB
+Cached:          2778832 kB
+SwapCached:            0 kB
+Active:          2322568 kB
+Inactive:        1479976 kB
+Active(anon):    1398276 kB
+Inactive(anon):        0 kB
+Active(file):     924292 kB
+Inactive(file):  1479976 kB
+Unevictable:      384484 kB
+Mlocked:           20512 kB
+SwapTotal:      15702044 kB
+SwapFree:       15702044 kB
+Dirty:              2464 kB
+Writeback:             0 kB
+AnonPages:       1330940 kB
+Mapped:           955040 kB
+--- /proc/iomem (System RAM / vop / dsi / mmc / usb / i2c / gpu / pcie) ---
+00200000-083fffff : System RAM
+09400000-efffffff : System RAM
+f4000000-f40fffff : fe190000.pcie config
+f4200000-f4ffffff : pcie@fe190000
+fb000000-fb1fffff : fb000000.gpu gpu@fb000000
+fc00c100-fc3fffff : fc000000.usb usb@fc000000
+fc880000-fc8bffff : fc880000.usb usb@fc880000
+fc8c0000-fc8fffff : fc8c0000.usb usb@fc8c0000
+fdd90000-fdd941ff : fdd90000.vop vop
+fde20000-fde2ffff : fde20000.dsi dsi@fde20000
+fe190000-fe19ffff : fe190000.pcie pcie-apb
+fe2c0000-fe2c3fff : fe2c0000.mmc mmc@fe2c0000
+fe2e0000-fe2effff : fe2e0000.mmc mmc@fe2e0000
+fe470000-fe470fff : fe470000.i2s i2s@fe470000
+100000000-1ffffffff : System RAM
+a00000000-a3fffffff : pcie@fe190000
+a41000000-a413fffff : fe190000.pcie pcie-dbi
+
+================================================================
+### 3. Display VOP2 / DSI0 / DSC (/sys/kernel/debug/dri)
+================================================================
+--- /sys/kernel/debug/dri/0/summary ---
+Video Port1: DISABLED
+Video Port2: ACTIVE
+    Connector:DSI-1	Encoder: DSI-207
+	bus_format[100a]: RGB888_1X24
+	overlay_mode[0] output_mode[0] SDR[0] color-encoding[BT.709] color-range[Full]
+    Display mode: 1600x2560p60
+	clk[275000] real_clk[275000] type[48] flag[a]
+	H: 1600 1660 1680 1700
+	V: 2560 2672 2676 2694
+	Fixed H: 1600 1660 1680 1700
+	Fixed V: 2560 2672 2676 2694
+    Esmart2-win0: ACTIVE
+	win_id: 9
+	format: XR24 little-endian (0x34325258) pixel_blend_mode[0] glb_alpha[0xff]
+	color: SDR[0] color-encoding[BT.601] color-range[Limited]
+	rotate: xmirror: 0 ymirror: 0 rotate_90: 0 rotate_270: 0
+	csc: y2r[0] r2y[0] csc mode[0]
+	zpos: 1
+	src: pos[0, 0] rect[1600 x 2560]
+	dst: pos[0, 0] rect[1600 x 2560]
+	buf[0]: addr: 0x0000000007d08000 pitch: 6400 offset: 0
+    Cluster2-win0: ACTIVE
+	win_id: 4
+	format: AR24 little-endian (0x34325241) pixel_blend_mode[0] glb_alpha[0xff]
+	color: SDR[0] color-encoding[BT.601] color-range[Limited]
+	rotate: xmirror: 0 ymirror: 0 rotate_90: 0 rotate_270: 0
+	csc: y2r[0] r2y[0] csc mode[0]
+	zpos: 11
+	src: pos[0, 0] rect[64 x 64]
+	dst: pos[411, 1268] rect[64 x 64]
+	buf[0]: addr: 0x0000000004e20000 pitch: 256 offset: 0
+--- /sys/kernel/debug/dri/128/summary ---
+Video Port1: DISABLED
+Video Port2: ACTIVE
+    Connector:DSI-1	Encoder: DSI-207
+	bus_format[100a]: RGB888_1X24
+	overlay_mode[0] output_mode[0] SDR[0] color-encoding[BT.709] color-range[Full]
+    Display mode: 1600x2560p60
+	clk[275000] real_clk[275000] type[48] flag[a]
+	H: 1600 1660 1680 1700
+	V: 2560 2672 2676 2694
+	Fixed H: 1600 1660 1680 1700
+	Fixed V: 2560 2672 2676 2694
+    Esmart2-win0: ACTIVE
+	win_id: 9
+	format: XR24 little-endian (0x34325258) pixel_blend_mode[0] glb_alpha[0xff]
+	color: SDR[0] color-encoding[BT.601] color-range[Limited]
+	rotate: xmirror: 0 ymirror: 0 rotate_90: 0 rotate_270: 0
+	csc: y2r[0] r2y[0] csc mode[0]
+	zpos: 1
+	src: pos[0, 0] rect[1600 x 2560]
+	dst: pos[0, 0] rect[1600 x 2560]
+	buf[0]: addr: 0x0000000007d08000 pitch: 6400 offset: 0
+    Cluster2-win0: ACTIVE
+	win_id: 4
+	format: AR24 little-endian (0x34325241) pixel_blend_mode[0] glb_alpha[0xff]
+	color: SDR[0] color-encoding[BT.601] color-range[Limited]
+	rotate: xmirror: 0 ymirror: 0 rotate_90: 0 rotate_270: 0
+	csc: y2r[0] r2y[0] csc mode[0]
+	zpos: 11
+	src: pos[0, 0] rect[64 x 64]
+	dst: pos[411, 1268] rect[64 x 64]
+	buf[0]: addr: 0x0000000004e20000 pitch: 256 offset: 0
+--- /sys/kernel/debug/dri/display-subsystem/summary ---
+Video Port1: DISABLED
+Video Port2: ACTIVE
+    Connector:DSI-1	Encoder: DSI-207
+	bus_format[100a]: RGB888_1X24
+	overlay_mode[0] output_mode[0] SDR[0] color-encoding[BT.709] color-range[Full]
+    Display mode: 1600x2560p60
+	clk[275000] real_clk[275000] type[48] flag[a]
+	H: 1600 1660 1680 1700
+	V: 2560 2672 2676 2694
+	Fixed H: 1600 1660 1680 1700
+	Fixed V: 2560 2672 2676 2694
+    Esmart2-win0: ACTIVE
+	win_id: 9
+	format: XR24 little-endian (0x34325258) pixel_blend_mode[0] glb_alpha[0xff]
+	color: SDR[0] color-encoding[BT.601] color-range[Limited]
+	rotate: xmirror: 0 ymirror: 0 rotate_90: 0 rotate_270: 0
+	csc: y2r[0] r2y[0] csc mode[0]
+	zpos: 1
+	src: pos[0, 0] rect[1600 x 2560]
+	dst: pos[0, 0] rect[1600 x 2560]
+	buf[0]: addr: 0x0000000007d08000 pitch: 6400 offset: 0
+    Cluster2-win0: ACTIVE
+	win_id: 4
+	format: AR24 little-endian (0x34325241) pixel_blend_mode[0] glb_alpha[0xff]
+	color: SDR[0] color-encoding[BT.601] color-range[Limited]
+	rotate: xmirror: 0 ymirror: 0 rotate_90: 0 rotate_270: 0
+	csc: y2r[0] r2y[0] csc mode[0]
+	zpos: 11
+	src: pos[0, 0] rect[64 x 64]
+	dst: pos[411, 1268] rect[64 x 64]
+	buf[0]: addr: 0x0000000004e20000 pitch: 256 offset: 0
+--- /sys/kernel/debug/dri/0/state ---
+plane[57]: Esmart1-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=a
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[73]: Cluster1-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=2
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[97]: Esmart2-win0
+	crtc=video_port2
+	fb=230
+		allocated by = DrmThread
+		refcount=2
+		format=XR24 little-endian (0x34325258)
+		modifier=0x0
+		size=1600x2560
+		layers:
+			size[0]=1600x2560
+			pitch[0]=6400
+			offset[0]=0
+			obj[0]:
+				name=0
+				refcount=4
+				start=00000000
+				size=16384000
+				imported=no
+	crtc-pos=1600x2560+0+0
+	src-pos=1600.000000x2560.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=0
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[113]: Cluster2-win0
+	crtc=video_port2
+	fb=221
+		allocated by = DrmThread
+		refcount=1
+		format=AR24 little-endian (0x34325241)
+		modifier=0x0
+		size=64x64
+		layers:
+			size[0]=64x64
+			pitch[0]=256
+			offset[0]=0
+			obj[0]:
+				name=0
+				refcount=3
+				start=00103e80
+				size=16384
+				imported=no
+	crtc-pos=64x64+411+1268
+	src-pos=64.000000x64.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=1
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[137]: Cluster0-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=0
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[153]: Cluster3-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=6
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[169]: Esmart0-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=8
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[185]: Esmart3-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=b
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+crtc[89]: video_port1
+	enable=0
+	active=0
+	self_refresh_active=0
+	planes_changed=0
+	mode_changed=0
+	active_changed=0
+	connectors_changed=0
+	color_mgmt_changed=0
+	plane_mask=0
+--- /sys/kernel/debug/dri/128/state ---
+plane[57]: Esmart1-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=a
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[73]: Cluster1-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=2
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[97]: Esmart2-win0
+	crtc=video_port2
+	fb=230
+		allocated by = DrmThread
+		refcount=2
+		format=XR24 little-endian (0x34325258)
+		modifier=0x0
+		size=1600x2560
+		layers:
+			size[0]=1600x2560
+			pitch[0]=6400
+			offset[0]=0
+			obj[0]:
+				name=0
+				refcount=4
+				start=00000000
+				size=16384000
+				imported=no
+	crtc-pos=1600x2560+0+0
+	src-pos=1600.000000x2560.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=0
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[113]: Cluster2-win0
+	crtc=video_port2
+	fb=221
+		allocated by = DrmThread
+		refcount=1
+		format=AR24 little-endian (0x34325241)
+		modifier=0x0
+		size=64x64
+		layers:
+			size[0]=64x64
+			pitch[0]=256
+			offset[0]=0
+			obj[0]:
+				name=0
+				refcount=3
+				start=00103e80
+				size=16384
+				imported=no
+	crtc-pos=64x64+411+1268
+	src-pos=64.000000x64.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=1
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[137]: Cluster0-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=0
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[153]: Cluster3-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=6
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[169]: Esmart0-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=8
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[185]: Esmart3-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=b
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+crtc[89]: video_port1
+	enable=0
+	active=0
+	self_refresh_active=0
+	planes_changed=0
+	mode_changed=0
+	active_changed=0
+	connectors_changed=0
+	color_mgmt_changed=0
+	plane_mask=0
+--- /sys/kernel/debug/dri/display-subsystem/state ---
+plane[57]: Esmart1-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=a
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[73]: Cluster1-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=2
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[97]: Esmart2-win0
+	crtc=video_port2
+	fb=230
+		allocated by = DrmThread
+		refcount=2
+		format=XR24 little-endian (0x34325258)
+		modifier=0x0
+		size=1600x2560
+		layers:
+			size[0]=1600x2560
+			pitch[0]=6400
+			offset[0]=0
+			obj[0]:
+				name=0
+				refcount=4
+				start=00000000
+				size=16384000
+				imported=no
+	crtc-pos=1600x2560+0+0
+	src-pos=1600.000000x2560.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=0
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[113]: Cluster2-win0
+	crtc=video_port2
+	fb=221
+		allocated by = DrmThread
+		refcount=1
+		format=AR24 little-endian (0x34325241)
+		modifier=0x0
+		size=64x64
+		layers:
+			size[0]=64x64
+			pitch[0]=256
+			offset[0]=0
+			obj[0]:
+				name=0
+				refcount=3
+				start=00103e80
+				size=16384
+				imported=no
+	crtc-pos=64x64+411+1268
+	src-pos=64.000000x64.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=1
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[137]: Cluster0-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=0
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[153]: Cluster3-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=6
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[169]: Esmart0-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=8
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+plane[185]: Esmart3-win0
+	crtc=(null)
+	fb=0
+	crtc-pos=0x0+0+0
+	src-pos=0.000000x0.000000+0.000000+0.000000
+	rotation=1
+	normalized-zpos=b
+	color-encoding=ITU-R BT.601 YCbCr
+	color-range=YCbCr limited range
+	color_mgmt_changed=0
+crtc[89]: video_port1
+	enable=0
+	active=0
+	self_refresh_active=0
+	planes_changed=0
+	mode_changed=0
+	active_changed=0
+	connectors_changed=0
+	color_mgmt_changed=0
+	plane_mask=0
+--- DRM connectors & modes ---
+/sys/class/drm/card0-DP-1: status=disconnected modes=
+/sys/class/drm/card0-DSI-1: status=connected modes=1600x2560 
+/sys/class/drm/card0-Writeback-1: status=unknown modes=
+--- Backlight ---
+/sys/class/backlight/backlight: brightness=147 max=255
+
+================================================================
+### 4. USB Topology & Folio Keyboard 05ac:8502
+================================================================
+/:  Bus 06.Port 1: Dev 1, Class=root_hub, Driver=ohci-platform/1p, 12M
+/:  Bus 05.Port 1: Dev 1, Class=root_hub, Driver=ehci-platform/1p, 480M
+/:  Bus 04.Port 1: Dev 1, Class=root_hub, Driver=ehci-platform/1p, 480M
+    |__ Port 1: Dev 2, If 0, Class=Hub, Driver=hub/2p, 480M
+        |__ Port 1: Dev 3, If 0, Class=Human Interface Device, Driver=usbhid, 1.5M
+        |__ Port 1: Dev 3, If 1, Class=Human Interface Device, Driver=usbhid, 1.5M
+        |__ Port 2: Dev 4, If 0, Class=Video, Driver=uvcvideo, 480M
+        |__ Port 2: Dev 4, If 1, Class=Video, Driver=uvcvideo, 480M
+/:  Bus 03.Port 1: Dev 1, Class=root_hub, Driver=ohci-platform/1p, 12M
+/:  Bus 02.Port 1: Dev 1, Class=root_hub, Driver=xhci-hcd/1p, 5000M
+/:  Bus 01.Port 1: Dev 1, Class=root_hub, Driver=xhci-hcd/1p, 480M
+--- lsusb summary ---
+Bus 002 Device 001: ID 1d6b:0003 Linux Foundation 3.0 root hub
+Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub
+Bus 003 Device 001: ID 1d6b:0001 Linux Foundation 1.1 root hub
+Bus 004 Device 004: ID 1bcf:28c4 Sunplus Innovation Technology Inc. SPCA2650 AV Camera
+Bus 004 Device 003: ID 1c4f:007c SiGma Micro USB Keyboard
+Bus 004 Device 002: ID 05e3:0610 Genesys Logic, Inc. Hub
+Bus 004 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub
+Bus 006 Device 001: ID 1d6b:0001 Linux Foundation 1.1 root hub
+Bus 005 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub
+--- sysfs USB devices (fallback if lsusb minimal) ---
+4-1  05e3:0610  speed=480  prod=USB2.0 Hub  mfg=
+4-1.1  1c4f:007c  speed=1.5  prod=USB Keyboard  mfg=SIGMACHIP
+4-1.2  1bcf:28c4  speed=480  prod=SPCA2650 AV Camera  mfg=STJC-240607-J
+usb1  1d6b:0002  speed=480  prod=xHCI Host Controller  mfg=Linux 6.12.54-01180-gb4e10020ba49-dirty xhci-hcd
+usb2  1d6b:0003  speed=5000  prod=xHCI Host Controller  mfg=Linux 6.12.54-01180-gb4e10020ba49-dirty xhci-hcd
+usb3  1d6b:0001  speed=12  prod=Generic Platform OHCI controller  mfg=Linux 6.12.54-01180-gb4e10020ba49-dirty ohci_hcd
+usb4  1d6b:0002  speed=480  prod=EHCI Host Controller  mfg=Linux 6.12.54-01180-gb4e10020ba49-dirty ehci_hcd
+usb5  1d6b:0002  speed=480  prod=EHCI Host Controller  mfg=Linux 6.12.54-01180-gb4e10020ba49-dirty ehci_hcd
+usb6  1d6b:0001  speed=12  prod=Generic Platform OHCI controller  mfg=Linux 6.12.54-01180-gb4e10020ba49-dirty ohci_hcd
+--- Folio Keyboard 05ac:8502 detailed descriptor ---
+--- GL852G Hub (05e3:) detailed descriptor ---
+can't get debug descriptor: Resource temporarily unavailable
+
+Bus 004 Device 002: ID 05e3:0610 Genesys Logic, Inc. Hub
+Device Descriptor:
+  bLength                18
+  bDescriptorType         1
+  bcdUSB               2.00
+  bDeviceClass            9 Hub
+  bDeviceSubClass         0 
+  bDeviceProtocol         2 TT per port
+  bMaxPacketSize0        64
+  idVendor           0x05e3 Genesys Logic, Inc.
+  idProduct          0x0610 Hub
+  bcdDevice           61.60
+  iManufacturer           0 
+  iProduct                1 USB2.0 Hub
+  iSerial                 0 
+  bNumConfigurations      1
+  Configuration Descriptor:
+    bLength                 9
+    bDescriptorType         2
+    wTotalLength       0x0029
+    bNumInterfaces          1
+    bConfigurationValue     1
+    iConfiguration          0 
+    bmAttributes         0xe0
+      Self Powered
+      Remote Wakeup
+    MaxPower              100mA
+    Interface Descriptor:
+      bLength                 9
+      bDescriptorType         4
+      bInterfaceNumber        0
+      bAlternateSetting       0
+      bNumEndpoints           1
+      bInterfaceClass         9 Hub
+      bInterfaceSubClass      0 
+      bInterfaceProtocol      1 Single TT
+      iInterface              0 
+      Endpoint Descriptor:
+        bLength                 7
+        bDescriptorType         5
+        bEndpointAddress     0x81  EP 1 IN
+        bmAttributes            3
+          Transfer Type            Interrupt
+          Synch Type               None
+          Usage Type               Data
+        wMaxPacketSize     0x0001  1x 1 bytes
+        bInterval              12
+    Interface Descriptor:
+      bLength                 9
+      bDescriptorType         4
+      bInterfaceNumber        0
+      bAlternateSetting       1
+      bNumEndpoints           1
+      bInterfaceClass         9 Hub
+      bInterfaceSubClass      0 
+      bInterfaceProtocol      2 TT per port
+      iInterface              0 
+      Endpoint Descriptor:
+        bLength                 7
+        bDescriptorType         5
+        bEndpointAddress     0x81  EP 1 IN
+        bmAttributes            3
+          Transfer Type            Interrupt
+          Synch Type               None
+          Usage Type               Data
+        wMaxPacketSize     0x0001  1x 1 bytes
+        bInterval              12
+Hub Descriptor:
+  bLength               9
+  bDescriptorType      41
+  nNbrPorts             2
+  wHubCharacteristic 0x00e9
+    Per-port power switching
+    Per-port overcurrent protection
+    TT think time 32 FS bits
+    Port indicators
+  bPwrOn2PwrGood       50 * 2 milli seconds
+  bHubContrCurrent    100 milli Ampere
+  DeviceRemovable    0x00
+  PortPwrCtrlMask    0xff
+ Hub Port Status:
+   Port 1: 0000.0303 lowspeed power enable connect
+   Port 2: 0000.0507 highspeed power suspend enable connect
+Device Qualifier (for other device speed):
+  bLength                10
+  bDescriptorType         6
+  bcdUSB               2.00
+  bDeviceClass            9 Hub
+  bDeviceSubClass         0 
+  bDeviceProtocol         0 Full speed (or root) hub
+  bMaxPacketSize0        64
+  bNumConfigurations      1
+Device Status:     0x0001
+  Self Powered
+--- HID report descriptors (/sys/bus/hid/devices/*05AC*8502*) ---
+
+================================================================
+### 5. PCIe Devices (AP6275P Wi-Fi)
+================================================================
+0004:40:00.0 PCI bridge [0604]: Rockchip Electronics Co., Ltd RK3588 [1d87:3588] (rev 01) (prog-if 00 [Normal decode])
+	Control: I/O+ Mem+ BusMaster+ SpecCycle- MemWINV- VGASnoop- ParErr- Stepping- SERR+ FastB2B- DisINTx+
+	Status: Cap+ 66MHz- UDF- FastB2B- ParErr- DEVSEL=fast >TAbort- <TAbort- <MAbort- >SERR- <PERR- INTx-
+	Latency: 0
+	Interrupt: pin A routed to IRQ 122
+	Bus: primary=40, secondary=41, subordinate=41, sec-latency=0
+	I/O behind bridge: [disabled] [16-bit]
+	Memory behind bridge: f4200000-f47fffff [size=6M] [32-bit]
+	Prefetchable memory behind bridge: [disabled] [64-bit]
+	Secondary status: 66MHz- FastB2B- ParErr- DEVSEL=fast >TAbort- <TAbort- <MAbort- <SERR- <PERR-
+	Expansion ROM at f4800000 [virtual] [disabled] [size=64K]
+	BridgeCtl: Parity- SERR+ NoISA- VGA- VGA16- MAbort- >Reset- FastB2B-
+		PriDiscTmr- SecDiscTmr- DiscTmrStat- DiscTmrSERREn-
+	Capabilities: [40] Power Management version 3
+		Flags: PMEClk- DSI- D1+ D2+ AuxCurrent=375mA PME(D0+,D1+,D2-,D3hot+,D3cold-)
+		Status: D0 NoSoftRst+ PME-Enable- DSel=0 DScale=0 PME-
+	Capabilities: [50] MSI: Enable+ Count=16/32 Maskable- 64bit+
+		Address: 00000000fe650040  Data: 0000
+	Capabilities: [70] Express (v2) Root Port (Slot-), IntMsgNum 8
+		DevCap:	MaxPayload 256 bytes, PhantFunc 0
+			ExtTag- RBE+ TEE-IO-
+		DevCtl:	CorrErr+ NonFatalErr+ FatalErr+ UnsupReq+
+			RlxdOrd+ ExtTag- PhantFunc- AuxPwr- NoSnoop-
+			MaxPayload 128 bytes, MaxReadReq 512 bytes
+		DevSta:	CorrErr- NonFatalErr- FatalErr- UnsupReq- AuxPwr- TransPend-
+		LnkCap:	Port #0, Speed 5GT/s, Width x1, ASPM L1, Exit Latency L1 <16us
+			ClockPM- Surprise- LLActRep+ BwNot+ ASPMOptComp+
+		LnkCtl:	ASPM L1 Enabled; RCB 64 bytes, LnkDisable- CommClk+
+			ExtSynch- ClockPM- AutWidDis- BWInt- AutBWInt-
+		LnkSta:	Speed 2.5GT/s, Width x1
+			TrErr- Train- SlotClk+ DLActive+ BWMgmt- ABWMgmt-
+		RootCap: CRSVisible+
+		RootCtl: ErrCorrectable- ErrNon-Fatal- ErrFatal- PMEIntEna+ CRSVisible+
+		RootSta: PME ReqID 0000, PMEStatus- PMEPending-
+		DevCap2: Completion Timeout: Not Supported, TimeoutDis+ NROPrPrP+ LTR+
+			 10BitTagComp- 10BitTagReq- OBFF Via message/WAKE#, ExtFmt+ EETLPPrefix+, MaxEETLPPrefixes 1
+			 EmergencyPowerReduction Not Supported, EmergencyPowerReductionInit-
+			 FRS- LN System CLS Not Supported, TPHComp- ExtTPHComp- ARIFwd+
+			 AtomicOpsCap: Routing- 32bit- 64bit- 128bitCAS-
+		DevCtl2: Completion Timeout: 50us to 50ms, TimeoutDis- ARIFwd-
+			 AtomicOpsCtl: ReqEn- EgressBlck-
+			 IDOReq- IDOCompl- LTR+ EmergencyPowerReductionReq-
+			 10BitTagReq- OBFF Disabled, EETLPPrefixBlk-
+		LnkCap2: Supported Link Speeds: 2.5-5GT/s, Crosslink- Retimer- 2Retimers- DRS-
+		LnkCtl2: Target Link Speed: 5GT/s, EnterCompliance- SpeedDis-
+			 Transmit Margin: Normal Operating Range, EnterModifiedCompliance- ComplianceSOS-
+			 Compliance Preset/De-emphasis: -6dB de-emphasis, 0dB preshoot
+		LnkSta2: Current De-emphasis Level: -3.5dB, EqualizationComplete- EqualizationPhase1-
+			 EqualizationPhase2- EqualizationPhase3- LinkEqualizationRequest-
+			 Retimer- 2Retimers- CrosslinkRes: unsupported
+	Capabilities: [b0] MSI-X: Enable- Count=128 Masked-
+		Vector table: BAR=4 offset=00020000
+		PBA: BAR=4 offset=00028000
+	Capabilities: [100 v2] Advanced Error Reporting
+		UESta:	DLP- SDES- TLP- FCP- CmpltTO- CmpltAbrt- UnxCmplt- RxOF- MalfTLP-
+			ECRC- UnsupReq- ACSViol- UncorrIntErr- BlockedTLP- AtomicOpBlocked- TLPBlockedErr-
+			PoisonTLPBlocked- DMWrReqBlocked- IDECheck- MisIDETLP- PCRC_CHECK- TLPXlatBlocked-
+		UEMsk:	DLP- SDES- TLP- FCP- CmpltTO- CmpltAbrt- UnxCmplt- RxOF- MalfTLP-
+			ECRC- UnsupReq- ACSViol- UncorrIntErr+ BlockedTLP- AtomicOpBlocked- TLPBlockedErr-
+			PoisonTLPBlocked- DMWrReqBlocked- IDECheck- MisIDETLP- PCRC_CHECK- TLPXlatBlocked-
+		UESvrt:	DLP+ SDES+ TLP- FCP+ CmpltTO- CmpltAbrt- UnxCmplt- RxOF+ MalfTLP+
+			ECRC- UnsupReq- ACSViol- UncorrIntErr+ BlockedTLP- AtomicOpBlocked- TLPBlockedErr-
+			PoisonTLPBlocked- DMWrReqBlocked- IDECheck- MisIDETLP- PCRC_CHECK- TLPXlatBlocked-
+		CESta:	RxErr- BadTLP- BadDLLP- Rollover- Timeout- AdvNonFatalErr- CorrIntErr- HeaderOF-
+		CEMsk:	RxErr- BadTLP- BadDLLP- Rollover- Timeout- AdvNonFatalErr- CorrIntErr+ HeaderOF+
+		AERCap:	First Error Pointer: 00, ECRCGenCap+ ECRCGenEn- ECRCChkCap+ ECRCChkEn-
+			MultHdrRecCap- MultHdrRecEn- TLPPfxPres- HdrLogCap-
+		HeaderLog: 00000000 00000000 00000000 00000000
+		RootCmd: CERptEn+ NFERptEn+ FERptEn+
+		RootSta: CERcvd- MultCERcvd- UERcvd- MultUERcvd-
+			 FirstFatal- NonFatalMsg- FatalMsg- IntMsgNum 9
+		ErrorSrc: ERR_COR: 0000 ERR_FATAL/NONFATAL: 0000
+	Capabilities: [148 v1] Secondary PCI Express
+		LnkCtl3: LnkEquIntrruptEn- PerformEqu-
+		LaneErrStat: 0
+	Capabilities: [180 v1] L1 PM Substates
+		L1SubCap: PCI-PM_L1.2+ PCI-PM_L1.1+ ASPM_L1.2- ASPM_L1.1- L1_PM_Substates-
+			  PortCommonModeRestoreTime=10us PortTPowerOnTime=10us
+		L1SubCtl1: PCI-PM_L1.2- PCI-PM_L1.1- ASPM_L1.2- ASPM_L1.1-
+			   T_CommonMode=10us
+		L1SubCtl2: T_PwrOn=10us
+	Capabilities: [190 v1] Vendor Specific Information: ID=0002 Rev=4 Len=100 <?>
+	Kernel driver in use: pcieport
+
+0004:41:00.0 Network controller [0280]: Broadcom Inc. and subsidiaries BCM43752 802.11ax Dual Band Wireless LAN Controller [14e4:449d] (rev 02)
+	Subsystem: Broadcom Inc. and subsidiaries Device [14e4:aae8]
+	Control: I/O- Mem+ BusMaster+ SpecCycle- MemWINV- VGASnoop- ParErr- Stepping- SERR- FastB2B- DisINTx-
+	Status: Cap+ 66MHz- UDF- FastB2B- ParErr- DEVSEL=fast >TAbort- <TAbort- <MAbort- >SERR- <PERR- INTx-
+	Latency: 0
+	Interrupt: pin A routed to IRQ 121
+	Region 0: Memory at f4200000 (64-bit, non-prefetchable) [size=64K]
+	Region 2: Memory at f4400000 (64-bit, non-prefetchable) [size=4M]
+	Capabilities: [48] Power Management version 3
+		Flags: PMEClk- DSI- D1+ D2+ AuxCurrent=0mA PME(D0+,D1+,D2+,D3hot+,D3cold+)
+		Status: D0 NoSoftRst+ PME-Enable- DSel=0 DScale=2 PME-
+	Capabilities: [58] MSI: Enable- Count=1/32 Maskable- 64bit+
+		Address: 0000000000000000  Data: 0000
+	Capabilities: [68] Vendor Specific Information: Len=38 <?>
+	Capabilities: [ac] Express (v2) Endpoint, IntMsgNum 0
+		DevCap:	MaxPayload 512 bytes, PhantFunc 0, Latency L0s <4us, L1 unlimited
+			ExtTag- AttnBtn- AttnInd- PwrInd- RBE+ FLReset+ SlotPowerLimit 0W TEE-IO-
+		DevCtl:	CorrErr+ NonFatalErr+ FatalErr+ UnsupReq+
+			RlxdOrd+ ExtTag- PhantFunc- AuxPwr+ NoSnoop+ FLReset-
+			MaxPayload 128 bytes, MaxReadReq 256 bytes
+		DevSta:	CorrErr- NonFatalErr- FatalErr- UnsupReq- AuxPwr+ TransPend-
+		LnkCap:	Port #0, Speed 2.5GT/s, Width x1, ASPM L1, Exit Latency L1 <32us
+			ClockPM+ Surprise- LLActRep- BwNot- ASPMOptComp+
+		LnkCtl:	ASPM L1 Enabled; RCB 64 bytes, LnkDisable- CommClk+
+			ExtSynch- ClockPM+ AutWidDis- BWInt- AutBWInt-
+		LnkSta:	Speed 2.5GT/s, Width x1
+			TrErr- Train- SlotClk+ DLActive- BWMgmt- ABWMgmt-
+		DevCap2: Completion Timeout: Range ABCD, TimeoutDis+ NROPrPrP- LTR+
+			 10BitTagComp- 10BitTagReq- OBFF Via WAKE#, ExtFmt- EETLPPrefix-
+			 EmergencyPowerReduction Not Supported, EmergencyPowerReductionInit-
+			 FRS- TPHComp- ExtTPHComp-
+			 AtomicOpsCap: 32bit- 64bit- 128bitCAS-
+		DevCtl2: Completion Timeout: 50us to 50ms, TimeoutDis-
+			 AtomicOpsCtl: ReqEn-
+			 IDOReq- IDOCompl- LTR+ EmergencyPowerReductionReq-
+			 10BitTagReq- OBFF Disabled, EETLPPrefixBlk-
+		LnkCap2: Supported Link Speeds: 2.5GT/s, Crosslink- Retimer- 2Retimers- DRS-
+		LnkCtl2: Target Link Speed: 2.5GT/s, EnterCompliance- SpeedDis-
+			 Transmit Margin: Normal Operating Range, EnterModifiedCompliance- ComplianceSOS-
+			 Compliance Preset/De-emphasis: -6dB de-emphasis, 0dB preshoot
+		LnkSta2: Current De-emphasis Level: -3.5dB, EqualizationComplete- EqualizationPhase1-
+			 EqualizationPhase2- EqualizationPhase3- LinkEqualizationRequest-
+			 Retimer- 2Retimers- CrosslinkRes: unsupported
+	Capabilities: [100 v1] Advanced Error Reporting
+		UESta:	DLP- SDES- TLP- FCP- CmpltTO- CmpltAbrt- UnxCmplt- RxOF- MalfTLP-
+			ECRC- UnsupReq- ACSViol- UncorrIntErr- BlockedTLP- AtomicOpBlocked- TLPBlockedErr-
+			PoisonTLPBlocked- DMWrReqBlocked- IDECheck- MisIDETLP- PCRC_CHECK- TLPXlatBlocked-
+		UEMsk:	DLP- SDES- TLP- FCP- CmpltTO- CmpltAbrt- UnxCmplt- RxOF- MalfTLP-
+			ECRC- UnsupReq- ACSViol- UncorrIntErr- BlockedTLP- AtomicOpBlocked- TLPBlockedErr-
+			PoisonTLPBlocked- DMWrReqBlocked- IDECheck- MisIDETLP- PCRC_CHECK- TLPXlatBlocked-
+		UESvrt:	DLP+ SDES+ TLP- FCP+ CmpltTO- CmpltAbrt- UnxCmplt- RxOF+ MalfTLP+
+			ECRC- UnsupReq- ACSViol- UncorrIntErr- BlockedTLP- AtomicOpBlocked- TLPBlockedErr-
+			PoisonTLPBlocked- DMWrReqBlocked- IDECheck- MisIDETLP- PCRC_CHECK- TLPXlatBlocked-
+		CESta:	RxErr- BadTLP- BadDLLP- Rollover- Timeout- AdvNonFatalErr- CorrIntErr- HeaderOF-
+		CEMsk:	RxErr- BadTLP- BadDLLP- Rollover- Timeout- AdvNonFatalErr- CorrIntErr- HeaderOF-
+		AERCap:	First Error Pointer: 00, ECRCGenCap+ ECRCGenEn- ECRCChkCap+ ECRCChkEn-
+			MultHdrRecCap- MultHdrRecEn- TLPPfxPres- HdrLogCap-
+		HeaderLog: 00000000 00000000 00000000 00000000
+	Capabilities: [13c v1] Device Serial Number 00-00-00-ff-ff-00-00-00
+	Capabilities: [150 v1] Power Budgeting <?>
+	Capabilities: [160 v1] Virtual Channel
+		Caps:	LPEVC=0 RefClk=100ns PATEntryBits=1
+		Arb:	Fixed- WRR32- WRR64- WRR128-
+		Ctrl:	ArbSelect=Fixed
+		Status:	InProgress-
+		VC0:	Caps:	PATOffset=00 MaxTimeSlots=1 RejSnoopTrans-
+			Arb:	Fixed- WRR32- WRR64- WRR128- TWRR128- WRR256-
+			Ctrl:	Enable+ ID=0 ArbSelect=Fixed TC/VC=ff
+			Status:	NegoPending- InProgress-
+	Capabilities: [1b0 v1] Latency Tolerance Reporting
+		Max snoop latency: 0ns
+		Max no snoop latency: 0ns
+	Capabilities: [220 v1] Physical Resizable BAR
+		BAR 2: current size: 8MB, supported: 1MB 2MB 4MB
+	Capabilities: [240 v1] L1 PM Substates
+		L1SubCap: PCI-PM_L1.2+ PCI-PM_L1.1+ ASPM_L1.2+ ASPM_L1.1+ L1_PM_Substates+
+			  PortCommonModeRestoreTime=8us PortTPowerOnTime=50us
+		L1SubCtl1: PCI-PM_L1.2- PCI-PM_L1.1- ASPM_L1.2- ASPM_L1.1-
+			   T_CommonMode=0us LTR1.2_Threshold=0ns
+		L1SubCtl2: T_PwrOn=10us
+	Kernel driver in use: pcieh
+	Kernel modules: bcmdhd
+
+--- sysfs PCIe devices ---
+0004:40:00.0  vendor=0x1d87 device=0x3588 class=0x060400 driver=pcieport
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x00000000f4800000 0x00000000f480ffff 0x0000000000046200
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0004:41:00.0  vendor=0x14e4 device=0x449d class=0x028000 driver=pcieh
+0x00000000f4200000 0x00000000f420ffff 0x0000000000140204
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x00000000f4400000 0x00000000f47fffff 0x0000000000140204
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+
+================================================================
+### 6. I2C Bus Devices (sysfs + i2cdetect)
+================================================================
+0-0042  name=rk8602  modalias=of:Nrk8602T(null)Crockchip,rk8602
+0-0043  name=rk8603  modalias=of:Nrk8603T(null)Crockchip,rk8603Crockchip,rk8602
+2-0042  name=rk8602  modalias=of:Nrk8602T(null)Crockchip,rk8602
+3-0019  name=lis2dw12  modalias=of:Nlis2dwT(null)Cst,lis2dw12
+4-0048  name=hxcommon  modalias=of:Nhimax_tsT(null)Chimax,hxcommon
+5-000b  name=sbs-battery  modalias=of:Nsbs-batteryT(null)Csbs,sbs-battery
+6-004e  name=husb311  modalias=of:Nhusb311T(null)Chynetek,husb311
+6-0050  name=pi3dpx1207c  modalias=of:Npi3dpx1207cT(null)Cdiodes,pi3dpx1207c
+6-0051  name=hym8563  modalias=of:Nhym8563T(null)Chaoyu,hym8563
+6-006b  name=sc8886  modalias=of:Nsc8886T(null)Csouthchip,sc8886
+7-0011  name=es8323  modalias=of:Nes8323T(null)Ceverest,es8323
+i2c-0  name=rk3x-i2c  modalias=
+i2c-2  name=rk3x-i2c  modalias=
+i2c-3  name=rk3x-i2c  modalias=
+i2c-4  name=rk3x-i2c  modalias=
+i2c-5  name=rk3x-i2c  modalias=
+i2c-6  name=rk3x-i2c  modalias=
+i2c-7  name=rk3x-i2c  modalias=
+i2c-8  name=rk3x-i2c  modalias=
+i2c-9  name=fde50000.dp  modalias=
+--- i2c-0 ---
+     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f
+00:                         -- -- -- -- -- -- -- -- 
+10: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+20: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+30: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+40: -- -- UU UU -- -- -- -- -- -- -- -- -- -- -- -- 
+50: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+60: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+70: -- -- -- -- -- -- -- --                         
+--- i2c-3 ---
+     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f
+00:                         -- -- -- -- -- -- -- -- 
+10: -- -- -- -- -- -- -- -- -- UU -- -- -- -- -- -- 
+20: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+30: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+40: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+50: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+60: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+70: -- -- -- -- -- -- -- --                         
+--- i2c-4 ---
+     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f
+00:                         -- -- -- -- -- -- -- -- 
+10: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+20: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+30: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+40: -- -- -- -- -- -- -- -- UU 49 -- -- -- -- -- -- 
+50: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+60: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+70: -- -- -- -- -- -- -- --                         
+--- i2c-5 ---
+     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f
+00:                         -- -- -- UU -- -- -- -- 
+10: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+20: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+30: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+40: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+50: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+60: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+70: -- -- -- -- -- -- -- --                         
+--- i2c-6 ---
+     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f
+00:                         -- -- -- -- -- -- -- -- 
+10: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+20: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+30: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+40: -- -- -- -- -- -- -- -- -- -- -- -- -- -- UU -- 
+50: UU UU -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+60: -- -- -- -- -- -- -- -- -- -- -- UU -- -- -- -- 
+70: -- -- -- -- -- -- -- --                         
+--- i2c-7 ---
+     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f
+00:                         -- -- -- -- -- -- -- -- 
+10: -- UU -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+20: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+30: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+40: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+50: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+60: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- 
+70: -- -- -- -- -- -- -- --                         
+
+================================================================
+### 7. Storage & Partition Layout (READ-ONLY)
+================================================================
+NAME                                                                 SIZE TYPE FSTYPE       PARTLABEL  MOUNTPOINT
+loop0                                                                  4K loop squashfs                /run/chromeos-config/private
+loop1                                                                 10M loop ext4                    
+loop2                                                               67.1G loop                         
+`-encstateful                                                       67.1G dm   ext4                    /mnt/stateful_partition/encrypted
+loop3                                                              453.1M loop squashfs                /mnt/stateful_partition/unencrypted/android/root
+loop4                                                                 21M loop squashfs                /mnt/stateful_partition/unencrypted/android/vendor
+loop5                                                                  4K loop squashfs                /opt/google/containers/arc-sdcard/mountpoints/container-root
+loop6                                                                  4K loop squashfs                /opt/google/containers/arc-obb-mounter/mountpoints/container-root
+loop7                                                               95.7M loop squashfs                /usr/share/chromeos-assets/speech_synthesis/patts
+loop8                                                                5.1M loop squashfs                /usr/share/cros-camera/libfs
+loop9                                                                4.8M loop squashfs                /usr/lib/python3.11
+loop10                                                                 1G loop                         
+loop11                                                                 7M loop DM_integrity            
+loop12                                                               204K loop squashfs                
+`-03BF41A04049BF6886BF7F63BDD203AE49013AADDF7343A98144DC418CCDFAB7   200K dm   squashfs                /run/imageloader/growth-campaigns/1.0.20260128.0
+mmcblk0                                                              233G disk                         
+|-mmcblk0p1                                                        227.5G part ext4         STATE      /mnt/stateful_partition
+|-mmcblk0p2                                                           32M part              KERN-A     
+|-mmcblk0p3                                                          2.7G part ext2         ROOT-A     
+|-mmcblk0p4                                                           32M part              KERN-B     
+|-mmcblk0p5                                                          2.7G part ext2         ROOT-B     /
+|-mmcblk0p6                                                          512B part              KERN-C     
+|-mmcblk0p7                                                          512B part              ROOT-C     
+|-mmcblk0p8                                                           16M part ext4         OEM        /usr/share/oem
+|-mmcblk0p9                                                          512B part              reserved1  
+|-mmcblk0p10                                                          16M part              resource   
+|-mmcblk0p11                                                           4M part              uboot      
+`-mmcblk0p12                                                          64M part vfat         efi-system /tmp/grub_mnt
+mmcblk0boot0                                                           4M disk                         
+mmcblk0boot1                                                           4M disk                         
+mmcblk1                                                            238.8G disk                         
+`-mmcblk1p1                                                        238.7G part vfat                    /media/removable/SD Card
+zram0                                                                 15G disk                         [SWAP]
+--- Partition table of /dev/mmcblk0 ---
+       start        size    part  contents
+           0           1          PMBR
+           1           1          Pri GPT header
+           2          32          Pri GPT table
+    11542592   477083584       1  Label: "STATE"
+                                  Type: BF520000-0000-4A7A-8000-49560000378E
+                                  UUID: 2E0F0000-0000-485A-8000-326800004A09
+       57408       65536       2  Label: "KERN-A"
+                                  Type: ChromeOS kernel
+                                  UUID: 4C520000-0000-4F13-8000-51AD00004CD5
+                                  Attr: priority=1 tries=0 successful=1 error_counter=0 
+     5963840     5578752       3  Label: "ROOT-A"
+                                  Type: B5230000-0000-4257-8000-7FDC00005441
+                                  UUID: 40650000-0000-4132-8000-7C23000075D6
+      122944       65536       4  Label: "KERN-B"
+                                  Type: ChromeOS kernel
+                                  UUID: F2100000-0000-4630-8000-27B100007B75
+                                  Attr: priority=2 tries=0 successful=1 error_counter=0 
+      385088     5578752       5  Label: "ROOT-B"
+                                  Type: D3010000-0000-4715-8000-47F200001397
+                                  UUID: 4B0F0000-0000-473A-8000-3A3F00004918
+       24576           1       6  Label: "KERN-C"
+                                  Type: D6200000-0000-430B-8000-0E37000038A4
+                                  UUID: 31100000-0000-4A31-8000-11B600007D29
+       24577           1       7  Label: "ROOT-C"
+                                  Type: 5A440000-0000-4722-8000-62D8000047D2
+                                  UUID: 8D360000-0000-482C-8000-7CFC00006A0E
+      188480       32768       8  Label: "OEM"
+                                  Type: 480A0000-0000-4A0B-8000-4DBD00006C89
+                                  UUID: 48190000-0000-4A74-8000-40FA00001631
+       24578           1       9  Label: "reserved1"
+                                  Type: 89040000-0000-4429-8000-4FCF00000731
+                                  UUID: 48430000-0000-4706-8000-149800003DF8
+       24580       32768      10  Label: "resource"
+                                  Type: 03350000-0000-4E13-8000-58F400002C32
+                                  UUID: 77330000-0000-4614-8000-24BF00004BCD
+       16384        8192      11  Label: "uboot"
+                                  Type: A0190000-0000-4E16-8000-4F15000024F5
+                                  UUID: BC5C0000-0000-4103-8000-105500006517
+      254016      131072      12  Label: "efi-system"
+                                  Type: EFI System Partition
+                                  UUID: FE260000-0000-4F6E-8000-6C4300005F3D
+                                  Attr: legacy_boot=1 
+   488636383          32          Sec GPT table
+   488636415           1          Sec GPT header
+--- Partition table of /dev/mmcblk1 ---
+WARNING: Primary GPT header is invalid
+WARNING: Secondary GPT header is invalid
+ERROR: GptValidityCheck() returned 2: GPT_ERROR_INVALID_HEADERS
+Model: SD FE4S9 (sd/mmc)
+Disk /dev/mmcblk1: 500695040s
+Sector size (logical/physical): 512B/512B
+Partition Table: msdos
+Disk Flags: 
+
+Number  Start  End         Size        Type     File system  Flags
+ 1      2048s  500695006s  500692959s  primary  fat32        lba
+
+
+================================================================
+### 8. Input Devices & Touch/Pen (/proc/bus/input/devices)
+================================================================
+I: Bus=0019 Vendor=0000 Product=0000 Version=0000
+N: Name="fyde-vdtb"
+P: Phys=
+S: Sysfs=/devices/virtual/misc/vdtb/input0
+U: Uniq=
+H: Handlers=event0 
+B: PROP=0
+B: EV=31
+B: MSC=10
+B: SW=2
+
+I: Bus=0019 Vendor=0000 Product=0000 Version=0000
+N: Name="bt-powerkey"
+P: Phys=
+S: Sysfs=/devices/platform/wireless-bluetooth/input/input1
+U: Uniq=
+H: Handlers=event1 
+B: PROP=0
+B: EV=3
+B: KEY=10000000000000 0
+
+I: Bus=0019 Vendor=0000 Product=0000 Version=0000
+N: Name="rk805 pwrkey"
+P: Phys=rk805_pwrkey/input0
+S: Sysfs=/devices/platform/feb20000.spi/spi_master/spi2/spi2.0/rk805-pwrkey.5.auto/input/input2
+U: Uniq=
+H: Handlers=event2 
+B: PROP=0
+B: EV=3
+B: KEY=10000000000000 0
+
+I: Bus=0019 Vendor=0001 Product=0001 Version=0100
+N: Name="adc-keys"
+P: Phys=adc-keys/input0
+S: Sysfs=/devices/platform/adc-keys/input/input3
+U: Uniq=
+H: Handlers=event3 
+B: PROP=0
+B: EV=3
+B: KEY=c000000000000 0
+
+I: Bus=0003 Vendor=1c4f Product=007c Version=0110
+N: Name="SIGMACHIP USB Keyboard"
+P: Phys=usb-fc880000.usb-1.1/input0
+S: Sysfs=/devices/platform/fc880000.usb/usb4/4-1/4-1.1/4-1.1:1.0/0003:1C4F:007C.0001/input/input4
+U: Uniq=
+H: Handlers=sysrq leds event4 cpu-boost 
+B: PROP=0
+B: EV=120013
+B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
+B: MSC=10
+B: LED=7
+
+I: Bus=0003 Vendor=1c4f Product=007c Version=0110
+N: Name="SIGMACHIP USB Keyboard System Control"
+P: Phys=usb-fc880000.usb-1.1/input1
+S: Sysfs=/devices/platform/fc880000.usb/usb4/4-1/4-1.1/4-1.1:1.1/0003:1C4F:007C.0002/input/input5
+U: Uniq=
+H: Handlers=event5 
+B: PROP=0
+B: EV=13
+B: KEY=c000 10000000000000 0
+B: MSC=10
+
+I: Bus=0003 Vendor=1c4f Product=007c Version=0110
+N: Name="SIGMACHIP USB Keyboard Consumer Control"
+P: Phys=usb-fc880000.usb-1.1/input1
+S: Sysfs=/devices/platform/fc880000.usb/usb4/4-1/4-1.1/4-1.1:1.1/0003:1C4F:007C.0002/input/input6
+U: Uniq=
+H: Handlers=event6 
+B: PROP=0
+B: EV=13
+B: KEY=2000 10000000000000 0 1000302001000 3878d0400801 1e000000000000 0
+B: MSC=10
+
+I: Bus=0003 Vendor=1c4f Product=007c Version=0110
+N: Name="SIGMACHIP USB Keyboard Mouse"
+P: Phys=usb-fc880000.usb-1.1/input1
+S: Sysfs=/devices/platform/fc880000.usb/usb4/4-1/4-1.1/4-1.1:1.1/0003:1C4F:007C.0002/input/input7
+U: Uniq=
+H: Handlers=event7 cpu-boost 
+B: PROP=0
+B: EV=17
+B: KEY=70000 0 0 0 0
+B: REL=1943
+B: MSC=10
+
+I: Bus=0000 Vendor=0000 Product=0000 Version=0000
+N: Name="Lid Switch"
+P: Phys=button/input0
+S: Sysfs=/devices/platform/hall-mh248/input/input8
+U: Uniq=
+H: Handlers=event8 
+B: PROP=0
+B: EV=21
+B: SW=1
+
+I: Bus=001c Vendor=0000 Product=0000 Version=0000
+N: Name="madev"
+P: Phys=
+S: Sysfs=/devices/virtual/input/input9
+U: Uniq=
+H: Handlers=event9 
+B: PROP=0
+B: EV=3
+B: KEY=5bc0000 0 0 0 0 0 10000000000000 0
+
+I: Bus=0018 Vendor=0000 Product=0000 Version=0000
+N: Name="himax-touchscreen"
+P: Phys=
+S: Sysfs=/devices/platform/feac0000.i2c/i2c-4/4-0048/input/input10
+U: Uniq=
+H: Handlers=event10 cpu-boost 
+B: PROP=2
+B: EV=b
+B: KEY=10 0 0 0 400 0 2000000 40000800 10004000000000 0
+B: ABS=665800000000003
+
+I: Bus=0018 Vendor=0000 Product=0000 Version=0000
+N: Name="himax-stylus"
+P: Phys=
+S: Sysfs=/devices/platform/feac0000.i2c/i2c-4/4-0048/input/input11
+U: Uniq=
+H: Handlers=event11 cpu-boost 
+B: PROP=2
+B: EV=b
+B: KEY=1c03 0 0 0 0 0
+B: ABS=f000003
+
+I: Bus=0000 Vendor=0000 Product=0000 Version=0000
+N: Name="HDMI/DP-rockchip-0 HDMI/DP"
+P: Phys=ALSA
+S: Sysfs=/devices/platform/dp0-sound/sound/card0/input12
+U: Uniq=
+H: Handlers=event12 
+B: PROP=0
+B: EV=21
+B: SW=40
+
+I: Bus=0019 Vendor=0001 Product=0001 Version=0100
+N: Name="headset-keys"
+P: Phys=headset-keys/input0
+S: Sysfs=/devices/platform/es8388-sound/input/input13
+U: Uniq=
+H: Handlers=event13 
+B: PROP=0
+B: EV=3
+B: KEY=1000000000 c000000000000 0
+
+I: Bus=0000 Vendor=0000 Product=0000 Version=0000
+N: Name="rockchip-es8388 Headset"
+P: Phys=ALSA
+S: Sysfs=/devices/platform/es8388-sound/sound/card2/input14
+U: Uniq=
+H: Handlers=event14 
+B: PROP=0
+B: EV=21
+B: SW=14
+
+
+================================================================
+### 9. On-board Firmware Inventory (Mali / Broadcom AP6275P / Himax)
+================================================================
+-rw-r--r--. 1 root root 255K Oct 30 16:09 /lib/firmware/Himax_firmware.bin
+-rw-r--r--. 1 root root  31K Oct 30 15:46 /lib/firmware/clm_bcm43752a2_pcie_ag.blob
+-rw-r--r--. 1 root root 915K Oct 30 15:46 /lib/firmware/fw_bcm43752a2_pcie_ag.bin
+-rw-r--r--. 1 root root 838K Oct 30 15:46 /lib/firmware/fw_bcm43752a2_pcie_ag_apsta.bin
+-rw-r--r--. 1 root root 835K Oct 30 15:46 /lib/firmware/fw_bcm43752a2_pcie_ag_mfg.bin
+-rw-r--r--. 1 root root 268K Oct 30 15:46 /lib/firmware/mali_csffw.bin
+-rw-r--r--. 1 root root 7.3K Oct 30 15:46 /lib/firmware/nvram_AP6275P.txt
+lrwxrwxrwx. 1 root root   17 Oct 30 15:46 /lib/firmware/nvram_ap6275p.txt -> nvram_AP6275P.txt
+8e7c821a55ca1c345cc79f61243616dd25fc35b81f090946f302886d67712df5  /lib/firmware/mali_csffw.bin
+
+================================================================
+### 10. Relevant dmesg (himax / es8388 / sbs / vop / dsi / mali / brcm / pogo / mmc)
+================================================================
+[    0.028121] CPU features: detected: SSBS not fully self-synchronizing
+[    0.055412] CPU features: detected: Speculative Store Bypassing Safe (SSBS)
+[    0.101293] /i2c@fec80000/husb311@4e/connector: Fixed dependency cycle(s) with /usb@fc000000
+[    0.102093] /i2c@fec80000/husb311@4e/connector: Fixed dependency cycle(s) with /i2c@fec80000/pi3dpx1207c@50
+[    0.102995] /i2c@fec80000/pi3dpx1207c@50: Fixed dependency cycle(s) with /i2c@fec80000/husb311@4e/connector
+[    0.104290] /i2c@fec80000/husb311@4e/connector: Fixed dependency cycle(s) with /phy@fed80000
+[    0.105711] /phy@fed80000: Fixed dependency cycle(s) with /i2c@fec80000/husb311@4e/connector
+[    0.120096] /i2c@fec80000/husb311@4e/connector: Fixed dependency cycle(s) with /dp@fde50000
+[    0.121505] /dp@fde50000: Fixed dependency cycle(s) with /i2c@fec80000/husb311@4e/connector
+[    0.787532] /i2c@fec80000/husb311@4e/connector: Fixed dependency cycle(s) with /i2c@fec80000/pi3dpx1207c@50
+[    0.798137] /i2c@fec80000/husb311@4e/connector: Fixed dependency cycle(s) with /i2c@fec80000/pi3dpx1207c@50
+[    0.798163] /i2c@fec80000/pi3dpx1207c@50: Fixed dependency cycle(s) with /i2c@fec80000/husb311@4e/connector
+[    0.798286] /i2c@fec80000/sc8886@6b: Fixed dependency cycle(s) with /i2c@fec80000/husb311@4e
+[    0.800489] sbs-battery 5-000b: sbs-battery: battery gas gauge device registered
+[    0.811404] sbs-battery 5-000b: I2C adapter does not support I2C_FUNC_SMBUS_READ_BLOCK_DATA.
+[    0.827687] /i2c@fec80000/husb311@4e: Fixed dependency cycle(s) with /i2c@fec80000/sc8886@6b
+[    0.830054] sdhci: Secure Digital Host Controller Interface driver
+[    0.830059] sdhci: Copyright(c) Pierre Ossman
+[    0.830260] sdhci-pltfm: SDHCI platform and OF driver helper
+[    0.831311] sdhci-dwcmshc fe2e0000.mmc: Looking up vmmc-supply from device node /mmc@fe2e0000
+[    0.831329] sdhci-dwcmshc fe2e0000.mmc: Looking up vmmc-supply property in node /mmc@fe2e0000 failed
+[    0.831349] sdhci-dwcmshc fe2e0000.mmc: Looking up vqmmc-supply from device node /mmc@fe2e0000
+[    0.831361] sdhci-dwcmshc fe2e0000.mmc: Looking up vqmmc-supply property in node /mmc@fe2e0000 failed
+[    0.840238] [WLAN_RFKILL]: wlan_platdata_parse_dt: wifi_chip_type = ap6275p
+[    0.863389] mmc0: SDHCI controller on fe2e0000.mmc [fe2e0000.mmc] using ADMA
+[    0.874242] husb311 6-004e: Looking up vbus-supply from device node /i2c@fec80000/husb311@4e
+[    0.926083] rockchip-vop2 fdd90000.vop: Adding to iommu group 12
+[    0.927194] rockchip-vop2 fdd90000.vop: [drm:vop2_bind] vp0 assign plane mask: Cluster0 | Esmart0[0x5], primary plane phy id: Esmart0[2]
+[    0.927226] rockchip-vop2 fdd90000.vop: [drm:vop2_bind] vp1 assign plane mask: Cluster1 | Esmart1[0xa], primary plane phy id: Esmart1[3]
+[    0.927254] rockchip-vop2 fdd90000.vop: [drm:vop2_bind] vp2 assign plane mask: Cluster2 | Esmart2[0x140], primary plane phy id: Esmart2[8]
+[    0.927280] rockchip-vop2 fdd90000.vop: [drm:vop2_bind] vp3 assign plane mask: Cluster3 | Esmart3[0x280], primary plane phy id: Esmart3[9]
+[    0.927450] rockchip-vop2 fdd90000.vop: [drm:vop2_create_crtc] Cluster1-win0 as cursor plane for vp1
+[    0.927604] rockchip-vop2 fdd90000.vop: [drm:vop2_create_crtc] Cluster2-win0 as cursor plane for vp2
+[    0.930716] rockchip-vop2 fdd90000.vop: bin=0
+[    0.930938] rockchip-vop2 fdd90000.vop: leakage=33
+[    0.930973] rockchip-vop2 fdd90000.vop: leakage-volt-sel=1
+[    0.931016] rockchip-vop2 fdd90000.vop: Looking up vop-supply from device node /vop@fdd90000
+[    0.931705] rockchip-vop2 fdd90000.vop: _opp_add: OPP not supported by regulators (850000000)
+[    0.931730] rockchip-vop2 fdd90000.vop: avs=0
+[    0.931867] rockchip-vop2 fdd90000.vop: l=-2147483648 h=2147483647 hyst=0 l_limit=0 h_limit=0 h_table=0
+[    0.932082] rockchip-vop2 fdd90000.vop: Supported VOP aclk dvfs, normal mode:500000000, reset mode:0, advanced mode:750000000
+[    0.953600] rockchip-vop2 fdd90000.vop: [drm:vop2_crtc_atomic_enable] Update mode to 1600x2560p60, type: 16(if:MIPI0, flag:0x0) for vp2 dclk: 275000000
+[    0.953637] rockchip-vop2 fdd90000.vop: [drm:vop2_crtc_atomic_enable] Enable DSC0 slice:1600x40, slice num:1
+[    0.954216] panthor fb000000.gpu: [drm] clock rate = 198000000
+[    0.954281] rockchip-vop2 fdd90000.vop: [drm:vop2_crtc_atomic_enable] dclk_out2 div: 2 dclk_core2 div: 2
+[    0.954323] rockchip-vop2 fdd90000.vop: [drm:vop2_crtc_atomic_enable] set dclk_vop2 to 275000000, get 275000000
+[    0.954328] panthor fb000000.gpu: Looking up mali-supply from device node /gpu@fb000000
+[    0.954393] rockchip-vop2 fdd90000.vop: [drm:vop2_crtc_enable_dsc] DSC0: txp:275000000 div:0, pxl:275000000 div:0, dsc:68750000 div:2
+[    0.955448] panthor fb000000.gpu: Looking up sram-supply from device node /gpu@fb000000
+[    0.955467] panthor fb000000.gpu: Looking up sram-supply property in node /gpu@fb000000 failed
+[    0.955971] panthor fb000000.gpu: [drm:panthor_devfreq_init] Failed to register cooling device
+[    0.956034] panthor fb000000.gpu: [drm] mali-g610 id 0xa867 major 0x0 minor 0x0 status 0x5
+[    0.956050] panthor fb000000.gpu: [drm] Features: L2:0x7120306 Tiler:0x809 Mem:0x301 MMU:0x2830 AS:0xff
+[    0.956065] panthor fb000000.gpu: [drm] shader_present=0x50005 l2_present=0x1 tiler_present=0x1
+[    0.957307] panthor fb000000.gpu: Direct firmware load for arm/mali/arch10.8/mali_csffw.bin failed with error -2
+[    0.958733] panthor fb000000.gpu: [drm] Firmware protected mode entry not be supported, ignoring
+[    0.959098] panthor fb000000.gpu: [drm] CSF FW v1.1.0, Features 0x0 Instrumentation features 0x71
+[    0.959916] [drm] Initialized panthor 1.0.0 for fb000000.gpu on minor 1
+[    0.961063] mmc0: new HS400 Enhanced strobe MMC card at address 0001
+[    0.961480] mmcblk0: mmc0:0001 AKJ41X 233 GiB
+[    0.966973] mmcblk0boot0: mmc0:0001 AKJ41X 4.00 MiB
+[    0.967443] mmcblk0boot1: mmc0:0001 AKJ41X 4.00 MiB
+[    0.967944] mmcblk0rpmb: mmc0:0001 AKJ41X 4.00 MiB, chardev (239:0)
+[    0.983904] dwmmc_rockchip fe2c0000.mmc: IDMAC supports 32-bit address mode.
+[    0.983922] dwmmc_rockchip fe2c0000.mmc: Using internal DMA controller.
+[    0.983927] dwmmc_rockchip fe2c0000.mmc: Version ID is 270a
+[    0.983950] dwmmc_rockchip fe2c0000.mmc: DW MMC controller at irq 135,32 bit host data width,256 deep fifo
+[    0.983990] dwmmc_rockchip fe2c0000.mmc: Looking up vmmc-supply from device node /mmc@fe2c0000
+[    0.984095] dwmmc_rockchip fe2c0000.mmc: Looking up vqmmc-supply from device node /mmc@fe2c0000
+[    0.984513] dwmmc_rockchip fe2c0000.mmc: Got CD GPIO
+[    0.997217] mmc_host mmc1: Bus speed (slot 0) = 400000Hz (slot req 400000Hz, actual 400000HZ div = 0)
+[    1.175092] mmc_host mmc1: Bus speed (slot 0) = 148500000Hz (slot req 150000000Hz, actual 148500000HZ div = 0)
+[    1.421895] dwmmc_rockchip fe2c0000.mmc: Successfully tuned phase to 224
+[    1.421981] mmc1: non-supported SD ext reg layout
+[    1.421988] mmc1: new ultra high speed SDR104 SDXC card at address 0001
+[    1.422400] mmcblk1: mmc1:0001 FE4S9 239 GiB
+[    1.723711] dw-mipi-dsi2 fde20000.dsi: [drm:dw_mipi_dsi2_encoder_atomic_enable] final DSI-Link bandwidth: 676000 x 4 Kbps
+[    2.241134] udevd[244]: sbs-5-000b: Process '/usr/bin/dbus-send --system --type=method_call --dest=org.chromium.ResourceManager /org/chromium/ResourceManager org.chromium.ResourceManager.PowerSupplyChange' failed with exit code 1.
+[    3.088639] ERROR chromeos_startup: [../../../../../tmp/portage/chromeos-base/libstorage-0.0.1-r198/work/libstorage-0.0.1/libstorage/platform/platform.cc:1297] Failed to normalize link /var/log/power_manager/powerd.PREVIOUS: No such file or directory (2)
+[    3.089416] ERROR chromeos_startup: [../../../../../tmp/portage/chromeos-base/libstorage-0.0.1-r198/work/libstorage-0.0.1/libstorage/platform/platform.cc:1297] Failed to normalize link /var/log/chrome/chrome.PREVIOUS: No such file or directory (2)
+[    3.089621] ERROR chromeos_startup: [../../../../../tmp/portage/chromeos-base/libstorage-0.0.1-r198/work/libstorage-0.0.1/libstorage/platform/platform.cc:1297] Failed to normalize link /var/log/chrome/chrome: No such file or directory (2)
+[    3.093197] ERROR chromeos_startup: [../../../../../tmp/portage/chromeos-base/libstorage-0.0.1-r198/work/libstorage-0.0.1/libstorage/platform/platform.cc:1297] Failed to normalize link /var/log/biod/biod.PREVIOUS: No such file or directory (2)
+[    3.093380] ERROR chromeos_startup: [../../../../../tmp/portage/chromeos-base/libstorage-0.0.1-r198/work/libstorage-0.0.1/libstorage/platform/platform.cc:1297] Failed to normalize link /var/log/biod/biod.LATEST: No such file or directory (2)
+[    3.093551] ERROR chromeos_startup: [../../../../../tmp/portage/chromeos-base/libstorage-0.0.1-r198/work/libstorage-0.0.1/libstorage/platform/platform.cc:1297] Failed to normalize link /var/log/biod/bio_fw_updater.LATEST: No such file or directory (2)
+[    3.094250] ERROR chromeos_startup: [../../../../../tmp/portage/chromeos-base/libstorage-0.0.1-r198/work/libstorage-0.0.1/libstorage/platform/platform.cc:1297] Failed to normalize link /var/log/ui/ui.LATEST: No such file or directory (2)
+[    3.095401] ERROR chromeos_startup: [../../../../../tmp/portage/chromeos-base/libstorage-0.0.1-r198/work/libstorage-0.0.1/libstorage/platform/platform.cc:1297] Failed to normalize link /var/log/vmlog/vmlog.PREVIOUS: No such file or directory (2)
+[    8.475913] input: himax-touchscreen as /devices/platform/feac0000.i2c/i2c-4/4-0048/input/input10
+[    8.549228] input: himax-stylus as /devices/platform/feac0000.i2c/i2c-4/4-0048/input/input11
+[    8.923797] input: headset-keys as /devices/platform/es8388-sound/input/input13
+[    9.060279] input: rockchip-es8388 Headset as /devices/platform/es8388-sound/sound/card2/input14
+[    9.232227] [dhd] dhd_conf_set_path_params : Final nv_path=/nvram_ap6275p.txt
+[    9.352354] [dhd] dhd_os_get_img_fwreq: /nvram_ap6275p.txt (7458 bytes) open success
+[    9.352397] [dhd] # AP6275P_NVRAM_V1.2_20210918A

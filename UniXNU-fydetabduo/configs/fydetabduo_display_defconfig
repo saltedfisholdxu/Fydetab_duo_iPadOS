@@ -1,0 +1,21 @@
+# Phase 3 display + HID + Mali-G610 kernel configuration for Fyde Innovations Fydetab Duo (RK3588S).
+# Pass B: links libNativeLegacyDisplay.late.a (bound against Pass A IOMobileGraphicsFamily),
+# libFydetabHid.a (bound against Pass A IOHIDFamily), libFydetabVopDirect.a (auto-detect VOP2
+# zero-copy scanout), libMali.a (Mali-G610 CSF kernel driver), libRk3588Sdmmc.a, libFydetabUsb.a,
+# and libLinkStubs.a.
+
+CONFIG_XNU_NATIVE_ADRENO=n
+CONFIG_XNU_SOURCE_MOCKFS=n
+CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_NATIVE_UFS=n
+CONFIG_XNU_NATIVE_VIRTIO_BLOCK=n
+CONFIG_XNU_NATIVE_RAM_BLOCK=n
+CONFIG_XNU_NATIVE_VIRTIO_CONSOLE=n
+
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/rk3588-sdmmc/libRk3588Sdmmc.a -Wl,-force_load,{tree}/build/mali/libMali.a -Wl,-force_load,{tree}/build/fydetab-hid/libFydetabHid.a -Wl,-force_load,{tree}/build/fydetab-vop-direct/libFydetabVopDirect.a -Wl,-force_load,{tree}/build/fydetab-usb/libFydetabUsb.a {tree}/build/link-stubs/libLinkStubs.a"
+
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
+CONFIG_XNU_TRUST_CACHE_RUNTIME=y
+CONFIG_XNU_DT_PANIC_REGION=n

@@ -1,0 +1,46 @@
+## @file
+#  Prints the UEFI memory map on the serial console AND persists a bring-up
+#  diagnostic report (MEMMAP + GOP framebuffer + input/storage handle counts)
+#  to \EFI\UniXNU\boot-diag.txt on the ESP so serial-less bring-up gets exact
+#  hardware values on the first boot.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = UniXNUMemMapDxe
+  FILE_GUID      = 67CFB2DB-A564-4F5E-A111-5C5549ACD31F
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.2
+  ENTRY_POINT    = UniXNUMemMapEntry
+
+[Sources]
+  UniXNUMemMapDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  DebugLib
+  IoLib
+  PrintLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiSimpleTextInProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiUsbIoProtocolGuid
+
+[Guids]
+  gEfiEventExitBootServicesGuid
+  gEfiEventReadyToBootGuid
+
+[Depex]
+  gEfiTimerArchProtocolGuid

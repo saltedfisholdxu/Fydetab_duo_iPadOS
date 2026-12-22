@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit test for SdmmcHost.h + Gpt.h + RootManifest.h against a synthetic DW-MSHC register model.
+#include <cassert>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "../Gpt.h"
+#include "../RootManifest.h"
+#include "../SdmmcHost.h"
+
+namespace {
+
+struct MockDwMshc {
+  uint32_t regs[0x200 / 4] = {};
+  uint64_t timeUs = 1000;
+  uint32_t cardBlocks = 65536;  // 32 MiB synthetic SDHC card
+  std::vector<uint8_t> disk;
+  std::vector<uint32_t> rxFifo;
+  size_t rxPos = 0;
+  uint32_t txTotal = 0;
+  uint32_t txWritten = 0;
+  uint64_t txLba = 0;
+  bool txAutoStop = false;
+  bool appCmd = false;
+  uint16_t rca = 0xaaaa;
+  uint32_t busWidth = 1;
+  bool highSpeed = false;
+
+  MockDwMshc() : disk(static_cast<size_t>(cardBlocks) * sdmmc::kBlockBytes, 0) {
+    regs[sdmmc::kRegVerid / 4] = 0x5342270au;
+    regs[sdmmc::kRegFifoth / 4] = (255u << 16) | 128u;
+    for (uint32_t b = 0; b < 64; ++b) {
+      for (uint32_t i = 0; i < 512; ++i) {
+        disk[b * 512 + i] = static_cast<uint8_t>((b * 37 + i) & 0xff);
+      }
+    }
+  }
+
+  uint32_t read32(uint32_t off) {
+    if (off == sdmmc::kRegFifo) {
+      assert(rxPos < rxFifo.size());
+      uint32_t w = rxFifo[rxPos++];
+      return w;
+    }
+    if (off == sdmmc::kRegStatus) {
+      uint32_t words = (rxPos < rxFifo.size()) ? static_cast<uint32_t>(rxFifo.size() - rxPos) : 0u;
+      uint32_t sts = (words & 0x1fffu) << 17;
+      if (words == 0) sts |= sdmmc::kStsFifoEmpty;
+      return sts;
+    }
+    return regs[off / 4];
+  }
+
+  void write32(uint32_t off, uint32_t val) {
+    if (off == sdmmc::kRegFifo) {
+      assert(txWritten < txTotal);
+      size_t bytePos = static_cast<size_t>(txLba) * 512 + txWritten;
+      disk[bytePos + 0] = static_cast<uint8_t>(val);
+      disk[bytePos + 1] = static_cast<uint8_t>(val >> 8);
+      disk[bytePos + 2] = static_cast<uint8_t>(val >> 16);
+      disk[bytePos + 3] = static_cast<uint8_t>(val >> 24);
+      txWritten += 4;
+      if (txWritten >= txTotal) {
+        regs[sdmmc::kRegRintsts / 4] |= sdmmc::kIntDto | (txAutoStop ? sdmmc::kIntAcd : 0u);
+      }
+      return;
+    }
+    if (off == sdmmc::kRegRintsts) {
+      regs[off / 4] &= ~val;
+      return;
+    }
+    if (off == sdmmc::kRegCtrl) {
+      // Self-clearing reset bits
+      regs[off / 4] = val & ~sdmmc::kCtrlResetAll;
+      if (val & sdmmc::kCtrlFifoReset) {
+        rxFifo.clear();
+        rxPos = 0;
+      }
+      return;
+    }
+    regs[off / 4] = val;
+    if (off == sdmmc::kRegCmd && (val & sdmmc::kCmdStart)) {
+      execCmd(val);
+    }
+  }
+
+  void execCmd(uint32_t cmd) {
+    regs[sdmmc::kRegCmd / 4] = cmd & ~sdmmc::kCmdStart;
+    if (cmd & sdmmc::kCmdUpdateClk) return;
+    assert((cmd & sdmmc::kCmdUseHoldReg) != 0);
+    const uint32_t idx = cmd & 0x3fu;
+    const uint32_t arg = regs[sdmmc::kRegCmdarg / 4];
+    regs[sdmmc::kRegResp0 / 4] = 0x900;  // READY_FOR_DATA | TRAN
+    regs[sdmmc::kRegRintsts / 4] |= sdmmc::kIntCmdDone;
+
+    if (appCmd) {
+      appCmd = false;
+      if (idx == 41) {
+        regs[sdmmc::kRegResp0 / 4] = 0xc0ff8000u;  // ready + CCS=1 (SDHC)
+        return;
+      }
+      if (idx == 6) {
+        busWidth = (arg == 2) ? 4 : 1;
+        return;
+      }
+    }
+    switch (idx) {
+      case 0: break;
+      case 8: regs[sdmmc::kRegResp0 / 4] = arg; break;
+      case 55: appCmd = true; break;
+      case 2:
+        regs[sdmmc::kRegResp0 / 4] = 0x11223344u;
+        regs[sdmmc::kRegResp1 / 4] = 0x55667788u;
+        regs[sdmmc::kRegResp2 / 4] = 0x99aabbcdu;
+        regs[sdmmc::kRegResp3 / 4] = 0x1b534d00u;
+        break;
+      case 3:
+        regs[sdmmc::kRegResp0 / 4] = static_cast<uint32_t>(rca) << 16;
+        break;
+      case 9: {
+        // CSD v2.0: C_SIZE = (cardBlocks / 1024) - 1 = 63
+        const uint32_t cSize = (cardBlocks / 1024u) - 1u;
+        regs[sdmmc::kRegResp3 / 4] = 1u << 30;
+        regs[sdmmc::kRegResp2 / 4] = (cSize >> 16) & 0x3fu;
+        regs[sdmmc::kRegResp1 / 4] = (cSize & 0xffffu) << 16;
+        regs[sdmmc::kRegResp0 / 4] = 0;
+        break;
+      }
+      case 6: {
+        // CMD6 SWITCH_FUNC -> 64-byte status indicating group 1 switched to High-Speed (1)
+        highSpeed = true;
+        rxFifo.assign(16, 0);
+        uint8_t sw[64] = {};
+        sw[16] = 0x01;
+        for (int i = 0; i < 16; ++i) {
+          rxFifo[i] = sw[4 * i] | (sw[4 * i + 1] << 8) | (sw[4 * i + 2] << 16) | (sw[4 * i + 3] << 24);
+        }
+        rxPos = 0;
+        regs[sdmmc::kRegRintsts / 4] |= sdmmc::kIntRxdr | sdmmc::kIntDto;
+        break;
+      }
+      case 17:
+      case 18: {
+        const uint32_t bytes = regs[sdmmc::kRegBytcnt / 4];
+        const bool autoStop = (cmd & sdmmc::kCmdAutoStop) != 0;
+        assert(autoStop == (idx == 18));
+        rxFifo.resize(bytes / 4);
+        for (uint32_t i = 0; i < bytes / 4; ++i) {
+          const size_t off = static_cast<size_t>(arg) * 512 + i * 4;
+          rxFifo[i] = disk[off] | (disk[off + 1] << 8) | (disk[off + 2] << 16) | (disk[off + 3] << 24);
+        }
+        rxPos = 0;
+        regs[sdmmc::kRegRintsts / 4] |= sdmmc::kIntRxdr | sdmmc::kIntDto | (autoStop ? sdmmc::kIntAcd : 0u);
+        break;
+      }
+      case 24:
+      case 25: {
+        txTotal = regs[sdmmc::kRegBytcnt / 4];
+        txWritten = 0;
+        txLba = arg;
+        txAutoStop = (cmd & sdmmc::kCmdAutoStop) != 0;
+        assert(txAutoStop == (idx == 25));
+        regs[sdmmc::kRegRintsts / 4] |= sdmmc::kIntTxdr;
+        break;
+      }
+      default: break;
+    }
+  }
+};
+
+MockDwMshc *gMock = nullptr;
+uint32_t mockRd(void *, uint32_t off) { return gMock->read32(off); }
+void mockWr(void *, uint32_t off, uint32_t v) { gMock->write32(off, v); }
+uint64_t mockNow() { return gMock->timeUs += 5; }
+void mockDelay(uint32_t us) { gMock->timeUs += us; }
+void mockLog(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vprintf(fmt, ap);
+  va_end(ap);
+}
+
+const sdmmc::Platform kMockPlat = {mockRd, mockWr, mockNow, mockDelay, mockLog};
+
+}  // namespace
+
+int main() {
+  MockDwMshc mock;
+  gMock = &mock;
+  sdmmc::Host host;
+  host.attach(&kMockPlat, &mock, 52000);
+  assert(host.identify(true) == sdmmc::kOk);
+  assert(host.card.sdhc);
+  assert(host.card.rca == 0xaaaa);
+  assert(host.card.busWidth == 4);
+  assert(host.card.highSpeed);
+  assert(host.card.clockKhz == 52000);
+  assert(host.card.capacityBlocks == 65536);
+
+  // Single-block and multi-block read equality
+  uint8_t bufA[512 * 8] = {}, bufB[512 * 8] = {};
+  host.setMultiBlock(false);
+  assert(host.readBlocks(4, 8, bufA) == sdmmc::kOk);
+  host.setMultiBlock(true);
+  assert(host.readBlocks(4, 8, bufB) == sdmmc::kOk);
+  assert(memcmp(bufA, bufB, sizeof(bufA)) == 0);
+  assert(bufA[0] == static_cast<uint8_t>((4 * 37) & 0xff));
+
+  // Write safety gate must refuse writes by default and outside allowed window
+  uint8_t pattern[512 * 2];
+  memset(pattern, 0x5a, sizeof(pattern));
+  assert(host.writeBlocks(100, 1, pattern) == sdmmc::kErrWriteDenied);
+  assert(host.setWriteRange(200, 209));
+  assert(host.writeBlocks(199, 1, pattern) == sdmmc::kErrWriteDenied);
+  assert(host.writeBlocks(209, 2, pattern) == sdmmc::kErrWriteDenied);
+  assert(host.writeBlocks(200, 2, pattern) == sdmmc::kOk);
+  assert(host.flushCache() == sdmmc::kOk);
+
+  uint8_t readback[512 * 2] = {};
+  assert(host.readBlocks(200, 2, readback) == sdmmc::kOk);
+  assert(memcmp(pattern, readback, sizeof(pattern)) == 0);
+  host.clearWriteRange();
+  assert(host.writeBlocks(200, 1, pattern) == sdmmc::kErrWriteDenied);
+
+  printf("PASS: test-sdmmc-host (init, CSD v2, 4-bit HS, single/multi PIO read/write, write gate)\n");
+  return 0;
+}
