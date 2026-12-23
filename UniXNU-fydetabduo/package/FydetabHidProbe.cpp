@@ -137,6 +137,36 @@ static bool addKernelPointerPersonality(void) {
     OSSafeReleaseNULL(behavior);OSSafeReleaseNULL(score);OSSafeReleaseNULL(pairs);OSSafeReleaseNULL(personality);
     return ok;
 }
+// Matching personality for the separate built-in touch digitizer (Transport "SPI", Digitizer / Touch Screen 0x0D:0x04).
+// Without this personality, standalone touchOnly devices fail to match IOHIDEventDriver on iPadOS 17.7.11 and drop all touches.
+static bool addKernelDigitizerPersonality(void) {
+    OSDictionary *personality=OSDictionary::withCapacity(8);
+    OSArray *pairs=OSArray::withCapacity(2);
+    if(!personality || !pairs){OSSafeReleaseNULL(personality);OSSafeReleaseNULL(pairs);return false;}
+    const unsigned usages[2]={4,1};
+    for(unsigned i=0;i<2;++i) {
+        OSDictionary *pair=OSDictionary::withCapacity(2);
+        OSNumber *page=OSNumber::withNumber((unsigned long long)0x0d,32),*use=OSNumber::withNumber((unsigned long long)usages[i],32);
+        if(pair && page && use){pair->setObject("DeviceUsagePage",page);pair->setObject("DeviceUsage",use);pairs->setObject(pair);}
+        OSSafeReleaseNULL(pair);OSSafeReleaseNULL(page);OSSafeReleaseNULL(use);
+    }
+    OSString *bundle=OSString::withCString("com.apple.iokit.IOHIDFamily"),*klass=OSString::withCString("IOHIDEventDriver"),
+             *provider=OSString::withCString("IOHIDInterface"),*category=OSString::withCString("IODefaultMatchCategory"),
+             *transport=OSString::withCString("SPI"),*behavior=OSString::withCString("");
+    OSNumber *score=OSNumber::withNumber((unsigned long long)0x500,32);
+    bool ok=bundle && klass && provider && category && transport && behavior && score && pairs->getCount()==2;
+    if(ok) {
+        personality->setObject("CFBundleIdentifier",bundle);personality->setObject("IOClass",klass);personality->setObject("IOProviderClass",provider);
+        personality->setObject("IOMatchCategory",category);personality->setObject("IOProbeScore",score);personality->setObject("Transport",transport);
+        personality->setObject("HIDDefaultBehavior",behavior);personality->setObject("DeviceUsagePairs",pairs);
+        OSArray *drivers=OSArray::withCapacity(1);
+        ok=drivers && drivers->setObject(personality) && gIOCatalogue && gIOCatalogue->addDrivers(drivers,true);
+        OSSafeReleaseNULL(drivers);
+    }
+    OSSafeReleaseNULL(bundle);OSSafeReleaseNULL(klass);OSSafeReleaseNULL(provider);OSSafeReleaseNULL(category);OSSafeReleaseNULL(transport);
+    OSSafeReleaseNULL(behavior);OSSafeReleaseNULL(score);OSSafeReleaseNULL(pairs);OSSafeReleaseNULL(personality);
+    return ok;
+}
 // The input device(s), on the IOHIDResource that IOHIDFamily publishes (the original provider; nothing is replaced).
 void evb10_hid_input_start(IOService *resource) {
     unsigned enabled=0;
@@ -174,6 +204,7 @@ void evb10_hid_input_start(IOService *resource) {
     unsigned touchHid=0,split=1;
     PE_parse_boot_argn("sheng-touch-split",&split,sizeof(split));
     if(started && split==1 && PE_parse_boot_argn("sheng-touch-hid",&touchHid,sizeof(touchHid)) && touchHid==1) {
+        printf("fydetab: hid: kernel digitizer personality %d\n",addKernelDigitizerPersonality());
         IOService *touch=native_hid_touch_allocate();
         const bool touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
         printf("evb10: hid: separate digitizer %p start %d\n",static_cast<void *>(touch),touchStarted);

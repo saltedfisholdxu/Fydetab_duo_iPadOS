@@ -10,7 +10,8 @@
 //
 // Boot-args:
 //   sdmmc=0..4          0 off; 1 probe GPT; 2 whole card; 3 userdata; 4 SHNGROOT OS+SystemOS
-//   sdmmc-hs=0|1        try CMD6 High-Speed 52 MHz (default 1; 0 keeps 26 MHz Default Speed)
+//   sdmmc-hs=0|1        try CMD6 High-Speed 50 MHz (default 1; 0 keeps 25 MHz Default Speed)
+//   sdmmc-cclk=MHz      SCMI_CCLK_SD source clock in MHz (default 100 -> 50 MHz bus after RK /2; 0 keeps UEFI)
 //   sdmmc-multi=0|1     multi-block CMD18/CMD25 after probe agreement (default 1)
 //   sdmmc-probe=N       blocks to double-read during probe (default 1024, 0 skips)
 //   sdmmc-root-trust=1  owner-vouched root/SystemOS trust
@@ -57,6 +58,9 @@ extern "C" vm_offset_t ml_static_ptovirt(vm_offset_t paddr);
 extern "C" unsigned long gPhysBase, gPhysSize;
 extern "C" void fydetab_usb_start(void) __attribute__((weak_import));
 extern "C" void fydetab_rtc_early_init(void) __attribute__((weak_import));
+extern "C" char fydetab_klog_buf[] __attribute__((weak_import));
+extern "C" volatile uint64_t fydetab_klog_head __attribute__((weak_import));
+extern "C" const uint32_t fydetab_klog_size __attribute__((weak_import));
 
 static_assert(sizeof(IOService) == 0x88, "IOService layout differs from the original kernelcache");
 static_assert(sizeof(IOBlockStorageDevice) == 0x90, "IOBlockStorageDevice layout differs from the original kernelcache");
@@ -207,6 +211,73 @@ void ensureSdmmcPins() {
   }
 }
 
+// Rockchip RK3588 TF-A SCMI-over-SMC clock control for SCMI_CCLK_SD (clock ID 9).
+// Rockchip DW-MSHC has a fixed hardware /2 internal phase divider (CRU_SD_CLKGEN_DIV = 2):
+// UEFI RkSdmmcDxe sets CCLK_SD to 52 MHz, leaving the SD bus at 26 MHz (~12 MiB/s).
+// Raising CCLK_SD to 100 MHz supplies true 50 MHz High-Speed (~22-24 MiB/s).
+constexpr uint64_t kScmiShmemPhys = 0x10f000ull;
+constexpr uint64_t kScmiSmcFn = 0x82000010ull;
+constexpr uint32_t kScmiCclkSd = 9u;
+constexpr uint8_t kScmiProtoClock = 0x14u;
+constexpr uint8_t kScmiClockRateSet = 0x5u;
+constexpr uint8_t kScmiClockRateGet = 0x6u;
+
+uint64_t scmiSmcCall(uint64_t fn) {
+  register uint64_t x0 __asm__("x0") = fn;
+  register uint64_t x1 __asm__("x1") = 0;
+  register uint64_t x2 __asm__("x2") = 0;
+  register uint64_t x3 __asm__("x3") = 0;
+  __asm__ volatile("dsb sy\n\tsmc #0"
+                   : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                   :
+                   : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+  return x0;
+}
+
+int scmiClockCall(uint8_t msg, const uint32_t *tx, unsigned txWords, uint32_t *rx, unsigned rxCap) {
+  static volatile uint32_t *shmem = nullptr;
+  static uint32_t token = 0;
+  if (!shmem) shmem = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kScmiShmemPhys), 0x100));
+  if (!shmem) return -1;
+  auto waitFree = [&]() {
+    for (unsigned i = 0; i < 100000; ++i) {
+      if (shmem[0x04 / 4] & 1u) return true;
+      IODelay(1);
+    }
+    return false;
+  };
+  if (!waitFree()) return -2;
+  const uint32_t tok = (++token) & 0x3ffu;
+  shmem[0x04 / 4] = shmem[0x04 / 4] & ~1u;
+  shmem[0x10 / 4] = 0u;
+  shmem[0x14 / 4] = 4u + 4u * txWords;
+  shmem[0x18 / 4] = static_cast<uint32_t>(msg) | (static_cast<uint32_t>(kScmiProtoClock) << 10) | (tok << 18);
+  for (unsigned i = 0; i < txWords; ++i) shmem[(0x1c / 4) + i] = tx[i];
+  if (static_cast<int32_t>(scmiSmcCall(kScmiSmcFn)) == -1) return -3;
+  if (!waitFree()) return -4;
+  const uint32_t len = shmem[0x14 / 4];
+  const uint32_t hdr = shmem[0x18 / 4];
+  if (((hdr >> 18) & 0x3ffu) != tok || len < 8u || len > 0xecu || (shmem[0x04 / 4] & 2u)) return -5;
+  const int32_t status = static_cast<int32_t>(shmem[0x1c / 4]);
+  if (status != 0) return status < 0 ? -100 - (-status) : -100 - status;
+  const unsigned words = (len - 4u) / 4u;
+  for (unsigned i = 1; i < words && rx && (i - 1) < rxCap; ++i) rx[i - 1] = shmem[(0x1c / 4) + i];
+  return 0;
+}
+
+bool scmiSdClockGet(uint64_t &hz) {
+  const uint32_t tx[1] = {kScmiCclkSd};
+  uint32_t rx[2] = {};
+  if (scmiClockCall(kScmiClockRateGet, tx, 1, rx, 2) != 0) return false;
+  hz = static_cast<uint64_t>(rx[0]) | (static_cast<uint64_t>(rx[1]) << 32);
+  return hz > 0;
+}
+
+int scmiSdClockSet(uint64_t hz) {
+  const uint32_t tx[4] = {0u, kScmiCclkSd, static_cast<uint32_t>(hz), static_cast<uint32_t>(hz >> 32)};
+  return scmiClockCall(kScmiClockRateSet, tx, 4, nullptr, 0);
+}
+
 }  // namespace
 
 class NativeSdmmcBlock;
@@ -219,17 +290,20 @@ class NativeSdmmc : public IOService {
   sdmmc::Host host;
   uint64_t diskBlocks = 0;
   uint64_t userdataFirst = 0, userdataLast = 0;
+  uint64_t logFirst = 0, logLast = 0;
   uint64_t rootLba = 0;
   sdmmc::RootManifest root = {};
   sdmmc::RootPlan rootPlan = {};
   bool rootReady = false;
 
   bool scanGpt();
-  void probeUserdata();
+  bool probeUserdata();
   bool findRoot();
   bool persistentData();
   bool formatData(uint64_t windowFirst, uint64_t dataBlocks, const uint8_t *seed, uint64_t seedBytes, uint32_t seedCrc, uint32_t generation);
   static void dataPublisher(void *self, wait_result_t);
+  static void klogFlusher(void *self, wait_result_t);
+  void runKlogFlusher();
   NativeSdmmcBlock *publishWindow(const char *label, uint64_t first, uint64_t blocks, unsigned role = 0, bool writable = false);
   void publishRoot();
   static void rootPublisher(void *self, wait_result_t);
@@ -907,11 +981,13 @@ bool NativeSdmmc::persistentData() {
   const bool reset = bootArg("sdmmc-data-reset", 0) != 0;
   const bool keep = haveHeader && !reset && header.version == kDataVersion && header.state == kDataReady && header.dataBlocks == dataBlocks;
 
-  if (!enableWrites(windowFirst, userdataLast)) return false;
+  const uint64_t writeUpper = (logLast > userdataLast) ? logLast : userdataLast;
+  if (!enableWrites(windowFirst, writeUpper)) return false;
   if (keep) {
     native_emmc_data_seeded = 1;
   } else if (!formatData(windowFirst, dataBlocks, seed, seedBytes, seedCrc, haveHeader ? header.generation + 1 : 1)) {
-    disableWrites();
+    if (logLast > logFirst) (void)enableWrites(logFirst, logLast);
+    else disableWrites();
     return false;
   }
   native_emmc_data_persistent = 1;
@@ -919,7 +995,8 @@ bool NativeSdmmc::persistentData() {
   if (!device) {
     native_emmc_data_persistent = 0;
     native_emmc_data_seeded = 0;
-    disableWrites();
+    if (logLast > logFirst) (void)enableWrites(logFirst, logLast);
+    else disableWrites();
     return false;
   }
   native_emmc_data_ready = 1;
@@ -1105,6 +1182,9 @@ bool NativeSdmmc::scanGpt() {
       if (sdmmc::sameName(entry.name, "userdata") && entry.last >= entry.first) {
         userdataFirst = entry.first;
         userdataLast = entry.last;
+      } else if (sdmmc::sameName(entry.name, "fydelog") && entry.last >= entry.first) {
+        logFirst = entry.first;
+        logLast = entry.last;
       }
     }
   } else {
@@ -1115,15 +1195,15 @@ bool NativeSdmmc::scanGpt() {
   return status == sdmmc::kGptOk;
 }
 
-void NativeSdmmc::probeUserdata() {
+bool NativeSdmmc::probeUserdata() {
   if (!userdataLast) {
     IOLog("NativeSdmmc: no \"userdata\" partition\n");
-    return;
+    return false;
   }
   native_emmc_userdata_first = userdataFirst;
   native_emmc_userdata_last = userdataLast;
   alignas(8) uint8_t block[sdmmc::kBlockBytes];
-  if (host.readBlocks(userdataFirst, 1, block) != sdmmc::kOk) return;
+  if (host.readBlocks(userdataFirst, 1, block) != sdmmc::kOk) return false;
   hexLine("userdata head", userdataFirst, block, 16);
 
   uint32_t want = bootArg("sdmmc-probe", 128);
@@ -1134,11 +1214,11 @@ void NativeSdmmc::probeUserdata() {
     native_emmc_multi_block = multi ? 1 : 0;
     host.setDma(wantDma);
     native_emmc_dma = host.dmaEnabled() ? 1 : 0;
-    return;
+    return true;
   }
   const uint32_t chunk = sdmmc::kMaxRunBlocks;
   uint8_t *buffer = static_cast<uint8_t *>(IOMallocData(chunk * sdmmc::kBlockBytes));
-  if (!buffer) return;
+  if (!buffer) return false;
   auto pass = [&](uint64_t at, uint32_t &crc, uint64_t &elapsed) {
     crc = 0;
     uint64_t begin = nowUs();
@@ -1155,12 +1235,14 @@ void NativeSdmmc::probeUserdata() {
   };
   uint32_t crcA = 0, crcB = 0, crcC = 0, crcD = 0;
   uint64_t usA = 0, usB = 0, usC = 0, usD = 0;
+  bool probeOk = false;
   host.setDma(false);
   host.setMultiBlock(false);
   if (pass(userdataFirst, crcA, usA) && pass(userdataFirst, crcB, usB)) {
+    probeOk = (crcA == crcB);
     IOLog("NativeSdmmc: probe %u blocks 1-by-1: crc 0x%08x/0x%08x (%s) %llu KiB/s\n", want, crcA, crcB,
-          crcA == crcB ? "ok" : "MISMATCH", rate(usA));
-    if (crcA == crcB && bootArg("sdmmc-multi", 1)) {
+          probeOk ? "ok" : "MISMATCH", rate(usA));
+    if (probeOk && bootArg("sdmmc-multi", 1)) {
       host.setMultiBlock(true);
       bool ranOk = pass(userdataFirst, crcC, usC);
       bool keep = ranOk && crcC == crcA && host.runFailures() == 0;
@@ -1182,12 +1264,150 @@ void NativeSdmmc::probeUserdata() {
     }
   }
   IOFreeData(buffer, chunk * sdmmc::kBlockBytes);
+  return probeOk;
 }
 
 static void startDataRamThread() {
   if (!bootArg("sdmmc-data-ram", 1)) return;
   thread_t thread = nullptr;
   if (kernel_thread_start(dataDiskPublisher, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+
+namespace {
+
+constexpr char kLogSuperMagic[8] = {'F', 'Y', 'D', 'E', 'L', 'O', 'G', '2'};
+constexpr char kLogSlotMagic[8] = {'F', 'Y', 'D', 'E', 'S', 'L', 'T', '1'};
+constexpr uint32_t kLogSuperBlocks = 8;      // 4 KiB header area at start of fydelog partition
+constexpr uint32_t kLogSlotBlocks = 8192;    // 4 MiB per boot session (512 MiB holds 127 sessions)
+constexpr uint32_t kLogFlushChunk = 64u * 1024u;
+
+struct LogSuper {
+  uint32_t version = 2;
+  uint32_t slotBlocks = kLogSlotBlocks;
+  uint32_t maxSlots = 0;
+  uint32_t bootSeq = 0;
+  uint32_t currentSlot = 0;
+};
+
+void encodeLogSuper(uint8_t (&blk)[sdmmc::kBlockBytes], const LogSuper &s) {
+  bzero(blk, sizeof(blk));
+  memcpy(blk, kLogSuperMagic, 8);
+  memcpy(blk + 8, &s.version, 4);
+  memcpy(blk + 12, &s.slotBlocks, 4);
+  memcpy(blk + 16, &s.maxSlots, 4);
+  memcpy(blk + 20, &s.bootSeq, 4);
+  memcpy(blk + 24, &s.currentSlot, 4);
+  const uint32_t crc = sdmmc::crc32(blk, 508);
+  memcpy(blk + 508, &crc, 4);
+}
+
+bool decodeLogSuper(const uint8_t (&blk)[sdmmc::kBlockBytes], LogSuper &s) {
+  if (memcmp(blk, kLogSuperMagic, 8) != 0) return false;
+  uint32_t crc = 0;
+  memcpy(&crc, blk + 508, 4);
+  if (crc != sdmmc::crc32(blk, 508)) return false;
+  memcpy(&s.version, blk + 8, 4);
+  memcpy(&s.slotBlocks, blk + 12, 4);
+  memcpy(&s.maxSlots, blk + 16, 4);
+  memcpy(&s.bootSeq, blk + 20, 4);
+  memcpy(&s.currentSlot, blk + 24, 4);
+  return s.version == 2 && s.slotBlocks == kLogSlotBlocks && s.maxSlots > 0;
+}
+
+void encodeLogSlotHdr(uint8_t (&blk)[sdmmc::kBlockBytes], uint32_t bootSeq, uint64_t bytesWritten, uint64_t uptimeSec,
+                      uint64_t rtcEpoch) {
+  bzero(blk, sizeof(blk));
+  memcpy(blk, kLogSlotMagic, 8);
+  memcpy(blk + 8, &bootSeq, 4);
+  const uint32_t flags = 1u;
+  memcpy(blk + 12, &flags, 4);
+  memcpy(blk + 16, &bytesWritten, 8);
+  memcpy(blk + 24, &uptimeSec, 8);
+  memcpy(blk + 32, &rtcEpoch, 8);
+  const uint32_t crc = sdmmc::crc32(blk, 508);
+  memcpy(blk + 508, &crc, 4);
+}
+
+}  // namespace
+
+void NativeSdmmc::runKlogFlusher() {
+  if (!&fydetab_klog_buf || !&fydetab_klog_head || !&fydetab_klog_size) return;
+  const uint32_t ringSize = fydetab_klog_size;
+  if (!ringSize || (ringSize & (ringSize - 1u)) != 0) return;
+  const uint64_t totalBlocks = logLast - logFirst + 1;
+  if (totalBlocks < kLogSuperBlocks + kLogSlotBlocks) return;
+  const uint32_t maxSlots = static_cast<uint32_t>((totalBlocks - kLogSuperBlocks) / kLogSlotBlocks);
+  if (!maxSlots) return;
+
+  alignas(8) uint8_t blk[sdmmc::kBlockBytes];
+  LogSuper super;
+  if (readBlocks(logFirst, 1, blk) == kIOReturnSuccess && decodeLogSuper(blk, super)) {
+    super.bootSeq += 1u;
+  } else {
+    super.bootSeq = 1u;
+  }
+  super.version = 2u;
+  super.slotBlocks = kLogSlotBlocks;
+  super.maxSlots = maxSlots;
+  super.currentSlot = (super.bootSeq - 1u) % maxSlots;
+  const uint64_t slotLba = logFirst + kLogSuperBlocks + static_cast<uint64_t>(super.currentSlot) * kLogSlotBlocks;
+  const uint64_t maxPayload = static_cast<uint64_t>(kLogSlotBlocks - 1u) * sdmmc::kBlockBytes;
+
+  encodeLogSuper(blk, super);
+  if (writeBlocks(logFirst, 1, blk) != kIOReturnSuccess) {
+    IOLog("NativeSdmmc: fydelog: failed to write superblock at lba %llu\n", ull(logFirst));
+    return;
+  }
+  encodeLogSlotHdr(blk, super.bootSeq, 0, 0, 0);
+  (void)writeBlocks(slotLba, 1, blk);
+  (void)flush();
+
+  IOLog("NativeSdmmc: fydelog: %llu MiB raw log partition online (boot #%u -> slot %u/%u at lba %llu)\n",
+        ull(totalBlocks >> 11), super.bootSeq, super.currentSlot, maxSlots, ull(slotLba));
+
+  uint8_t *scratch = static_cast<uint8_t *>(IOMallocData(kLogFlushChunk));
+  if (!scratch) return;
+  uint64_t flushed = 0;
+
+  for (;;) {
+    uint64_t head = __atomic_load_n(&fydetab_klog_head, __ATOMIC_ACQUIRE);
+    if (head > maxPayload) head = maxPayload;
+    if (head > flushed) {
+      // Write starting at the sector boundary of `flushed` so partial last sectors stay cleanly contiguous.
+      uint64_t startByte = flushed & ~static_cast<uint64_t>(sdmmc::kBlockBytes - 1u);
+      const uint64_t oldestAvail = (head > ringSize) ? (head - ringSize) : 0;
+      if (startByte < oldestAvail) startByte = (oldestAvail + sdmmc::kBlockBytes - 1u) & ~static_cast<uint64_t>(sdmmc::kBlockBytes - 1u);
+      bool writeOk = true;
+      for (uint64_t pos = startByte; pos < head && writeOk; pos += kLogFlushChunk) {
+        const uint64_t rawBytes = (head - pos > kLogFlushChunk) ? kLogFlushChunk : (head - pos);
+        const uint32_t sectors = static_cast<uint32_t>((rawBytes + sdmmc::kBlockBytes - 1u) / sdmmc::kBlockBytes);
+        const uint32_t paddedBytes = sectors * sdmmc::kBlockBytes;
+        for (uint64_t i = 0; i < rawBytes; ++i) {
+          scratch[i] = static_cast<uint8_t>(fydetab_klog_buf[(pos + i) & (ringSize - 1u)]);
+        }
+        if (paddedBytes > rawBytes) bzero(scratch + rawBytes, paddedBytes - rawBytes);
+        if (writeBlocks(slotLba + 1u + (pos / sdmmc::kBlockBytes), sectors, scratch) != kIOReturnSuccess) {
+          writeOk = false;
+        }
+      }
+      if (writeOk) {
+        flushed = head;
+        clock_sec_t calSec = 0;
+        clock_usec_t calUsec = 0;
+        clock_get_calendar_microtime(&calSec, &calUsec);
+        encodeLogSlotHdr(blk, super.bootSeq, flushed, nowUs() / 1000000ull, static_cast<uint64_t>(calSec));
+        (void)writeBlocks(slotLba, 1, blk);
+        (void)flush();
+      }
+    }
+    IOSleep(2000);
+  }
+}
+
+void NativeSdmmc::klogFlusher(void *self, wait_result_t) {
+  NativeSdmmc *controller = static_cast<NativeSdmmc *>(self);
+  controller->runKlogFlusher();
+  controller->release();
 }
 
 bool NativeSdmmc::start(IOService *provider) {
@@ -1230,7 +1450,26 @@ bool NativeSdmmc::start(IOService *provider) {
         ull(mapping->getPhysicalAddress()), ull(mapping->getLength()));
 
   ensureSdmmcPins();
-  host.attach(&kPlatform, reinterpret_cast<void *>(static_cast<uintptr_t>(mapping->getVirtualAddress())), 52000);
+  uint64_t cclkBefore = 0, cclkAfter = 0;
+  const bool gotBefore = scmiSdClockGet(cclkBefore);
+  const uint32_t wantCclkMhz = bootArg("sdmmc-cclk", 100);
+  bool gotAfter = false;
+  if (wantCclkMhz >= 24 && wantCclkMhz <= 200) {
+    const int setRc = scmiSdClockSet(static_cast<uint64_t>(wantCclkMhz) * 1000000ull);
+    gotAfter = scmiSdClockGet(cclkAfter);
+    IOLog("NativeSdmmc: SCMI CCLK_SD: %llu -> %llu Hz (req %u MHz, rc=%d, bus=%u kHz)\n",
+          ull(cclkBefore), ull(cclkAfter), wantCclkMhz, setRc,
+          static_cast<unsigned>((gotAfter ? cclkAfter : cclkBefore) / 2000ull));
+  } else if (gotBefore) {
+    IOLog("NativeSdmmc: SCMI CCLK_SD kept at %llu Hz (bus=%u kHz)\n",
+          ull(cclkBefore), static_cast<unsigned>(cclkBefore / 2000ull));
+  }
+  // Account for Rockchip's fixed hardware /2 divider (CRU_SD_CLKGEN_DIV = 2): bus_hz = cclk / 2.
+  const uint64_t activeCclk = (gotAfter && cclkAfter >= 10000000ull) ? cclkAfter
+                             : (gotBefore && cclkBefore >= 10000000ull) ? cclkBefore : 52000000ull;
+  const uint32_t baseBusClkKhz = static_cast<uint32_t>(activeCclk / 2000ull);
+
+  host.attach(&kPlatform, reinterpret_cast<void *>(static_cast<uintptr_t>(mapping->getVirtualAddress())), baseBusClkKhz);
   if (bootArg("sdmmc-dma", 1)) {
     if (vm_offset_t dmaVirt = ml_io_map_wcomb(static_cast<vm_offset_t>(kSdmmcDmaPhys), kSdmmcDmaTotalBytes)) {
       sdmmc::DmaPool pool;
@@ -1248,27 +1487,53 @@ bool NativeSdmmc::start(IOService *provider) {
   if (!gate) return false;
 
   host.dump("firmware state");
-  int result = host.identify(bootArg("sdmmc-hs", 1) != 0);
+  const bool wantHs = bootArg("sdmmc-hs", 1) != 0;
+  int result = host.identify(wantHs);
+  bool gpt = false;
+  bool probeOk = false;
+
+  IOLockLock(gate);
+  if (result == sdmmc::kOk) {
+    gpt = scanGpt();
+    if (gpt) probeOk = probeUserdata();
+  }
+  // Safe automatic fallback: if 50 MHz High-Speed fails identify/GPT/CRC on any card, drop cleanly to 25 MHz DS.
+  if ((result != sdmmc::kOk || !gpt || !probeOk) && wantHs && baseBusClkKhz > 30000u) {
+    IOLog("NativeSdmmc: 50 MHz verify failed (id=%d gpt=%u probe=%u), falling back to 25 MHz DS\n",
+          result, gpt ? 1u : 0u, probeOk ? 1u : 0u);
+    host.setDma(false);
+    host.setMultiBlock(false);
+    result = host.identify(false);
+    gpt = (result == sdmmc::kOk) && scanGpt();
+    probeOk = gpt && probeUserdata();
+  }
+  rootReady = false;
+  if (result == sdmmc::kOk && gpt && mode == 4) rootReady = findRoot();
+  IOLockUnlock(gate);
+
   if (result != sdmmc::kOk) {
     IOLog("NativeSdmmc: microSD init failed (%s)\n", sdmmc::resultName(result));
     host.dump("after failed identify");
     return false;
   }
 
-  IOLockLock(gate);
-  bool gpt = scanGpt();
-  rootReady = false;
-  if (gpt) {
-    probeUserdata();
-    if (mode == 4) rootReady = findRoot();
-  }
-  IOLockUnlock(gate);
-
   IOLog("NativeSdmmc: %llu blocks read, %llu cmds, %llu retries, %llu failures\n",
         ull(host.stats.blocks), ull(host.stats.commands), ull(host.stats.retries), ull(host.stats.failures));
   if (!gpt) return false;
   native_emmc_ready = 1;
   registerService();
+
+  if (logLast > logFirst + kLogSuperBlocks + kLogSlotBlocks && bootArg("fydetab-klog", 1) && &fydetab_klog_buf) {
+    if (enableWrites(logFirst, logLast)) {
+      thread_t logThread = nullptr;
+      retain();
+      if (kernel_thread_start(klogFlusher, this, &logThread) == KERN_SUCCESS) {
+        thread_deallocate(logThread);
+      } else {
+        release();
+      }
+    }
+  }
 
   bool published = false;
   if (mode == 2) {

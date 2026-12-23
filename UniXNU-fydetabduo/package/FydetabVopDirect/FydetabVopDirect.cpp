@@ -41,6 +41,9 @@ uint64_t vopTablesPhys;
 bool vopDirectReady, vopDirectTried;
 uint32_t vopWinMst, vopWinVir, vopCommit;
 uint32_t vopFlipIova, vopFlipStride, vopShownIova, vopShownStride;
+volatile bool vopConsoleView = false;
+bool vopConsoleToggleAllowed = false;
+uint32_t vopSavedGuiIova = 0, vopSavedGuiStride = 0;
 uint64_t vopSlotPages[kIovaSlots][kIovaSlotBytes / 4096];
 uint32_t vopSlotCount[kIovaSlots];
 
@@ -201,6 +204,12 @@ extern "C" bool evb10_vop_direct_init(void) {
 	vopDirectReady = true;
 	evb10_vop_direct_stats[0] = 1;
 	evb10_direct_pixel_hook = &vopDirectPixel;
+	unsigned keep = 0;
+	if (!PE_parse_boot_argn("fydetab-vc-keep", &keep, sizeof(keep)) || !keep)
+		PE_parse_boot_argn("opi5-vc-keep", &keep, sizeof(keep));
+	vopConsoleToggleAllowed = (keep != 0);
+	if (vopConsoleToggleAllowed)
+		printf("fydetab: vop-direct: press PrtScr/F12 anytime to toggle live console log\n");
 	return true;
 }
 
@@ -238,6 +247,15 @@ extern "C" uint32_t evb10_vop_direct_map(unsigned slot, const uint64_t *pages, u
 }
 
 extern "C" void evb10_vop_direct_flip(uint32_t iova, uint32_t stride) {
+	if (iova >= kIovaSlotBase) {
+		vopSavedGuiIova = iova;
+		vopSavedGuiStride = stride;
+	}
+	if (vopConsoleView) {
+		vopFlipIova = iova;
+		vopFlipStride = stride;
+		return;
+	}
 	vopWrite(vopWinMst, iova);
 	vopWrite(vopWinVir, stride / 4);
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -249,12 +267,39 @@ extern "C" void evb10_vop_direct_flip(uint32_t iova, uint32_t stride) {
 }
 
 extern "C" bool evb10_vop_direct_latched(void) {
+	if (vopConsoleView) {
+		vopShownStride = vopFlipStride;
+		vopShownIova = vopFlipIova;
+		return true;
+	}
 	const bool latched = vopRead(vopWinMst) == vopFlipIova;
 	if (latched) {
 		vopShownStride = vopFlipStride;
 		vopShownIova = vopFlipIova;
 	}
 	return latched;
+}
+
+extern "C" void fydetab_vop_console_toggle(void) {
+	if (!vopDirectReady || !vopConsoleToggleAllowed) return;
+	const bool show = !vopConsoleView;
+	vopConsoleView = show;
+	__asm__ volatile("dmb ish" ::: "memory");
+	uint32_t targetIova = 0, targetStride = 0;
+	if (show) {
+		evb10_vop_direct_boot(&targetIova, &targetStride);
+	} else if (vopSavedGuiIova && vopSavedGuiStride) {
+		targetIova = vopSavedGuiIova;
+		targetStride = vopSavedGuiStride;
+	} else {
+		evb10_vop_direct_boot(&targetIova, &targetStride);
+	}
+	if (!targetIova || !targetStride) return;
+	vopWrite(vopWinMst, targetIova);
+	vopWrite(vopWinVir, targetStride / 4);
+	__asm__ volatile("dsb sy" ::: "memory");
+	vopWrite(kVopCfgDone, vopCommit);
+	__asm__ volatile("dsb sy" ::: "memory");
 }
 
 namespace {

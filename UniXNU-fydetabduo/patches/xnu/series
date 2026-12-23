@@ -12,3 +12,5 @@ evb10-thread-sample.patch
 evb10-userland-mounts.patch
 # Framebuffer console mirror (vc_mirror=1) and -v text mode
 evb10-vc-mirror.patch
+# Honor Apple's built-in cs_integrity_skip=1 inside cs_native4k_prepare() to skip 2.7 GiB boot pre-hash
+fydetab-cs-integrity-skip.patch

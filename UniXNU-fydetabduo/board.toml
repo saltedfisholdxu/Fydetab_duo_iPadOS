@@ -55,7 +55,7 @@ dram_size = "0xF8000000"
 panic_screen = false
 trust_cache_sha256 = [
   "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
-  "5aa5f2eb512bf3185b27a519f6930bcbede11b4a298699a9008b98ea9bed427c",
+  "1fe657a74f0da26c734e5c783cc9a984cbb5c95667865457939d45524a8b4811",
 ]
 
 # Phase 3 default boot arguments (under 1000-byte limit):
@@ -70,7 +70,7 @@ kernel_args = [
   "serial=3",
   "vc_mirror=1",
   "debug=0x144",
-  "-enable_kprintf_spam",
+  "cs_integrity_skip=1",
   "sdmmc=4",
   "offline-apfs-load=1",
   "sdmmc-root-trust=1",
@@ -106,11 +106,12 @@ kernel_args = [
   "mali=8",
   "mali-metal=1",
   "evb10-gpu-addon=1",
-  "mali-sched-wait=1",
+  "mali-sched-wait=2",
   "mali-ycbcr-filter=device",
   "mali-aflush=1",
-  "mali-pll=1",
-  "mali-div=1",
+  "mali-pll=3",
+  "mali-div=0",
+  "mali-npll=800",
   "mali-epri=50",
 ]
 
@@ -144,3 +145,15 @@ model = "fyde,fydetab-duo"
 
 [adt.product.u32]
 thin-bezel = 1
+
+[adt.buttons]
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2

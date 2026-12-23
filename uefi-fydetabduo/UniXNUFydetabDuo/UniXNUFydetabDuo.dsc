@@ -32,11 +32,18 @@
   FLASH_DEFINITION               = Silicon/Rockchip/RK3588/RK3588.fdf
   RK_PLATFORM_FVMAIN_MODULES     = UniXNUFydetabDuo.Modules.fdf.inc
 
-  # Fydetab Duo has no GMAC, no HDMI, and no SPI NOR flash (UEFI boots from microSD/eMMC).
+  # Fydetab Duo has no GMAC, no HDMI, no AHCI SATA, and no SPI NOR flash.
+  # Zero-Brick eMMC Redline: disable RK_EMMC_ENABLE so UEFI ConnectAll never touches
+  # internal eMMC (/dev/mmcblk0, 0xfe2e0000) or mounts FydeOS's 12 eMMC partitions.
   DEFINE RK3588_GMAC_ENABLE      = FALSE
   DEFINE RK_RTC8563_ENABLE       = TRUE
   DEFINE RK_DW_HDMI_QP_ENABLE    = FALSE
   DEFINE RK_NOR_FLASH_ENABLE     = FALSE
+  DEFINE RK_EMMC_ENABLE          = FALSE
+  DEFINE RK_AHCI_ENABLE          = FALSE
+  DEFINE RK_AMD_GOP_ENABLE       = FALSE
+  DEFINE RK_X86_EMULATOR_ENABLE  = FALSE
+  DEFINE NETWORK_ENABLE          = FALSE
 
   # Default GPU rail at 0.75 V (Rockchip OPP up to 800 MHz); override via -D GPU_RAIL_UV=...
   DEFINE GPU_RAIL_UV             = 750000
@@ -44,6 +51,12 @@
   # Optional unattended hardware watchdog (disabled by default on a tablet with physical power button)
 !ifndef ENABLE_BOOT_WDT
   DEFINE ENABLE_BOOT_WDT         = FALSE
+!endif
+
+  # Phase 1 MEMMAP/boot-diag.txt timer logger (disabled by default in Phase 3 so TPL_CALLBACK
+  # timers never collide with FatDxe/UsbBusDxe during UniXNUConnectAll/ConfigLoad)
+!ifndef ENABLE_MEMMAP_DIAG
+  DEFINE ENABLE_MEMMAP_DIAG      = FALSE
 !endif
 
 !include Silicon/Rockchip/RK3588/RK3588SPlatform.dsc.inc
@@ -99,6 +112,10 @@
   })}
   gRK3588TokenSpaceGuid.PcdDisplayRotationDefault|0
 
+  # Keep DEBUG_PRINT_ENABLED (0x02) for UniXNULog while disabling DEBUG_ASSERT_ENABLED (0x01)
+  # silent serial CpuDeadLoop() and CLEAR_MEMORY_ENABLED (0x08) 0xAF page-wipe stalls.
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x02
+
   # UniXNU verbose boot manager logs
   gUniXNUPkgTokenSpaceGuid.PcdUniXNUDebugLevel|0x00000040
 
@@ -133,5 +150,7 @@
   $(PLATFORM_DIRECTORY)/BootWdt/UniXNUBootWdtDxe.inf
 !endif
 
+!if $(ENABLE_MEMMAP_DIAG) == TRUE
   # Logs UEFI memory map + GOP framebuffer geometry to serial AND ESP:\EFI\UniXNU\boot-diag.txt
   $(PLATFORM_DIRECTORY)/MemMap/UniXNUMemMapDxe.inf
+!endif

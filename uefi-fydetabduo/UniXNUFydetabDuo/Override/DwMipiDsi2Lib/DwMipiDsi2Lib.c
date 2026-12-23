@@ -88,7 +88,9 @@
 #define PHY_TYPE(x)			UPDATE(x, 0, 0)
 #define DSI2_PHY_CLK_CFG		0X0104
 #define PHY_LPTX_CLK_DIV(x)		UPDATE(x, 12, 8)
+#define CLK_TYPE_MASK			BIT(0)
 #define NON_CONTINUOUS_CLK		BIT(0)
+#define CONTINUOUS_CLK			0
 #define DSI2_PHY_LP2HS_MAN_CFG		0x010c
 #define PHY_LP2HS_TIME(x)		UPDATE(x, 28, 0)
 #define DSI2_PHY_HS2LP_MAN_CFG		0x0114
@@ -863,11 +865,30 @@ static void dw_mipi_dsi2_set_cmd_mode(struct dw_mipi_dsi2 *dsi2)
 		printf("failed to enter cmd mode\n");
 }
 
+static void dw_mipi_dsi2_clk_management(struct dw_mipi_dsi2 *dsi2)
+{
+	u32 clk_type;
+
+	/*
+	 * Matches Linux dw-mipi-dsi2-rockchip.c: initial deskew calibration and LP11
+	 * panel init run with NON_CONTINUOUS_CLK; switch to the panel's runtime clock
+	 * mode (CONTINUOUS_CLK unless MIPI_DSI_CLOCK_NON_CONTINUOUS is set) before
+	 * entering VIDEO_MODE.
+	 */
+	if (dsi2->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
+		clk_type = NON_CONTINUOUS_CLK;
+	else
+		clk_type = CONTINUOUS_CLK;
+
+	dsi_update_bits(dsi2, DSI2_PHY_CLK_CFG, CLK_TYPE_MASK, clk_type);
+}
+
 static void dw_mipi_dsi2_enable(struct dw_mipi_dsi2 *dsi2)
 {
 	u32 mode;
 	int ret;
 
+	dw_mipi_dsi2_clk_management(dsi2);
 	dw_mipi_dsi2_ipi_set(dsi2);
 
 	if (dsi2->auto_calc_mode) {
@@ -1185,8 +1206,13 @@ static void dw_mipi_dsi2_phy_clk_mode_cfg(struct dw_mipi_dsi2 *dsi2)
 	u32 esc_clk_div;
 	u32 val = 0;
 
-	if (dsi2->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
-		val |= NON_CONTINUOUS_CLK;
+	/*
+	 * Matches Linux dw-mipi-dsi2-rockchip.c:657: clk_type must be NON_CONTINUOUS_CLK
+	 * during pre_enable / initial deskew / LP11 panel init sequence so in-cell TDDI
+	 * (HX83121A) receives clean LP11 commands without continuous HS clock interference.
+	 * dw_mipi_dsi2_clk_management() switches to CONTINUOUS_CLK in dw_mipi_dsi2_enable().
+	 */
+	val |= NON_CONTINUOUS_CLK;
 
 	/* The Escape clock ranges from 1MHz to 20MHz. */
 	esc_clk_div = DIV_ROUND_UP(sys_clk, 20 * 2);

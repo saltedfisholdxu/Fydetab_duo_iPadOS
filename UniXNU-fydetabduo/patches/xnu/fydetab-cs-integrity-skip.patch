@@ -1,0 +1,18 @@
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5797,6 +5797,15 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 	    ntohl(cd->nCodeSlots) != ((limit + 16383) >> 14)) {
+ 		return ENOTSUP;
+ 	}
++#if DEVELOPMENT || DEBUG
++	{
++		code_signing_config_t cs_config = 0;
++		code_signing_configuration(NULL, &cs_config);
++		if (cs_config & CS_CONFIG_INTEGRITY_SKIP) {
++			return 0;
++		}
++	}
++#endif
+ 	count = (limit + PAGE_MASK) >> PAGE_SHIFT;
+ 	if (os_mul_overflow(count, (vm_size_t)md->cs_size, &allocation) ||
+ 	    round_page_overflow(allocation, &allocation)) {

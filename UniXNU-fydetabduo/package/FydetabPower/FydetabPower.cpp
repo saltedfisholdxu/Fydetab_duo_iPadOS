@@ -14,8 +14,10 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
+#include <kern/cpu_number.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
@@ -48,6 +50,7 @@ constexpr uint64_t kI2c4Base    = 0xfeac0000ull;
 constexpr uint64_t kI2c5Base    = 0xfead0000ull;
 constexpr uint64_t kI2c6Base    = 0xfec80000ull;
 
+constexpr uint32_t kCruClkSel38   = 0x0398;  // CLK_I2C4_SEL bit 9: 0=100MHz, 1=200MHz
 constexpr uint32_t kCruClkGateCon = 0x0800;
 constexpr uint32_t kBusIocGpio1AL = 0x0020;  // GPIO1_PA2/PA3 = i2c4m3 (func 9)
 constexpr uint32_t kBusIocGpio1BH = 0x002c;  // GPIO1_PB6/PB7 = i2c5m3 (func 9)
@@ -57,9 +60,10 @@ constexpr uint32_t kGpioSwportDrL  = 0x0000;
 constexpr uint32_t kGpioSwportDdrL = 0x0008;
 constexpr uint32_t kGpioExtPort    = 0x0070;
 
-constexpr uint8_t kAddrHimax = 0x48;
-constexpr uint8_t kAddrSbs   = 0x0b;
-constexpr uint8_t kAddrRtc   = 0x51;
+constexpr uint8_t kAddrHimax  = 0x48;
+constexpr uint8_t kAddrSbs    = 0x0b;
+constexpr uint8_t kAddrRtc    = 0x51;
+constexpr uint8_t kAddrSc8886 = 0x6b;
 
 inline uint32_t rd32(volatile uint32_t *base, uint32_t off) { return base[off / 4]; }
 inline void wr32(volatile uint32_t *base, uint32_t off, uint32_t v) {
@@ -93,16 +97,18 @@ constexpr unsigned kI2cFifo = 32;
 struct RkI2c {
   uint64_t phys = 0;
   uint32_t targetKhz = 100;
+  uint32_t srcClkHz = 100000000u;
   volatile uint32_t *base = nullptr;
   IOLock *lock = nullptr;
   uint32_t cfg = 0;
   bool ready = false;
   static constexpr uint64_t kTimeoutUs = 50000;
 
-  bool init(uint64_t p, uint32_t khz) {
+  bool init(uint64_t p, uint32_t khz, uint32_t clkHz = 100000000u) {
     if (ready) return true;
     phys = p;
     targetKhz = khz;
+    srcClkHz = clkHz ? clkHz : 100000000u;
     if (!lock) lock = IOLockAlloc();
     if (!base) base = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(p), 0x1000));
     ready = (lock != nullptr && base != nullptr);
@@ -116,15 +122,15 @@ struct RkI2c {
   }
 
   void setSpeed(bool force) {
-    cfg = (1u << 8) | (1u << 12);  // SDA_CFG(1) | STA_CFG(1)
+    const bool fastMode = targetKhz > 100u;
+    cfg = (1u << 8) | (fastMode ? 0u : (1u << 12));  // SDA_CFG(1) | STA_CFG(1 for <=100 kHz)
     if (!force && rd32(base, kClkDiv) != 0) return;
-    // RK3588 CLK_I2C_SEL defaults to 100 MHz (or 200 MHz); compute conservative divider for targetKhz.
-    const uint32_t clkRate = 100000000u;
-    const uint64_t rateKhz = clkRate / 1000u;
+    const uint64_t rateKhz = srcClkHz / 1000u;
     const uint64_t sclKhz = targetKhz;
     const uint32_t minTotal = divUp(rateKhz, sclKhz * 8u);
-    uint32_t minHigh = divUp(rateKhz * (targetKhz >= 400 ? 900u : 5000u), 8000000ull);
-    uint32_t minLow  = divUp(rateKhz * (targetKhz >= 400 ? 1600u : 5000u), 8000000ull);
+    // Use Fast-Mode timings (900/1600 ns) whenever targetKhz > 100, Standard-Mode (5000/5000 ns) for <=100 kHz.
+    uint32_t minHigh = divUp(rateKhz * (fastMode ? 900u : 5000u), 8000000ull);
+    uint32_t minLow  = divUp(rateKhz * (fastMode ? 1600u : 5000u), 8000000ull);
     if (minHigh < 2) minHigh = 2;
     if (minLow < 2) minLow = 2;
     const uint32_t minHold = minHigh + minLow;
@@ -244,6 +250,57 @@ struct RkI2c {
     return 0;
   }
 
+  // Two-phase write-then-repeated-start-read matching Evb10Touch / Rk3588Pmic / edk2 I2cDxe.
+  int readAfterWriteRaw(uint8_t chip, uint8_t reg, uint8_t *buf, unsigned len) {
+    const int wrRes = writeRaw(chip, &reg, 1);
+    if (wrRes) return wrRes;
+    wr32(base, kCon, 0);
+    wr32(base, kMrxAddr, (1u << 24) | (static_cast<uint32_t>(chip) << 1) | 1u);
+    wr32(base, kMrxRaddr, 0);
+    unsigned remain = len;
+    bool chunk = false;
+    while (remain) {
+      uint32_t con = kConEn;
+      unsigned now = remain > kI2cFifo ? kI2cFifo : remain;
+      if (remain <= kI2cFifo) con |= kConLastAck;
+      if (chunk) {
+        con |= (kModeRx << 1);
+        wr32(base, kCon, con | cfg);
+      } else {
+        con |= (kModeTrx << 1);
+        const int r = startBit(con);
+        if (r) return r;
+      }
+      wr32(base, kIen, kIntMbrf | kIntNak);
+      wr32(base, kMrxCnt, now);
+      const int r = waitIpd(kIntMbrf, kIntNak);
+      if (r) return r;
+      const unsigned words = (now + 3) / 4;
+      for (unsigned i = 0; i < words; ++i) {
+        const uint32_t data = rd32(base, kRxData + i * 4);
+        for (unsigned j = 0; j < 4; ++j) {
+          if (i * 4 + j == now) break;
+          *buf++ = static_cast<uint8_t>(data >> (j * 8));
+        }
+      }
+      remain -= now;
+      chunk = true;
+    }
+    return 0;
+  }
+
+  int readRegXfer(uint8_t chip, uint8_t reg, uint8_t *buf, unsigned len, bool forceSpeed = false) {
+    if (!ready) return -1;
+    IOLockLock(lock);
+    setSpeed(forceSpeed);
+    cfg |= kConActAck;
+    const int r = readAfterWriteRaw(chip, reg, buf, len);
+    stopBit();
+    disable();
+    IOLockUnlock(lock);
+    return r;
+  }
+
   int readReg(uint8_t chip, uint8_t reg, uint8_t *buf, unsigned len, bool forceSpeed = false) {
     if (!ready) return -1;
     IOLockLock(lock);
@@ -291,7 +348,9 @@ void initHardwareClocksAndMux(bool wantI2c4, bool wantI2c5, bool wantI2c6) {
       wr32(gBusIoc, kBusIocGpio1AL, (0xff00u << 16) | 0x9900u);  // GPIO1_PA2/PA3 = func 9 (i2c4m3)
       wr32(gBusIoc, kBusIocGpio1BH, (0x00ffu << 16) | 0x0000u);  // GPIO1_PB4/PB5 = func 0 (Himax RST/IRQ GPIO)
     }
-    gI2c4.init(kI2c4Base, 400);
+    // Read CLK_I2C4_SEL (CRU_CLKSEL_CON38 bit 9: 0=100 MHz, 1=200 MHz) and run at 100 kHz matching Linux DTS default.
+    const uint32_t i2c4ClkHz = (gCru && ((rd32(gCru, kCruClkSel38) >> 9) & 1u)) ? 200000000u : 100000000u;
+    gI2c4.init(kI2c4Base, 100, i2c4ClkHz);
   }
   if (wantI2c5) {
     ungateCruClock(172);  // PCLK_I2C5_GATE
@@ -378,6 +437,46 @@ void hym8563Write(uint64_t secs) {
   (void)gI2c6.writeReg(kAddrRtc, pkt, sizeof(pkt));
 }
 
+// ---- Southchip SC8886 / BQ25703A USB-C Charger (I2C6 @ 0x6b, shares bus with HYM8563 RTC) ----
+bool sc8886Read16(uint8_t reg, uint16_t *out) {
+  if (!gI2c6.ready) initHardwareClocksAndMux(false, false, true);
+  uint8_t b[2] = {};
+  if (gI2c6.readReg(kAddrSc8886, reg, b, 2, false) != 0) return false;
+  *out = static_cast<uint16_t>(b[0] | (static_cast<uint16_t>(b[1]) << 8));
+  return true;
+}
+
+// Measure current CPU clock rate (8 dependent adds/iter = 1 cycle each on Cortex-A76/A55).
+unsigned measureCurrentCpuMhz(int *outCpu) {
+  if (outCpu) *outCpu = cpu_number();
+  constexpr uint64_t kIters = 1500000ull;
+  uint64_t bestNs = ~0ull;
+  for (unsigned run = 0; run < 5; ++run) {
+    uint64_t x = 0, n = kIters;
+    const uint64_t t0 = mach_absolute_time();
+    __asm__ volatile(
+        "1:\n\t"
+        "add %0, %0, #1\n\t"
+        "add %0, %0, #1\n\t"
+        "add %0, %0, #1\n\t"
+        "add %0, %0, #1\n\t"
+        "add %0, %0, #1\n\t"
+        "add %0, %0, #1\n\t"
+        "add %0, %0, #1\n\t"
+        "add %0, %0, #1\n\t"
+        "subs %1, %1, #1\n\t"
+        "b.ne 1b\n\t"
+        : "+r"(x), "+r"(n)
+        :
+        : "cc");
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    if (ns > 0 && ns < bestNs) bestNs = ns;
+  }
+  if (!bestNs || bestNs == ~0ull) return 0;
+  return static_cast<unsigned>((kIters * 8ull * 1000ull) / bestNs);
+}
+
 // ---- SBS-1.1 Smart Battery (I2C5 @ 0x0b) -> IOPMPowerSource ----
 int gLastSbsErr = 0;
 
@@ -432,12 +531,14 @@ bool sbsPoll(SbsReading &r) {
 class FydetabBattery : public IOPMPowerSource {
   OSDeclareDefaultStructors(FydetabBattery)
 
-  const OSSymbol *kRawCur = nullptr;
-  const OSSymbol *kRawMax = nullptr;
-  const OSSymbol *kDesign = nullptr;
-  const OSSymbol *kFull   = nullptr;
-  const OSSymbol *kInstAmp = nullptr;
-  const OSSymbol *kTemp   = nullptr;
+  const OSSymbol *kRawCur   = nullptr;
+  const OSSymbol *kRawMax   = nullptr;
+  const OSSymbol *kDesign   = nullptr;
+  const OSSymbol *kFull     = nullptr;
+  const OSSymbol *kInstAmp  = nullptr;
+  const OSSymbol *kTemp     = nullptr;
+  const OSSymbol *kRawExt   = nullptr;
+  const OSSymbol *kAdapter  = nullptr;
 
  public:
   bool init() override {
@@ -448,14 +549,21 @@ class FydetabBattery : public IOPMPowerSource {
     kFull    = OSSymbol::withCString("FullyCharged");
     kInstAmp = OSSymbol::withCString("InstantAmperage");
     kTemp    = OSSymbol::withCString("Temperature");
+    kRawExt  = OSSymbol::withCString("AppleRawExternalConnected");
+    kAdapter = OSSymbol::withCString("AdapterDetails");
     return true;
   }
 
-  void apply(const SbsReading &r) {
-    const bool discharging = (r.status & 0x0040u) != 0 || r.currentMa < 0;
+  void apply(const SbsReading &r, bool scOk, uint16_t scStatus, bool *outExt = nullptr, bool *outChrg = nullptr) {
+    const bool sbsDischarging = (r.status & 0x0040u) != 0;
     const bool full = (r.status & 0x0020u) != 0 || r.rsoc >= 100;
-    const bool external = !discharging || r.currentMa > 0;
-    const bool charging = external && !full && r.currentMa > 0;
+    // SC8886 ChargerStatus (reg 0x20/0x21): bit 15 = AC_STAT, bit 10 = IN_FCHRG, bit 9 = IN_PCHRG.
+    const bool scAc = scOk && ((scStatus & 0x8000u) != 0);
+    const bool scChrg = scOk && ((scStatus & 0x0600u) != 0);
+    const bool external = scOk ? (scAc || r.currentMa > 0) : (!sbsDischarging || r.currentMa > 0);
+    const bool charging = external && !full && (scChrg || r.currentMa > 0 || !sbsDischarging || scAc);
+    if (outExt) *outExt = external;
+    if (outChrg) *outChrg = charging;
 
     setBatteryInstalled(true);
     setExternalConnected(external);
@@ -485,6 +593,27 @@ class FydetabBattery : public IOPMPowerSource {
     setNum(kInstAmp, static_cast<uint64_t>(static_cast<int64_t>(r.currentMa)));
     setNum(kTemp, r.temp01K);
     if (kFull) setPSProperty(kFull, full ? kOSBooleanTrue : kOSBooleanFalse);
+    if (kRawExt) setPSProperty(kRawExt, external ? kOSBooleanTrue : kOSBooleanFalse);
+    if (kAdapter) {
+      if (OSDictionary *ad = OSDictionary::withCapacity(6)) {
+        if (external) {
+          auto putN = [&](const char *k, uint64_t v) {
+            if (OSNumber *n = OSNumber::withNumber(v, 32)) {
+              ad->setObject(k, n);
+              n->release();
+            }
+          };
+          putN("Watts", 45);
+          putN("Current", 3000);
+          putN("Voltage", 15000);
+          putN("FamilyCode", 0xe000400au);
+          putN("AdapterID", 1);
+          ad->setObject("IsWireless", kOSBooleanFalse);
+        }
+        setPSProperty(kAdapter, ad);
+        ad->release();
+      }
+    }
     updateStatus();
   }
 };
@@ -496,7 +625,21 @@ namespace {
 FydetabBattery *gBattery = nullptr;
 
 void batteryThread(void *, wait_result_t) {
-  initHardwareClocksAndMux(false, true, false);
+  initHardwareClocksAndMux(false, true, true);
+  int probedCpu = -1;
+  const unsigned cpuMhz = measureCurrentCpuMhz(&probedCpu);
+  printf("fydetab-power: cpu%d measured %u MHz\n", probedCpu, cpuMhz);
+
+  uint16_t scId = 0, scSt = 0;
+  bool scOk = sc8886Read16(0x20, &scSt);
+  (void)sc8886Read16(0x2e, &scId);
+  if (scOk) {
+    printf("fydetab-power: sc8886 @ I2C6 0x6b online: id=%#04x status=%#04x (ac=%u fchrg=%u pchrg=%u)\n",
+           scId, scSt, (scSt >> 15) & 1u, (scSt >> 10) & 1u, (scSt >> 9) & 1u);
+  } else {
+    printf("fydetab-power: sc8886 @ I2C6 0x6b unavailable\n");
+  }
+
   SbsReading first;
   bool ok = false;
   for (unsigned attempt = 0; attempt < 5; ++attempt) {
@@ -519,35 +662,335 @@ void batteryThread(void *, wait_result_t) {
     if (gBattery) { gBattery->release(); gBattery = nullptr; }
     return;
   }
-  gBattery->apply(first);
+  bool prevExt = false, prevChrg = false;
+  uint16_t prevSc = scSt;
+  gBattery->apply(first, scOk, scSt, &prevExt, &prevChrg);
   gBattery->registerService();
 
   unsigned logEvery = 0;
   for (;;) {
-    IOSleep(5000);
+    IOSleep(2000);
     SbsReading cur;
+    uint16_t curSc = 0;
+    const bool curScOk = sc8886Read16(0x20, &curSc);
     if (sbsPoll(cur)) {
-      gBattery->apply(cur);
-      if ((++logEvery % 12u) == 0u) {
-        printf("fydetab-power: battery %u%% %u mV %d mA status=%#x\n",
-               cur.rsoc, cur.voltageMv, cur.currentMa, cur.status);
+      bool ext = false, chrg = false;
+      gBattery->apply(cur, curScOk, curSc, &ext, &chrg);
+      const bool changed = (ext != prevExt) || (chrg != prevChrg) || (curScOk && curSc != prevSc);
+      if (changed || (++logEvery % 30u) == 0u) {
+        prevExt = ext;
+        prevChrg = chrg;
+        if (curScOk) prevSc = curSc;
+        printf("fydetab-power: battery %u%% %u mV %d mA sbs=%#x sc=%#x ext=%u chrg=%u\n",
+               cur.rsoc, cur.voltageMv, cur.currentMa, cur.status, curScOk ? curSc : 0xffffu,
+               ext ? 1u : 0u, chrg ? 1u : 0u);
       }
     }
   }
 }
 
-// ---- Himax HX83121 Touchscreen (I2C4 @ 0x48, GPIO1_PB5 IRQ low, GPIO1_PB4 RST high) ----
+// ---- Himax HX83121A Touchscreen (I2C4 @ 0x48, GPIO1_PB5 IRQ low, GPIO1_PB4 RST high) ----
+// Follows refs/fydetab-duo-linux/drivers/input/touchscreen/hxchipset/himax_ic_HX83121.c & himax_ic_incell_core.c:
+//   - hx83121_chip_detect(): pin reset (5ms low / 50ms high) -> sense_off (safe mode 0x0C + TCON/ADC reset) -> ICID 0x900000D0
+//   - himax_boot_upgrade(): reload_disable(0) (0x10007F00=0) -> power_on_init (72EC/7F04/7294/72C0 + sense_on(0) + wait 72C0==0x72C0)
+//   - hx83121a_read_event_stack(): read 0x30 directly (128B on first IRQ after reset, 68B in normal operation).
 constexpr int kPanelW = 1600;
 constexpr int kPanelH = 2560;
 constexpr unsigned kMaxFingers = 10;
 
-bool himaxReadStack(uint8_t *buf, unsigned len) {
-  const uint8_t dis[2] = {0x11, 0x00};
-  const uint8_t en[2]  = {0x11, 0x01};
-  if (gI2c4.writeReg(kAddrHimax, dis, 2, true) != 0) return false;
-  const int r = gI2c4.readReg(kAddrHimax, 0x30, buf, len, true);
-  (void)gI2c4.writeReg(kAddrHimax, en, 2, true);
-  return r == 0;
+bool hxBusWriteByte(uint8_t cmd, uint8_t val) {
+  const uint8_t pkt[2] = {cmd, val};
+  return gI2c4.writeReg(kAddrHimax, pkt, sizeof(pkt), true) == 0;
+}
+
+bool hxBusRead(uint8_t cmd, uint8_t *buf, unsigned len, bool forceSpeed = true) {
+  return gI2c4.readRegXfer(kAddrHimax, cmd, buf, len, forceSpeed) == 0;
+}
+
+bool hxBurstEnable(uint8_t autoAdd4) {
+  return hxBusWriteByte(0x13, 0x31) &&
+         hxBusWriteByte(0x0d, static_cast<uint8_t>(0x12u | autoAdd4));
+}
+
+bool hxRegWrite(uint32_t addr, uint32_t val) {
+  if (!hxBurstEnable(0)) return false;
+  const uint8_t pkt[9] = {
+    0x00,
+    static_cast<uint8_t>(addr & 0xffu),
+    static_cast<uint8_t>((addr >> 8) & 0xffu),
+    static_cast<uint8_t>((addr >> 16) & 0xffu),
+    static_cast<uint8_t>((addr >> 24) & 0xffu),
+    static_cast<uint8_t>(val & 0xffu),
+    static_cast<uint8_t>((val >> 8) & 0xffu),
+    static_cast<uint8_t>((val >> 16) & 0xffu),
+    static_cast<uint8_t>((val >> 24) & 0xffu),
+  };
+  return gI2c4.writeReg(kAddrHimax, pkt, sizeof(pkt), true) == 0;
+}
+
+bool hxRegRead(uint32_t addr, uint32_t *out) {
+  if (!hxBurstEnable(0)) return false;
+  const uint8_t apkt[5] = {
+    0x00,
+    static_cast<uint8_t>(addr & 0xffu),
+    static_cast<uint8_t>((addr >> 8) & 0xffu),
+    static_cast<uint8_t>((addr >> 16) & 0xffu),
+    static_cast<uint8_t>((addr >> 24) & 0xffu),
+  };
+  uint8_t d[4] = {};
+  if (gI2c4.writeReg(kAddrHimax, apkt, sizeof(apkt), true) != 0) return false;
+  if (!hxBusWriteByte(0x0c, 0x00)) return false;
+  if (!hxBusRead(0x08, d, 4, true)) return false;
+  *out = static_cast<uint32_t>(d[0]) | (static_cast<uint32_t>(d[1]) << 8) |
+         (static_cast<uint32_t>(d[2]) << 16) | (static_cast<uint32_t>(d[3]) << 24);
+  return true;
+}
+
+bool himaxReadStack(uint8_t *buf, unsigned len, bool forceSpeed = false) {
+  return hxBusRead(0x30, buf, len, forceSpeed);
+}
+
+bool isHimaxException(const uint8_t *buf, unsigned coordLen) {
+  const uint8_t first = buf[0];
+  if (first != 0xebu && first != 0xecu && first != 0xedu && first != 0xeeu) return false;
+  for (unsigned i = 1; i < coordLen; ++i) {
+    if (buf[i] != first) return false;
+  }
+  return true;
+}
+
+void himaxPinReset() {
+  if (!gGpio1) return;
+  // Matches Linux RST_LOW_PERIOD_S (5ms) / RST_HIGH_PERIOD_S (50ms).
+  wr32(gGpio1, kGpioSwportDrL, (1u << (12 + 16)));
+  IOSleep(6);
+  wr32(gGpio1, kGpioSwportDrL, (1u << (12 + 16)) | (1u << 12));
+  IOSleep(55);
+}
+
+void hxInterfaceOn() {
+  uint8_t tmp[4] = {};
+  (void)hxBusRead(0x08, tmp, 4, true);
+  for (unsigned cnt = 0; cnt < 10; ++cnt) {
+    (void)hxBusWriteByte(0x13, 0x31);
+    (void)hxBusWriteByte(0x0d, 0x12);
+    uint8_t r13 = 0, r0d = 0;
+    if (hxBusRead(0x13, &r13, 1, true) && hxBusRead(0x0d, &r0d, 1, true) &&
+        r13 == 0x31u && r0d == 0x12u) {
+      break;
+    }
+    IODelay(1100);
+  }
+}
+
+bool hx83121SenseOff(bool checkEn, uint32_t *outState0) {
+  uint32_t d5c = 0, st = 0;
+  for (unsigned cnt = 0; cnt < 50; ++cnt) {
+    if (cnt == 0 || ((d5c & 0xffu) != 0xa5u && (d5c & 0xffu) != 0x00u && (d5c & 0xffu) != 0x87u)) {
+      (void)hxRegWrite(0x9000005cu, 0x000000a5u);
+    }
+    IOSleep(20);
+    if (!hxRegRead(0x900000a8u, &st)) break;
+    if (cnt == 0 && outState0) *outState0 = st;
+    if ((st & 0xffu) != 0x05u) break;
+    if (!checkEn) break;
+    if (!hxRegRead(0x9000005cu, &d5c)) break;
+    if ((d5c & 0xffu) == 0x87u) break;
+  }
+
+  for (unsigned cnt = 0; cnt < 15; ++cnt) {
+    if (!hxBusWriteByte(0x31, 0x27) || !hxBusWriteByte(0x32, 0x95)) return false;
+    if (hxRegRead(0x900000a8u, &st) && (st & 0xffu) == 0x0cu) {
+      // Reset TCON (0x80020020) and ADC (0x80020094), matching hx83121_sense_off().
+      (void)hxRegWrite(0x80020020u, 0x00000000u);
+      IODelay(1100);
+      (void)hxRegWrite(0x80020094u, 0x00000000u);
+      IODelay(1100);
+      (void)hxRegWrite(0x80020094u, 0x00000001u);
+      return true;
+    }
+    IOSleep(10);
+    himaxPinReset();
+  }
+  return false;
+}
+
+unsigned hx83121PowerOnInit(uint32_t *outReload) {
+  // Matches himax_boot_upgrade() -> fp_reload_disable(0) + himax_mcu_power_on_init() + hx83121a_sense_on(0).
+  (void)hxRegWrite(0x10007f00u, 0x00000000u);  // reload_disable(0): enable flash reload
+  (void)hxRegWrite(0x100072ecu, 0x00000000u);  // hx83121a raw_out_sel = 0
+  (void)hxRegWrite(0x10007f04u, 0x00000000u);  // sorting_mode_en = 0
+  (void)hxRegWrite(0x10007294u, 0x00000001u);  // set_frame_addr = 1
+  (void)hxRegWrite(0x100072c0u, 0x00000000u);  // clear 2nd_flash_reload marker
+  hxInterfaceOn();
+  (void)hxRegWrite(0x9000005cu, 0x00000000u);  // clear ctrl_fw_isr
+  IOSleep(11);
+  himaxPinReset();
+
+  uint32_t rel = 0;
+  unsigned tries = 0;
+  for (; tries < 30; ++tries) {
+    if (hxRegRead(0x100072c0u, &rel) && rel == 0x000072c0u) {
+      ++tries;
+      break;
+    }
+    IOSleep(10);
+  }
+  if (outReload) *outReload = rel;
+  return tries;
+}
+
+void hxReadDiagRegs(uint32_t *state, uint32_t *reload, uint32_t *dbgMsg, uint32_t *ddSt, uint32_t *rstEvt) {
+  if (state)  { *state = 0xffffffffu;  (void)hxRegRead(0x900000a8u, state); }
+  if (reload) { *reload = 0xffffffffu; (void)hxRegRead(0x100072c0u, reload); }
+  if (dbgMsg) { *dbgMsg = 0xffffffffu; (void)hxRegRead(0x10007f40u, dbgMsg); }
+  if (ddSt)   { *ddSt = 0xffffffffu;   (void)hxRegRead(0x900000e8u, ddSt); }
+  if (rstEvt) { *rstEvt = 0xffffffffu; (void)hxRegRead(0x900000e4u, rstEvt); }
+}
+
+void hxReadTraceRegs(uint32_t *casc, uint32_t *cp, uint32_t *f4, uint32_t *f8, uint32_t *fc) {
+  if (casc) { *casc = 0xffffffffu; (void)hxRegRead(0x900000ecu, casc); }
+  if (cp)   { *cp = 0xffffffffu;   (void)hxRegRead(0x900000f0u, cp); }
+  if (f4)   { *f4 = 0xffffffffu;   (void)hxRegRead(0x900000f4u, f4); }
+  if (f8)   { *f8 = 0xffffffffu;   (void)hxRegRead(0x900000f8u, f8); }
+  if (fc)   { *fc = 0xffffffffu;   (void)hxRegRead(0x900000fcu, fc); }
+}
+
+// Read-only 1:1 hardware telemetry vs FydeOS (HX83121A FW/TCON/IRQ/DDIC + RK3588 CRU/VOP2/DSI0/DCPHY0).
+void hxLogExtendedDiag(const char *tag, bool includeSocDisplay) {
+  uint32_t a0 = 0xffffffffu, c4 = 0xffffffffu, tcon0 = 0xffffffffu, tcon1 = 0xffffffffu;
+  uint32_t dbg224 = 0xffffffffu, c6010 = 0xffffffffu, i7000c = 0xffffffffu, i78008 = 0xffffffffu;
+  uint32_t e7b0_4 = 0xffffffffu, e7b0_8 = 0xffffffffu, e7b1_4 = 0xffffffffu, e7b1_8 = 0xffffffffu;
+  uint32_t e7b2_4 = 0xffffffffu, e7b2_8 = 0xffffffffu;
+  uint32_t s4c = 0xffffffffu, s50 = 0xffffffffu, s54 = 0xffffffffu, s58 = 0xffffffffu;
+  (void)hxRegRead(0x900000a0u, &a0);
+  (void)hxRegRead(0x900000c4u, &c4);
+  (void)hxRegRead(0x800205f0u, &tcon0);
+  IOSleep(20);
+  (void)hxRegRead(0x800205f0u, &tcon1);
+  (void)hxRegRead(0x80021224u, &dbg224);
+  (void)hxRegRead(0x80060010u, &c6010);
+  (void)hxRegRead(0x9007000cu, &i7000c);
+  (void)hxRegRead(0x90078008u, &i78008);
+  (void)hxRegRead(0x300e7004u, &e7b0_4);
+  (void)hxRegRead(0x300e7008u, &e7b0_8);
+  (void)hxRegRead(0x300e7404u, &e7b1_4);
+  (void)hxRegRead(0x300e7408u, &e7b1_8);
+  (void)hxRegRead(0x300e7804u, &e7b2_4);
+  (void)hxRegRead(0x300e7808u, &e7b2_8);
+  (void)hxRegRead(0x10007c4cu, &s4c);
+  (void)hxRegRead(0x10007c50u, &s50);
+  (void)hxRegRead(0x10007c54u, &s54);
+  (void)hxRegRead(0x10007c58u, &s58);
+  printf("fydetab-touch: %s ahb a0=%#x c4=%#x tcon5f0=%#x->%#x dbg224=%#x c6010=%#x i70=%#x i78=%#x\n",
+         tag, a0, c4, tcon0, tcon1, dbg224, c6010, i7000c, i78008);
+  printf("fydetab-touch: %s e7 b0=%#x/%#x b1=%#x/%#x b2=%#x/%#x tmr=%#x/%#x/%#x/%#x\n",
+         tag, e7b0_4, e7b0_8, e7b1_4, e7b1_8, e7b2_4, e7b2_8, s4c, s50, s54, s58);
+
+  // Firmware main-loop handshake flags (0x20017dxx / 0x10007bxx) & IRQ controllers (0x900200xx / 0x900a00xx)
+  uint32_t m78 = 0xffffffffu, m80 = 0xffffffffu, m88 = 0xffffffffu, ma8 = 0xffffffffu;
+  uint32_t mb4 = 0xffffffffu, mc4 = 0xffffffffu, mdc = 0xffffffffu, meb0 = 0xffffffffu;
+  uint32_t mf48 = 0xffffffffu, mf54 = 0xffffffffu, mf58 = 0xffffffffu, dbb0 = 0xffffffffu;
+  uint32_t db74 = 0xffffffffu, db78 = 0xffffffffu;
+  (void)hxRegRead(0x20017d78u, &m78);
+  (void)hxRegRead(0x20017d80u, &m80);
+  (void)hxRegRead(0x20017d88u, &m88);
+  (void)hxRegRead(0x20017da8u, &ma8);
+  (void)hxRegRead(0x20017db4u, &mb4);
+  (void)hxRegRead(0x20017dc4u, &mc4);
+  (void)hxRegRead(0x20017ddcu, &mdc);
+  (void)hxRegRead(0x20017eb0u, &meb0);
+  (void)hxRegRead(0x20017f48u, &mf48);
+  (void)hxRegRead(0x20017f54u, &mf54);
+  (void)hxRegRead(0x20017f58u, &mf58);
+  (void)hxRegRead(0x10007bb0u, &dbb0);
+  (void)hxRegRead(0x10007b74u, &db74);
+  (void)hxRegRead(0x10007b78u, &db78);
+  printf("fydetab-touch: %s fwram d78=%#x d80=%#x d88=%#x da8=%#x db4=%#x dc4=%#x ddc=%#x eb0=%#x f48=%#x f54=%#x f58=%#x bb0=%#x b74=%#x/%#x\n",
+         tag, m78, m80, m88, ma8, mb4, mc4, mdc, meb0, mf48, mf54, mf58, dbb0, db74, db78);
+
+  uint32_t i92[6] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+  uint32_t i9a[5] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+  uint32_t tc620 = 0xffffffffu, tc654 = 0xffffffffu, tce00 = 0xffffffffu, tce04 = 0xffffffffu;
+  for (unsigned k = 0; k < 6; ++k) (void)hxRegRead(0x90020000u + k * 4u, &i92[k]);
+  for (unsigned k = 0; k < 5; ++k) (void)hxRegRead(0x900a0000u + k * 4u, &i9a[k]);
+  (void)hxRegRead(0x80020620u, &tc620);
+  (void)hxRegRead(0x80020654u, &tc654);
+  (void)hxRegRead(0x80020e00u, &tce00);
+  (void)hxRegRead(0x80020e04u, &tce04);
+  printf("fydetab-touch: %s irq 9002=%#x/%#x/%#x/%#x/%#x/%#x 900a=%#x/%#x/%#x/%#x/%#x tc=%#x/%#x/%#x/%#x\n",
+         tag, i92[0], i92[1], i92[2], i92[3], i92[4], i92[5],
+         i9a[0], i9a[1], i9a[2], i9a[3], i9a[4], tc620, tc654, tce00, tce04);
+
+  // Rapid 8-sample trace across ~24 ms (>1 full 60 Hz frame): TCON slot (0x80020e08), dbg224, e20, 90020010.
+  uint32_t sl[8] = {}, d2[8] = {}, e2[8] = {}, s10[8] = {};
+  for (unsigned k = 0; k < 8; ++k) {
+    (void)hxRegRead(0x80020e08u, &sl[k]);
+    (void)hxRegRead(0x80021224u, &d2[k]);
+    (void)hxRegRead(0x80020e20u, &e2[k]);
+    (void)hxRegRead(0x90020010u, &s10[k]);
+    if (k + 1 < 8) IOSleep(3);
+  }
+  printf("fydetab-touch: %s slots %02x/%02x/%#x/%#x | %02x/%02x/%#x/%#x | %02x/%02x/%#x/%#x | %02x/%02x/%#x/%#x\n",
+         tag,
+         sl[0] & 0xffu, d2[0] & 0xffu, e2[0], s10[0],
+         sl[1] & 0xffu, d2[1] & 0xffu, e2[1], s10[1],
+         sl[2] & 0xffu, d2[2] & 0xffu, e2[2], s10[2],
+         sl[3] & 0xffu, d2[3] & 0xffu, e2[3], s10[3]);
+  printf("fydetab-touch: %s slot2 %02x/%02x/%#x/%#x | %02x/%02x/%#x/%#x | %02x/%02x/%#x/%#x | %02x/%02x/%#x/%#x\n",
+         tag,
+         sl[4] & 0xffu, d2[4] & 0xffu, e2[4], s10[4],
+         sl[5] & 0xffu, d2[5] & 0xffu, e2[5], s10[5],
+         sl[6] & 0xffu, d2[6] & 0xffu, e2[6], s10[6],
+         sl[7] & 0xffu, d2[7] & 0xffu, e2[7], s10[7]);
+
+  if (!includeSocDisplay) return;
+  uint32_t ddb1 = 0xffffffffu, ddb2 = 0xffffffffu, ddb4 = 0xffffffffu, ddba = 0xffffffffu;
+  uint32_t ddbf = 0xffffffffu, ddcb = 0xffffffffu, ddd1 = 0xffffffffu, ddd3 = 0xffffffffu;
+  (void)hxRegRead(0x300b1004u, &ddb1);
+  (void)hxRegRead(0x300b2004u, &ddb2);
+  (void)hxRegRead(0x300b4004u, &ddb4);
+  (void)hxRegRead(0x300ba004u, &ddba);
+  (void)hxRegRead(0x300bf004u, &ddbf);
+  (void)hxRegRead(0x300cb004u, &ddcb);
+  (void)hxRegRead(0x300d1004u, &ddd1);
+  (void)hxRegRead(0x300d3004u, &ddd3);
+  printf("fydetab-touch: %s ddic b1=%#x b2=%#x b4=%#x ba=%#x bf=%#x cb=%#x d1=%#x d3=%#x\n",
+         tag, ddb1, ddb2, ddb4, ddba, ddbf, ddcb, ddd1, ddd3);
+
+  static volatile uint32_t *sVop2 = nullptr;
+  static volatile uint32_t *sVop2Dsc = nullptr;
+  static volatile uint32_t *sDsi0 = nullptr;
+  static volatile uint32_t *sVopGrf = nullptr;
+  static volatile uint32_t *sDcPhy0 = nullptr;
+  static volatile uint32_t *sDcPhy0Grf = nullptr;
+  if (!sVop2) sVop2 = reinterpret_cast<volatile uint32_t *>(ml_io_map(0xfdd90000ull, 0x1000));
+  if (!sVop2Dsc) sVop2Dsc = reinterpret_cast<volatile uint32_t *>(ml_io_map(0xfdd94000ull, 0x200));
+  if (!sDsi0) sDsi0 = reinterpret_cast<volatile uint32_t *>(ml_io_map(0xfde20000ull, 0x400));
+  if (!sVopGrf) sVopGrf = reinterpret_cast<volatile uint32_t *>(ml_io_map(0xfd5a4000ull, 0x100));
+  if (!sDcPhy0) sDcPhy0 = reinterpret_cast<volatile uint32_t *>(ml_io_map(0xfeda0000ull, 0x800));
+  if (!sDcPhy0Grf) sDcPhy0Grf = reinterpret_cast<volatile uint32_t *>(ml_io_map(0xfd5e8000ull, 0x100));
+  if (gCru && sVop2 && sVop2Dsc && sDsi0 && sVopGrf && sDcPhy0 && sDcPhy0Grf) {
+    printf("fydetab-touch: %s soc v0pll=%#x/%#x/%#x/%#x mode00=%#x sel112=%#x vp2=%#x/%#x/%#x/%#x dsc0=%#x/%#x/%#x vopgrf=%#x/%#x\n",
+           tag,
+           rd32(gCru, 0x160), rd32(gCru, 0x164), rd32(gCru, 0x168), rd32(gCru, 0x178),
+           rd32(gCru, 0x280), rd32(gCru, 0x4c0),
+           rd32(sVop2, 0xe00), rd32(sVop2, 0xe0c), rd32(sVop2, 0xe48), rd32(sVop2, 0xe50),
+           rd32(sVop2, 0x200), rd32(sVop2, 0x20c), rd32(sVop2Dsc, 0x0a0),
+           rd32(sVopGrf, 0x000), rd32(sVopGrf, 0x008));
+    printf("fydetab-touch: %s dsi0 mst=%#x core=%#x mode=%#x clk=%#x gen=%#x lp2hs=%#x hs2lp=%#x ipir=%#x sysr=%#x vidtx=%#x col=%#x pix=%#x hline=%#x\n",
+           tag,
+           rd32(sDsi0, 0x01c), rd32(sDsi0, 0x020), rd32(sDsi0, 0x100), rd32(sDsi0, 0x104),
+           rd32(sDsi0, 0x200), rd32(sDsi0, 0x10c), rd32(sDsi0, 0x114), rd32(sDsi0, 0x134),
+           rd32(sDsi0, 0x13c), rd32(sDsi0, 0x20c), rd32(sDsi0, 0x300), rd32(sDsi0, 0x344),
+           rd32(sDsi0, 0x31c));
+    printf("fydetab-touch: %s dcphy0 pll=%#x/%#x/%#x/%#x mc=%#x/%#x/%#x/%#x/%#x md0=%#x/%#x/%#x/%#x grf=%#x\n",
+           tag,
+           rd32(sDcPhy0, 0x100), rd32(sDcPhy0, 0x104), rd32(sDcPhy0, 0x108), rd32(sDcPhy0, 0x140),
+           rd32(sDcPhy0, 0x300), rd32(sDcPhy0, 0x330), rd32(sDcPhy0, 0x334), rd32(sDcPhy0, 0x338), rd32(sDcPhy0, 0x33c),
+           rd32(sDcPhy0, 0x400), rd32(sDcPhy0, 0x430), rd32(sDcPhy0, 0x434), rd32(sDcPhy0, 0x438),
+           rd32(sDcPhy0Grf, 0x000));
+  }
 }
 
 bool himaxChecksumOk(const uint8_t *buf, unsigned len) {
@@ -582,71 +1025,200 @@ void touchThread(void *, wait_result_t) {
   if (!gGpio1) gGpio1 = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kGpio1Base), 0x100));
   if (!gGpio1 || !gI2c4.ready) return;
 
-  // Ensure GPIO1_PB4 (pin 12, RST) is HIGH and GPIO1_PB5 (pin 13, IRQ) is input.
+  // Wait up to 4 s for NativeHidInput (and VOP2/DSI) to settle before initializing TDDI,
+  // mirroring FydeOS 99-install-himax-mod.rules waiting for GPU/display bring-up.
+  for (unsigned wait = 0; wait < 80 && gTouchSink == nullptr; ++wait) IOSleep(50);
+
+  // Read-only pre-reset snapshot BEFORE touching GPIO1_PB4 (TP_RST) to distinguish UEFI vs TP_RST state.
+  {
+    const uint32_t preDr = rd32(gGpio1, kGpioSwportDrL);
+    const uint32_t preDdr = rd32(gGpio1, kGpioSwportDdrL);
+    const uint32_t preExt = rd32(gGpio1, kGpioExtPort);
+    uint8_t preAckByte = 0;
+    const bool preAck = hxBusRead(0x13, &preAckByte, 1, true);
+    if (preAck) {
+      uint32_t ps = 0, pr = 0, pd = 0, pdd = 0, pre = 0;
+      uint32_t pec = 0, pf0 = 0, pf4 = 0, pf8 = 0, pfc = 0;
+      hxReadDiagRegs(&ps, &pr, &pd, &pdd, &pre);
+      hxReadTraceRegs(&pec, &pf0, &pf4, &pf8, &pfc);
+      printf("fydetab-touch: pre-reset ack=1 dr=%#x ddr=%#x ext=%#x st=%#x rel=%#x dbg=%#x dd=%#x rst=%#x ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x\n",
+             preDr, preDdr, preExt, ps, pr, pd, pdd, pre, pec, pf0, pf4, pf8, pfc);
+    } else {
+      printf("fydetab-touch: pre-reset ack=0 dr=%#x ddr=%#x ext=%#x\n", preDr, preDdr, preExt);
+    }
+  }
+
+  // Ensure GPIO1_PB4 (pin 12, RST) is output and GPIO1_PB5 (pin 13, IRQ) is input.
   wr32(gGpio1, kGpioSwportDrL,  (1u << (12 + 16)) | (1u << 12));
   wr32(gGpio1, kGpioSwportDdrL, (1u << (12 + 16)) | (1u << 12) | (1u << (13 + 16)));
-  IOSleep(20);
+  IOSleep(10);
 
-  uint8_t buf[68] = {};
-  bool probed = himaxReadStack(buf, sizeof(buf));
-  if (!probed) {
-    // One clean reset pulse on GPIO1_PB4 if controller did not ACK on first read.
-    wr32(gGpio1, kGpioSwportDrL, (1u << (12 + 16)));
-    IOSleep(20);
-    wr32(gGpio1, kGpioSwportDrL, (1u << (12 + 16)) | (1u << 12));
-    IOSleep(120);
-    probed = himaxReadStack(buf, sizeof(buf));
-  }
-  if (!probed) {
-    printf("fydetab-touch: Himax @ I2C4 0x48 did not ACK (CLKDIV=%#x EXT=%#x)\n",
-           rd32(gI2c4.base, kClkDiv), rd32(gGpio1, kGpioExtPort));
+  // Full Linux hx83121_chip_detect() + himax_boot_upgrade() initialization sequence.
+  himaxPinReset();
+  uint8_t wakeByte = 0;
+  if (!hxBusRead(0x13, &wakeByte, 1, true)) {
+    printf("fydetab-touch: Himax @ I2C4 0x48 did not ACK (CLK=%uMHz CLKDIV=%#x EXT=%#x)\n",
+           gI2c4.srcClkHz / 1000000u, rd32(gI2c4.base, kClkDiv), rd32(gGpio1, kGpioExtPort));
     return;
   }
-  printf("fydetab-touch: Himax HX83121 online @ I2C4 0x48 (irq=%u, hdr=%02x %02x %02x %02x)\n",
-         (rd32(gGpio1, kGpioExtPort) >> 13) & 1u, buf[0], buf[1], buf[2], buf[3]);
 
+  uint32_t state0 = 0xffffffffu;
+  const bool safeOk = hx83121SenseOff(true, &state0);
+  uint32_t icid = 0xffffffffu;
+  (void)hxRegRead(0x900000d0u, &icid);
+  printf("fydetab-touch: detect icid=%#x state0=%#x safe=%u clk=%uMHz clkdiv=%#x\n",
+         icid, state0, safeOk ? 1u : 0u, gI2c4.srcClkHz / 1000000u, rd32(gI2c4.base, kClkDiv));
+
+  uint32_t reload = 0xffffffffu;
+  const unsigned reloadTries = hx83121PowerOnInit(&reload);
+
+  uint32_t state = 0, dbgMsg = 0, ddSt = 0, rstEvt = 0;
+  uint32_t casc = 0, cpReg = 0, f4Reg = 0, f8Reg = 0, fcReg = 0;
+  uint32_t fwVer = 0xffffffffu, cfgVer = 0xffffffffu, cidVer = 0xffffffffu;
+  uint32_t rxtx = 0xffffffffu, maxpt = 0xffffffffu, xyres = 0xffffffffu;
+  hxReadDiagRegs(&state, &reload, &dbgMsg, &ddSt, &rstEvt);
+  hxReadTraceRegs(&casc, &cpReg, &f4Reg, &f8Reg, &fcReg);
+  (void)hxRegRead(0x10007004u, &fwVer);
+  (void)hxRegRead(0x10007084u, &cfgVer);
+  (void)hxRegRead(0x10007000u, &cidVer);
+  (void)hxRegRead(0x100070f4u, &rxtx);
+  (void)hxRegRead(0x100070f8u, &maxpt);
+  (void)hxRegRead(0x100070fcu, &xyres);
+  printf("fydetab-touch: ready st=%#x rel=%#x(%u) fw=%#x cfg=%#x cid=%#x dbg=%#x dd=%#x rst=%#x info=%#x/%#x/%#x irq=%u\n",
+         state, reload, reloadTries, fwVer, cfgVer, cidVer, dbgMsg, ddSt, rstEvt,
+         rxtx, maxpt, xyres, (rd32(gGpio1, kGpioExtPort) >> 13) & 1u);
+  printf("fydetab-touch: trace0 ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x\n",
+         casc, cpReg, f4Reg, f8Reg, fcReg);
+  hxLogExtendedDiag("init", true);
+
+  // Sample live NDS32 firmware step progression (+120/350/700/1000 ms) while IRQ stays idle high.
+  const uint64_t readyUs = nowUs();
+  static constexpr unsigned kTraceMs[4] = {120, 350, 700, 1000};
+  unsigned traceIdx = 0;
+
+  uint8_t buf[128] = {};
+  bool hwResetActivate = true;  // matches Linux HX_HW_RESET_ACTIVATE: drain 128B & drop 1st IRQ after reset
   unsigned active = 0;
   unsigned logged = 0;
+  unsigned liftLogged = 0;
   unsigned badLogged = 0;
-  unsigned idleTicks = 0;
+  unsigned excpCount = 0;
+  unsigned excpResets = 0;
+  unsigned irqSeen = 0;
+  unsigned loops = 0;
+  uint64_t lastTouchUs = 0;
+  uint64_t lastResetUs = 0;
+  int strokeX0 = 0, strokeY0 = 0, strokeX1 = 0, strokeY1 = 0;
+  bool diagPrinted = false;
 
   for (;;) {
+    ++loops;
     const bool irqLow = ((rd32(gGpio1, kGpioExtPort) >> 13) & 1u) == 0;
     if (!irqLow && active == 0) {
-      IOSleep(8);
+      if (traceIdx < 4 && !irqSeen) {
+        const uint64_t elapsedMs = (nowUs() - readyUs) / 1000ull;
+        if (elapsedMs >= kTraceMs[traceIdx]) {
+          uint32_t ts = 0, tr = 0, td = 0, tdd = 0, tre = 0;
+          uint32_t tec = 0, tf0 = 0, tf4 = 0, tf8 = 0, tfc = 0;
+          hxReadDiagRegs(&ts, &tr, &td, &tdd, &tre);
+          hxReadTraceRegs(&tec, &tf0, &tf4, &tf8, &tfc);
+          printf("fydetab-touch: trace+%llums st=%#x rel=%#x dbg=%#x dd=%#x rst=%#x ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x irq=%u\n",
+                 static_cast<unsigned long long>(elapsedMs), ts, tr, td, tdd, tre,
+                 tec, tf0, tf4, tf8, tfc, (rd32(gGpio1, kGpioExtPort) >> 13) & 1u);
+          if (traceIdx == 1) hxLogExtendedDiag("t350", false);
+          ++traceIdx;
+        }
+      }
+      if (!diagPrinted && !irqSeen && loops >= 8000) {  // ~16 s with zero IRQs -> log live chip state once
+        diagPrinted = true;
+        uint8_t p[8] = {};
+        const bool ok2 = himaxReadStack(p, sizeof(p));
+        uint32_t s2 = 0, r2 = 0, d2 = 0, dd2 = 0, re2 = 0;
+        uint32_t ec2 = 0, f02 = 0, f42 = 0, f82 = 0, fc2 = 0;
+        hxReadDiagRegs(&s2, &r2, &d2, &dd2, &re2);
+        hxReadTraceRegs(&ec2, &f02, &f42, &f82, &fc2);
+        printf("fydetab-touch: idle diag (0 irqs): EXT=%#x st=%#x rel=%#x dbg=%#x dd=%#x rst=%#x ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x rd0x30=%u [%02x %02x %02x %02x]\n",
+               rd32(gGpio1, kGpioExtPort), s2, r2, d2, dd2, re2, ec2, f02, f42, f82, fc2, ok2 ? 1u : 0u, p[0], p[1], p[2], p[3]);
+      }
+      IOSleep(2);
       continue;
     }
     if (!irqLow && active > 0) {
-      if (++idleTicks >= 6) {  // ~24 ms without IRQ while fingers were down -> lift all
+      // Himax HX83121A sends an explicit 0xFF all-leave packet when fingers lift; never prematurely
+      // drop a resting finger mid-swipe. Only lift after 1.5 s if an all-leave IRQ was genuinely lost.
+      if (nowUs() - lastTouchUs >= 1500000ull) {
         active = 0;
-        idleTicks = 0;
         int z[kMaxFingers] = {};
         publishTouch(0, z, z, z);
       }
-      IOSleep(4);
+      IOSleep(1);
       continue;
     }
-    idleTicks = 0;
+    ++irqSeen;
     memset(buf, 0, sizeof(buf));
-    if (!himaxReadStack(buf, sizeof(buf))) {
-      IOSleep(8);
+    const unsigned readLen = hwResetActivate ? 128u : 68u;
+    if (!himaxReadStack(buf, readLen)) {
+      IOSleep(2);
+      continue;
+    }
+    if (hwResetActivate) {
+      hwResetActivate = false;
+      printf("fydetab-touch: post-reset irq#%u (+%llums) drained 128B: [0..3]=%02x %02x %02x %02x [52..55]=%02x %02x %02x %02x\n",
+             irqSeen, static_cast<unsigned long long>((nowUs() - readyUs) / 1000ull),
+             buf[0], buf[1], buf[2], buf[3], buf[52], buf[53], buf[54], buf[55]);
+      continue;
+    }
+    if (isHimaxException(buf, 56)) {
+      ++excpCount;
+      const uint64_t now = nowUs();
+      if (excpCount <= 4) {
+        uint32_t s2 = 0, r2 = 0, d2 = 0, dd2 = 0, re2 = 0;
+        uint32_t ec2 = 0, f02 = 0, f42 = 0, f82 = 0, fc2 = 0;
+        hxReadDiagRegs(&s2, &r2, &d2, &dd2, &re2);
+        hxReadTraceRegs(&ec2, &f02, &f42, &f82, &fc2);
+        printf("fydetab-touch: excp 0x%02x #%u (+%llums) st=%#x rel=%#x dbg=%#x dd=%#x rst=%#x ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x\n",
+               buf[0], excpCount, static_cast<unsigned long long>((now - readyUs) / 1000ull),
+               s2, r2, d2, dd2, re2, ec2, f02, f42, f82, fc2);
+        if (excpCount == 1) hxLogExtendedDiag("excp1", false);
+      }
+      if (active > 0) {
+        active = 0;
+        int z[kMaxFingers] = {};
+        publishTouch(0, z, z, z);
+      }
+      // Match Linux himax_mcu_excp_ic_reset(): pin reset only (not sense_off + power_on_init).
+      if (excpResets < 3 && (lastResetUs == 0 || (now - lastResetUs) >= 2000000ull)) {
+        ++excpResets;
+        lastResetUs = now;
+        himaxPinReset();
+        hwResetActivate = true;
+      } else {
+        IOSleep(20);
+      }
       continue;
     }
     unsigned pktLen = 0;
     if (himaxChecksumOk(buf, 68)) pktLen = 68;
     else if (himaxChecksumOk(buf, 56)) pktLen = 56;
     if (!pktLen) {
-      if (badLogged < 3) {
+      if (badLogged < 8) {
         ++badLogged;
-        printf("fydetab-touch: irq packet bad csum: %02x %02x %02x %02x | [52..55]=%02x %02x %02x %02x\n",
-               buf[0], buf[1], buf[2], buf[3], buf[52], buf[53], buf[54], buf[55]);
+        printf("fydetab-touch: irq#%u bad csum: [0..7]=%02x %02x %02x %02x %02x %02x %02x %02x [52..55]=%02x %02x %02x %02x [64..67]=%02x %02x %02x %02x\n",
+               irqSeen, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+               buf[52], buf[53], buf[54], buf[55], buf[64], buf[65], buf[66], buf[67]);
       }
-      IOSleep(4);
+      IOSleep(2);
       continue;
     }
-    // Check raw_data_sel (buf[52] >> 4): 0x00 = normal coordinate event.
     const uint8_t pointByte = buf[52];
-    const uint8_t fingerNum = pointByte & 0x0fu;
+    const uint8_t rawDataSel = (pointByte >> 4) & 0x0fu;
+    if (rawDataSel != 0x0fu && rawDataSel != 0x00u) {
+      // Non-coordinate diag packet: drain remainder of 128-byte event stack (matches himax_common.c:1728).
+      uint8_t drain[60] = {};
+      (void)himaxReadStack(drain, sizeof(drain));
+      continue;
+    }
+    const uint8_t fingerNum = (pointByte == 0xffu) ? 0u : (pointByte & 0x0fu);
     int ids[kMaxFingers] = {}, xs[kMaxFingers] = {}, ys[kMaxFingers] = {};
     unsigned count = 0;
     if (fingerNum != 0 && fingerNum != 0x0fu) {
@@ -661,15 +1233,28 @@ void touchThread(void *, wait_result_t) {
         }
       }
     }
-    if (count > 0 || active > 0) {
-      if (count > 0 && logged < 8) {
-        ++logged;
-        printf("fydetab-touch: contact #%u n=%u (%d,%d) pkt=%u\n", logged, count, xs[0], ys[0], pktLen);
+    if (count > 0) {
+      lastTouchUs = nowUs();
+      if (active == 0) {
+        strokeX0 = xs[0];
+        strokeY0 = ys[0];
+        if (logged < 8) {
+          ++logged;
+          printf("fydetab-touch: down #%u n=%u (%d,%d) pkt=%u\n", logged, count, xs[0], ys[0], pktLen);
+        }
       }
+      strokeX1 = xs[0];
+      strokeY1 = ys[0];
       active = count;
       publishTouch(count, ids, xs, ys);
+    } else if (active > 0) {
+      if (liftLogged < 5) {
+        ++liftLogged;
+        printf("fydetab-touch: lift #%u (%d,%d)->(%d,%d)\n", liftLogged, strokeX0, strokeY0, strokeX1, strokeY1);
+      }
+      active = 0;
+      publishTouch(0, ids, xs, ys);
     }
-    IOSleep(4);
   }
 }
 

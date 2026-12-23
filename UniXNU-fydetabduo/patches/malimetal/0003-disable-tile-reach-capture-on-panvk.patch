@@ -1,0 +1,44 @@
+diff --git a/crates/metal2vulkan-runtime/src/render/capture.rs b/crates/metal2vulkan-runtime/src/render/capture.rs
+index 3dc3647..41f294a 100644
+--- a/crates/metal2vulkan-runtime/src/render/capture.rs
++++ b/crates/metal2vulkan-runtime/src/render/capture.rs
+@@ -104,12 +104,28 @@ pub(super) struct Capturing {
+     pub(super) missed: bool,
+ }
+ 
++/// Whether GPU tile-reach capture replay is enabled.
++///
++/// PanVK's Bifrost/Valhall register allocator (`bi_register_allocate`) enters a
++/// 2000-iteration spill loop compiling `OwnedModule::TileReach` (`shaderInt64` compute
++/// kernel), hanging iPadOS UI apps (e.g. Settings -> About -> iPadOS Version) at 100% CPU.
++/// Disable capture keeping and kernel compilation by default unless explicitly opted in via
++/// `M2V_ENABLE_TILE_REACH_CAPTURE=1`, falling back cleanly to host viewport/scissor reach.
++fn tile_reach_capture_enabled() -> bool {
++    static ENABLE_TILE_REACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLE_TILE_REACH.get_or_init(|| {
++        std::env::var_os("M2V_ENABLE_TILE_REACH_CAPTURE")
++            .is_some_and(|v| v != "0" && !v.is_empty())
++    })
++}
++
+ /// Whether a pass of `layout` consumes its draws' tile reach where capture replay can give it:
+ /// the load pass takes one of its color attachments and no rotated frame
+ /// (`unused_bits_load::consumes_capture`), at one sample and one layer, in Metal's default 32 by
+ /// 32 tiles, which the reach kernel bins (`bind::tile_reach`).
+ fn consumes(layout: &PassLayout) -> bool {
+-    layout.samples == 1
++    tile_reach_capture_enabled()
++        && layout.samples == 1
+         && layout.layers == 1
+         && layout.tile.tile == Some([32, 32])
+         && super::unused_bits_load::consumes_capture(layout, false)
+@@ -331,6 +347,9 @@ impl RenderCommandEncoder {
+     /// primitives: `None` where the device makes no kernel (the tile reach's `shaderInt64`, among
+     /// others) or gives no device address.
+     fn capture_steps(&mut self, records: u64, total: u32) -> Option<CaptureSteps> {
++        if !tile_reach_capture_enabled() {
++            return None;
++        }
+         let device = self.core.device().clone();
+         let kernels = [
+             OwnedModule::CaptureAssembly,

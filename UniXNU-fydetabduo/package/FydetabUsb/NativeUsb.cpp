@@ -45,13 +45,19 @@ volatile uint32_t native_usb_mouse_wheel_total = 0;
 volatile uint32_t native_usb_mouse_report_protocol = 0;
 volatile uint32_t native_usb_consumer_seq = 0;
 volatile uint8_t native_usb_consumer_bits = 0;
+volatile uint32_t native_usb_mouse_head = 0;
+volatile uint32_t native_usb_mouse_tail = 0;
+volatile uint32_t native_usb_mouse_ring[fydetabusb::kMouseRingCap] = {};
+volatile uint32_t native_usb_mouse_drops = 0;
 }
 
 namespace {
 
 using fydetabusb::MouseLayout;
 using fydetabusb::clamp8;
+using fydetabusb::decodeIf1Consumer;
 using fydetabusb::fieldValue;
+using fydetabusb::mouseRingPush;
 using fydetabusb::parseMouseLayout;
 
 constexpr uint64_t kOhci0Phys = 0xfc840000ull;
@@ -584,28 +590,20 @@ void echoKeyboardReport(const uint8_t *data) {
 }
 
 void publishReport(HidDev *d, const uint8_t *data) {
+  static uint8_t sLastMouseButtons = 0;
+  static unsigned sMouseBtnLogs = 0;
   if (d->isMouse && d->layout.valid) {
     const MouseLayout &l = d->layout;
     const unsigned skip = l.hasId ? 1 : 0;
     if (l.hasId && data[0] != l.reportId) {
-      // Composite HID If1 on 1c4f:007c also carries System Control (rid=1) and Consumer Control (rid=2)
-      // for the top-row folio keys (home, power/lock, volume up/down). Decode them into native_usb_consumer_bits
-      // so NativeHidInput emits hardware Report 2 (bit 0 Menu/Home, bit 1 Power, bit 2 Vol+, bit 3 Vol-).
+      // Composite HID If1 on 1c4f:007c also carries System Control (rid=1) and Consumer Control (rid=2,
+      // 24-bit bitmap) for top-row folio keys (home, power/lock, volume up/down).
       static unsigned consumerLog = 0;
       const uint8_t rid = data[0];
-      const uint16_t u16 = static_cast<uint16_t>(data[1] | (static_cast<uint16_t>(data[2]) << 8));
-      if (consumerLog++ < 16) {
-        printf("fydetab-usb: if1 consumer rid=%u u16=%#x raw=%02x %02x %02x %02x\n",
-               rid, u16, data[0], data[1], data[2], data[3]);
-      }
-      uint8_t bits = 0;
-      if (rid == 1) {
-        if (data[1] & 0x03) bits |= (1u << 1);  // System Power Down / Sleep -> Power
-      } else {
-        if (u16 == 0x0223 || u16 == 0x0040) bits |= (1u << 0);       // AC Home / Menu -> Home
-        else if (u16 == 0x0030 || u16 == 0x019e) bits |= (1u << 1);  // Power / AL Terminal Lock -> Power
-        else if (u16 == 0x00e9) bits |= (1u << 2);                   // Volume Increment
-        else if (u16 == 0x00ea) bits |= (1u << 3);                   // Volume Decrement
+      const uint8_t bits = decodeIf1Consumer(rid, data, d->maxPacket);
+      if (consumerLog++ < 24) {
+        printf("fydetab-usb: if1 consumer rid=%u bits=%#x raw=%02x %02x %02x %02x\n",
+               rid, bits, data[0], data[1], data[2], data[3]);
       }
       native_usb_consumer_bits = bits;
       bumpSeq(&native_usb_consumer_seq);
@@ -615,10 +613,24 @@ void publishReport(HidDev *d, const uint8_t *data) {
     const unsigned length = (d->maxPacket > skip ? d->maxPacket - skip : 0);
     const int32_t buttons = fieldValue(data + skip, length, l.buttons), dx = fieldValue(data + skip, length, l.x),
                   dy = fieldValue(data + skip, length, l.y), wheel = fieldValue(data + skip, length, l.wheel);
-    native_usb_mouse[0] = static_cast<uint8_t>(buttons & 7);
-    native_usb_mouse[1] = static_cast<uint8_t>(clamp8(dx));
-    native_usb_mouse[2] = static_cast<uint8_t>(clamp8(dy));
-    native_usb_mouse[3] = static_cast<uint8_t>(clamp8(wheel));
+    const uint8_t btn = static_cast<uint8_t>(buttons & 7);
+    const int8_t dx8 = clamp8(dx), dy8 = clamp8(dy), wh8 = clamp8(wheel);
+    const bool btnEdge = (btn != sLastMouseButtons);
+    if (btnEdge) {
+      if (sMouseBtnLogs++ < 24) {
+        printf("fydetab-usb: mouse btn %#x->%#x raw=%02x %02x %02x %02x %02x %02x\n",
+               sLastMouseButtons, btn, data[0], data[1], data[2], data[3], data[4], data[5]);
+      }
+      sLastMouseButtons = btn;
+    }
+    if (!mouseRingPush(native_usb_mouse_ring, &native_usb_mouse_head, &native_usb_mouse_tail,
+                       btn, dx8, dy8, wh8, btnEdge)) {
+      __atomic_fetch_add(&native_usb_mouse_drops, 1u, __ATOMIC_RELAXED);
+    }
+    native_usb_mouse[0] = btn;
+    native_usb_mouse[1] = static_cast<uint8_t>(dx8);
+    native_usb_mouse[2] = static_cast<uint8_t>(dy8);
+    native_usb_mouse[3] = static_cast<uint8_t>(wh8);
     __atomic_fetch_add(&native_usb_mouse_dx, dx, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_usb_mouse_dy, dy, __ATOMIC_RELAXED);
     if (wheel) {
@@ -627,14 +639,30 @@ void publishReport(HidDev *d, const uint8_t *data) {
     }
     bumpSeq(&native_usb_mouse_seq);
   } else if (d->isMouse) {
+    const uint8_t btn = (d->maxPacket > 0) ? static_cast<uint8_t>(data[0] & 7) : 0;
+    const int8_t dx8 = (d->maxPacket > 1) ? static_cast<int8_t>(data[1]) : 0;
+    const int8_t dy8 = (d->maxPacket > 2) ? static_cast<int8_t>(data[2]) : 0;
+    const int8_t wh8 = (d->maxPacket > 3) ? static_cast<int8_t>(data[3]) : 0;
+    const bool btnEdge = (btn != sLastMouseButtons);
+    if (btnEdge) {
+      if (sMouseBtnLogs++ < 24) {
+        printf("fydetab-usb: boot-mouse btn %#x->%#x raw=%02x %02x %02x %02x\n",
+               sLastMouseButtons, btn, data[0], data[1], data[2], data[3]);
+      }
+      sLastMouseButtons = btn;
+    }
+    if (!mouseRingPush(native_usb_mouse_ring, &native_usb_mouse_head, &native_usb_mouse_tail,
+                       btn, dx8, dy8, wh8, btnEdge)) {
+      __atomic_fetch_add(&native_usb_mouse_drops, 1u, __ATOMIC_RELAXED);
+    }
     for (unsigned i = 0; i < 4; ++i) native_usb_mouse[i] = i < d->maxPacket ? data[i] : 0;
     if (d->maxPacket > 2) {
-      __atomic_fetch_add(&native_usb_mouse_dx, static_cast<int32_t>(static_cast<int8_t>(data[1])), __ATOMIC_RELAXED);
-      __atomic_fetch_add(&native_usb_mouse_dy, static_cast<int32_t>(static_cast<int8_t>(data[2])), __ATOMIC_RELAXED);
-      if (d->maxPacket > 3 && data[3]) {
-        __atomic_fetch_add(&native_usb_mouse_wheel, static_cast<int32_t>(static_cast<int8_t>(data[3])), __ATOMIC_RELAXED);
+      __atomic_fetch_add(&native_usb_mouse_dx, static_cast<int32_t>(dx8), __ATOMIC_RELAXED);
+      __atomic_fetch_add(&native_usb_mouse_dy, static_cast<int32_t>(dy8), __ATOMIC_RELAXED);
+      if (d->maxPacket > 3 && wh8) {
+        __atomic_fetch_add(&native_usb_mouse_wheel, static_cast<int32_t>(wh8), __ATOMIC_RELAXED);
         __atomic_fetch_add(&native_usb_mouse_wheel_total,
-                           static_cast<uint32_t>(static_cast<int8_t>(data[3]) < 0 ? -static_cast<int8_t>(data[3]) : static_cast<int8_t>(data[3])),
+                           static_cast<uint32_t>(wh8 < 0 ? -static_cast<int32_t>(wh8) : static_cast<int32_t>(wh8)),
                            __ATOMIC_RELAXED);
       }
     }
@@ -656,7 +684,8 @@ void serviceHid(Host *h, unsigned hid) {
   if (cc == 0xf) return;
   const unsigned nxt = (d->cur + 1) % 3, nn = (d->cur + 2) % 3;
   volatile OhciEd *ed = edAt(h, kOffHidEd + 0x10 * hid);
-  if (cc == 0 || cc == 9) {  // NoError or short packet (DataUnderrun with R=1)
+  const bool ok = (cc == 0 || cc == 9);  // NoError or short packet (DataUnderrun with R=1)
+  if (ok) {
     uint8_t report[16];
     volatile uint8_t *buf = bufAt(h, kOffHidBuf + 0x30 * hid + 0x10 * d->cur);
     dmaFlush(buf, 16);
@@ -665,9 +694,14 @@ void serviceHid(Host *h, unsigned hid) {
     ++gPollReports;
   } else {
     if (gPollErrors++ < 12) printf("fydetab-usb: %s hid %u error cc=%#x\n", h->name, hid, cc);
-    ed->headP = busAt(h, kOffHidTd + 0x30 * hid + 0x10 * nxt);
   }
+  // Always prepare the next TD BEFORE exposing it to OHCI (and preserve ED toggleCarry bit 1 on error recovery).
   armTd(h, hid, nxt, nn);
+  if (!ok) {
+    dmaFlush(ed, sizeof(OhciEd));
+    const uint32_t carry = ed->headP & 2u;
+    ed->headP = busAt(h, kOffHidTd + 0x30 * hid + 0x10 * nxt) | carry;
+  }
   ed->tailP = busAt(h, kOffHidTd + 0x30 * hid + 0x10 * nn);
   dmaFlush(ed, sizeof(OhciEd));
   d->cur = nxt;

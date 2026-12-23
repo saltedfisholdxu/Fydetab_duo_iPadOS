@@ -132,7 +132,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // base is an address in the VOP IOMMU's space, where the compositor's surfaces are mapped four slots of 16 MiB each, and where the boot
     // framebuffer is mapped at its own physical address.
     struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used;};
-    static constexpr unsigned kDirectSlots=4;
+    static constexpr unsigned kDirectSlots=8;
     DirectSlot directSlots[kDirectSlots]={};
     uint64_t *directPages=nullptr;
     IOTimerEventSource *latchTimer=nullptr;

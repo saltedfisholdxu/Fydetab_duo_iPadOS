@@ -60,6 +60,11 @@ SdmmcIoMux (
   VOID
   )
 {
+  /* Ensure vcc_3v3_sd_s0 (GPIO4_B4, active-high) is driven HIGH for microSD VDD */
+  GpioPinSetFunction (4, GPIO_PIN_PB4, 0);
+  GpioPinWrite (4, GPIO_PIN_PB4, TRUE);
+  GpioPinSetDirection (4, GPIO_PIN_PB4, GPIO_PIN_OUTPUT);
+
   /* sdmmc0 iomux (microSD socket) */
   BUS_IOC->GPIO4D_IOMUX_SEL_L  = (0xFFFFUL << 16) | (0x1111); // SDMMC_D0,SDMMC_D1,SDMMC_D2,SDMMC_D3
   BUS_IOC->GPIO4D_IOMUX_SEL_H  = (0x00FFUL << 16) | (0x0011); // SDMMC_CLK,SDMMC_CMD
@@ -342,6 +347,11 @@ PlatformEarlyInit (
   /* vcc_5v0_en */
   GpioPinWrite (4, GPIO_PIN_PA2, TRUE);
   GpioPinSetDirection (4, GPIO_PIN_PA2, GPIO_PIN_OUTPUT);
+
+  /* vcc_3v3_sd_s0 (GPIO4_B4, active-high microSD VDD switch) */
+  GpioPinSetFunction (4, GPIO_PIN_PB4, 0);
+  GpioPinWrite (4, GPIO_PIN_PB4, TRUE);
+  GpioPinSetDirection (4, GPIO_PIN_PB4, GPIO_PIN_OUTPUT);
 
   /* pogo_en_soc (early assert alongside vcc_5v0) */
   GpioPinSetFunction (0, GPIO_PIN_PD0, 0);

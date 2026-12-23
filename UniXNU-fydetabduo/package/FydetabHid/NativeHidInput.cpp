@@ -19,6 +19,7 @@ extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
 extern "C" void native_touch_set_sink(void (*)(void *), void *);   // package/Evb10Touch
+extern "C" void fydetab_vop_console_toggle(void) __attribute__((weak_import));
 // The touch digitizer fed by the board touch driver (package/Evb10Touch): finger set published with a seqlock.
 extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
@@ -34,6 +35,10 @@ extern volatile int32_t native_usb_mouse_dy __attribute__((weak_import));
 extern volatile int32_t native_usb_mouse_wheel __attribute__((weak_import));
 extern volatile uint32_t native_usb_consumer_seq __attribute__((weak_import));
 extern volatile uint8_t native_usb_consumer_bits __attribute__((weak_import));
+extern volatile uint32_t native_usb_mouse_head __attribute__((weak_import));
+extern volatile uint32_t native_usb_mouse_tail __attribute__((weak_import));
+extern volatile uint32_t native_usb_mouse_ring[64] __attribute__((weak_import));
+extern volatile uint32_t native_usb_mouse_drops __attribute__((weak_import));
 }
 // Keyboard Application collection ensures the original generic keyboard
 // personality can match. Report 2 carries the Consumer buttons, bit 0 Menu (Home),
@@ -95,8 +100,8 @@ static const unsigned char touchDescriptor[]={
 namespace edge {
 enum {kSlots=256,kDispatch=198,kGetType=18,kGetInteger=23,kSetInteger=24,kGetFixed=25,kContacts=256};
 enum : uint32_t {kPointer=17,kPointerX=0x110000,kDigitizer=11,kX=0xB0000,kY=0xB0001,kIndex=0xB0005,kMask=0xB0007,kTouch=0xB0009,kMaskTouch=2,kFromEdgeTip=0x800};
-// 24 of the Fydetab Duo panel's 1600 x 2560 pixels, in the driver's normalised IOFixed coordinates.
-static const int32_t kEdgeX=24*65536/1600,kEdgeY=24*65536/2560;
+// 64 of the Fydetab Duo panel's 1600 x 2560 pixels (32 pt / ~6.5 mm strip on 12.35" 250 ppi glass), in normalised IOFixed coordinates.
+static const int32_t kEdgeX=64*65536/1600,kEdgeY=64*65536/2560;
 static uintptr_t originalDispatch;
 static bool fromEdge[kContacts];
 // Events the event drivers handed to dispatchEvent, by IOHIDEvent type (Keyboard 3, Digitizer 11, Pointer 17, Scroll 6, ...), all devices.
@@ -199,6 +204,7 @@ class NativeHidInput : public IOHIDDevice {
     uint32_t lastUsbKbdSeq=0,lastUsbMouseSeq=0,lastUsbConsumerSeq=0;
     uint8_t lastConsumer=0;
     bool kbdHomeHeld=false;
+    bool kbdConsoleKeyHeld=false;
     // Fingers sent as down in the previous report; a vanished identifier gets one explicit tip-up report.
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
@@ -216,7 +222,10 @@ class NativeHidInput : public IOHIDDevice {
                 report[1]=mod;
                 report[2]=native_usb_kbd[1];
                 bool homeNow=false;
+                bool consoleKeyNow=false;
                 const bool guiHeld=(mod&0x88)!=0;
+                const bool ctrlHeld=(mod&0x11)!=0;
+                const bool altHeld=(mod&0x44)!=0;
                 unsigned outIdx=0;
                 for(unsigned i=2;i<8;++i) {
                     const uint8_t key=native_usb_kbd[i];
@@ -226,11 +235,20 @@ class NativeHidInput : public IOHIDDevice {
                         homeNow=true;
                         continue;
                     }
+                    // Map F12 (0x45), PrtScr (0x46), or Ctrl+Alt+L (0x0F) to live console overlay toggle (only active in GUI + Log mode).
+                    if(key==0x45 || key==0x46 || (ctrlHeld && altHeld && key==0x0f)) {
+                        consoleKeyNow=true;
+                        continue;
+                    }
                     if(guiHeld && key==0x0b) {
                         homeNow=true;
                     }
                     report[3+outIdx++]=key;
                 }
+                if(consoleKeyNow && !kbdConsoleKeyHeld) {
+                    if(&fydetab_vop_console_toggle)fydetab_vop_console_toggle();
+                }
+                kbdConsoleKeyHeld=consoleKeyNow;
                 if(homeNow!=kbdHomeHeld) {
                     kbdHomeHeld=homeNow;
                     consumerChanged=true;
@@ -265,37 +283,63 @@ class NativeHidInput : public IOHIDDevice {
     // The mouse device: report 4 (buttons, dx, dy, wheel) for every report the USB driver published.
     void mouseFlush() {
         if(!&native_usb_mouse_seq || !hasEventDriverCached())return;
-        const uint32_t mseq=native_usb_mouse_seq;
-        // The motion of every report since the last tick (the USB driver adds them up), at most +-127 per report: what is left goes out
-        // with the next tick. The buttons are the newest report's.
-        auto take=[](volatile int32_t *total)->signed char {
-            const int32_t value=__atomic_load_n(total,__ATOMIC_RELAXED);
-            const int32_t part=value>127?127:(value<-127?-127:value);
-            if(part)__atomic_fetch_sub(total,part,__ATOMIC_RELAXED);
-            return (signed char)part;
-        };
-        const signed char rawDx=take(&native_usb_mouse_dx),rawDy=take(&native_usb_mouse_dy),wheel=take(&native_usb_mouse_wheel);
         // Fydetab Duo mounts its 1600x2560 portrait panel 90 deg CCW when docked on the magnetic keyboard
         // (panel +X = physical UP, panel +Y = physical RIGHT). Default rotation 90 maps touchpad (dx,dy) -> (-dy,+dx).
         // Override with boot-arg fydetab-mouse-rot=0|90|180|270.
         static int mouseRot=-1;
         if(mouseRot<0){unsigned v=90;PE_parse_boot_argn("fydetab-mouse-rot",&v,sizeof(v));mouseRot=int(v);}
         auto neg8=[](int v)->signed char {int r=-v;return (signed char)(r>127?127:(r<-127?-127:r));};
-        signed char dx=rawDx,dy=rawDy;
-        if(mouseRot==90){dx=neg8(rawDy);dy=rawDx;}
-        else if(mouseRot==270){dx=rawDy;dy=neg8(rawDx);}
-        else if(mouseRot==180){dx=neg8(rawDx);dy=neg8(rawDy);}
-        if(mseq!=lastUsbMouseSeq || dx || dy || wheel) {
-            lastUsbMouseSeq=mseq;
-            unsigned char report[5]={4,native_usb_mouse[0],(unsigned char)dx,(unsigned char)dy,(unsigned char)wheel};
+        auto emitOne=[&](uint8_t btn,signed char rawDx,signed char rawDy,signed char wheel) {
+            signed char dx=rawDx,dy=rawDy;
+            if(mouseRot==90){dx=neg8(rawDy);dy=rawDx;}
+            else if(mouseRot==270){dx=rawDy;dy=neg8(rawDx);}
+            else if(mouseRot==180){dx=neg8(rawDx);dy=neg8(rawDy);}
+            unsigned char report[5]={4,btn,(unsigned char)dx,(unsigned char)dy,(unsigned char)wheel};
             ++realReports;if(dx||dy)++realMoves;
             sumDx+=dx<0?-dx:dx;sumDy+=dy<0?-dy:dy;
-            for(unsigned i=0;i<4;++i)lastRaw[i]=native_usb_mouse[i];
+            lastRaw[0]=btn;lastRaw[1]=(unsigned char)rawDx;lastRaw[2]=(unsigned char)rawDy;lastRaw[3]=(unsigned char)wheel;
             IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
             lastMouseResult=buffer?handleReport(buffer,0,0):kIOReturnNoMemory;
             OSSafeReleaseNULL(buffer);
             ++mouseReports;
             native_hid_input_observed(7,lastMouseResult);
+        };
+        if(&native_usb_mouse_head && &native_usb_mouse_tail && &native_usb_mouse_ring) {
+            // Drain the SPSC mouse event ring in FIFO order so fast click press/release edges within an
+            // 8 ms tick are never coalesced or dropped.
+            unsigned drained=0;
+            while(drained<64) {
+                const uint32_t tail=__atomic_load_n(&native_usb_mouse_tail,__ATOMIC_RELAXED);
+                const uint32_t head=__atomic_load_n(&native_usb_mouse_head,__ATOMIC_ACQUIRE);
+                if(tail==head)break;
+                const uint32_t packed=native_usb_mouse_ring[tail&63u];
+                __atomic_store_n(&native_usb_mouse_tail,tail+1u,__ATOMIC_RELEASE);
+                const uint8_t btn=(uint8_t)(packed&0x07u);
+                const signed char rawDx=(signed char)(uint8_t)((packed>>8)&0xffu);
+                const signed char rawDy=(signed char)(uint8_t)((packed>>16)&0xffu);
+                const signed char wheel=(signed char)(uint8_t)((packed>>24)&0xffu);
+                emitOne(btn,rawDx,rawDy,wheel);
+                ++drained;
+            }
+            if(drained) {
+                lastUsbMouseSeq=native_usb_mouse_seq;
+                __atomic_store_n(&native_usb_mouse_dx,0,__ATOMIC_RELAXED);
+                __atomic_store_n(&native_usb_mouse_dy,0,__ATOMIC_RELAXED);
+                __atomic_store_n(&native_usb_mouse_wheel,0,__ATOMIC_RELAXED);
+            }
+        } else {
+            const uint32_t mseq=native_usb_mouse_seq;
+            auto take=[](volatile int32_t *total)->signed char {
+                const int32_t value=__atomic_load_n(total,__ATOMIC_RELAXED);
+                const int32_t part=value>127?127:(value<-127?-127:value);
+                if(part)__atomic_fetch_sub(total,part,__ATOMIC_RELAXED);
+                return (signed char)part;
+            };
+            const signed char rawDx=take(&native_usb_mouse_dx),rawDy=take(&native_usb_mouse_dy),wheel=take(&native_usb_mouse_wheel);
+            if(mseq!=lastUsbMouseSeq || rawDx || rawDy || wheel) {
+                lastUsbMouseSeq=mseq;
+                emitOne(native_usb_mouse[0],rawDx,rawDy,wheel);
+            }
         }
         if(demoSecs && !demoStarted) {   // the demo starts when the kernel has been up demoSecs seconds (the ticks only begin when the event driver is found, which is later)
             uint64_t ns=0;
@@ -519,7 +563,11 @@ class NativeHidInput : public IOHIDDevice {
         IOReturn result=buffer?self->handleReport(buffer,0,0):kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);
         native_hid_input_observed(6,result);
-        native_touch_hid_reports=native_touch_hid_reports+1;
+        const uint32_t repNum=native_touch_hid_reports+1;
+        native_touch_hid_reports=repNum;
+        if(repNum<=8) {
+            IOLog("fydetab: hid: touch report #%u down=%u slots=%u res=0x%x\n",repNum,downCount,slot,(unsigned)result);
+        }
     }
     // opi5-touch-script=SECS: taps and swipes from a script compiled in (opi5_touch_script.inc, next to this file, written by
     // scripts/gen-opi5-touch-script.py and git-ignored; without it the argument does nothing), for looking at what the GPU draws while a
@@ -624,7 +672,8 @@ class NativeHidInput : public IOHIDDevice {
         native_hid_live_checkpoint(self);
         if(self->touchEnabled && !self->touchOnly && !self->mouseOnly)self->scriptTouch();
         self->usbHidFlush();
-        if(self->touchOnly || self->mouseOnly){source->setTimeoutMS(8);return;}
+        if(self->touchOnly){self->hasEventDriverCached();source->setTimeoutMS(8);return;}
+        if(self->mouseOnly){source->setTimeoutMS(8);return;}
         // Prefer a short tick while USB HID may deliver reports; fall back to the
         // auto-Home probe when nothing is plugged in.
         if(&native_usb_kbd_seq || &native_usb_mouse_seq) {

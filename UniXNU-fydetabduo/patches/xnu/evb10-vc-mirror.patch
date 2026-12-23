@@ -1,6 +1,6 @@
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -120,6 +120,17 @@
+@@ -120,6 +120,22 @@
  #define allow_printf_from_interrupts_disabled_context false
  #endif
  
@@ -15,12 +15,22 @@
 + */
 +TUNABLE_WRITEABLE(bool, evb10_vc_mirror, "vc_mirror", false);
 +
++#define FYDETAB_KLOG_SIZE (2u * 1024u * 1024u)
++char fydetab_klog_buf[FYDETAB_KLOG_SIZE];
++volatile uint64_t fydetab_klog_head = 0;
++const uint32_t fydetab_klog_size = FYDETAB_KLOG_SIZE;
++
  SECURITY_READ_ONLY_EARLY(struct console_ops) cons_ops[] = {
  	{
  		.putc = serial_putc_options, .getc = _serial_getc,
-@@ -263,6 +274,9 @@
+@@ -263,6 +279,14 @@
  	}
  
++	if (c != '\r') {
++		uint64_t kpos = __atomic_fetch_add(&fydetab_klog_head, 1, __ATOMIC_RELAXED);
++		fydetab_klog_buf[kpos & (FYDETAB_KLOG_SIZE - 1u)] = c;
++	}
++
  	cons_ops[idx].putc(c, poll);
 +	if (idx == SERIAL_CONS_OPS && evb10_vc_mirror) {
 +		vcputc_options(c, poll);

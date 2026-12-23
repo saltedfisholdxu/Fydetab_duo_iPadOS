@@ -114,13 +114,16 @@ CsotDsiPanelPrepare (
   GpioPinSetDirection (3, GPIO_PIN_PA6, GPIO_PIN_OUTPUT);
   MicroSecondDelay (5 * 1000);
 
+  /* lcd_rst_gpio (GPIO3_C6 -> LCD_RST_N): exact Linux panel-simple.c reset-enable-combined
+     sequence from rk3588s-tablet-12c.dtsi (reset-delay-ms=120, 5ms low pulse, init-delay-ms=120)
+     so the HX83121A in-cell TDDI boots identically to FydeOS Linux. */
+  GpioPinSetFunction (3, GPIO_PIN_PC6, 0);
+  GpioPinWrite (3, GPIO_PIN_PC6, TRUE);
+  GpioPinSetDirection (3, GPIO_PIN_PC6, GPIO_PIN_OUTPUT);
   MicroSecondDelay (120 * 1000);
 
-  /* lcd_rst_gpio (GPIO3_C6 -> LCD_RST_N, active-low reset pulse while MIPI lanes are in LP11) */
-  GpioPinSetFunction (3, GPIO_PIN_PC6, 0);
   GpioPinWrite (3, GPIO_PIN_PC6, FALSE);
-  GpioPinSetDirection (3, GPIO_PIN_PC6, GPIO_PIN_OUTPUT);
-  MicroSecondDelay (20 * 1000);
+  MicroSecondDelay (5 * 1000);
 
   GpioPinWrite (3, GPIO_PIN_PC6, TRUE);
   MicroSecondDelay (120 * 1000);

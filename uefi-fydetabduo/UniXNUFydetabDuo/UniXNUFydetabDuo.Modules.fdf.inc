@@ -24,5 +24,7 @@
   INF $(PLATFORM_DIRECTORY)/BootWdt/UniXNUBootWdtDxe.inf
 !endif
 
+!if $(ENABLE_MEMMAP_DIAG) == TRUE
   # UEFI memory map + GOP diagnostic logger (serial + ESP:\EFI\UniXNU\boot-diag.txt)
   INF $(PLATFORM_DIRECTORY)/MemMap/UniXNUMemMapDxe.inf
+!endif

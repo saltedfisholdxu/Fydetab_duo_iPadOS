@@ -1,0 +1,354 @@
+diff --git a/crates/metal2vulkan-runtime/src/device/compiles.rs b/crates/metal2vulkan-runtime/src/device/compiles.rs
+index 92ea0c6..a022187 100644
+--- a/crates/metal2vulkan-runtime/src/device/compiles.rs
++++ b/crates/metal2vulkan-runtime/src/device/compiles.rs
+@@ -243,7 +243,7 @@ fn holding<R>(call: impl FnOnce() -> R) -> (R, Vec<(MessageSink, DebugMessage)>)
+ /// thread of the runtime's own at it while this thread waits. It runs here too where no thread
+ /// starts or the process is exiting.
+ pub(super) fn at_user_initiated<R: Send>(call: impl FnOnce() -> R + Send) -> R {
+-    if exit_guard::at_least_user_initiated() {
++    if exit_guard::at_least_user_initiated() && exit_guard::has_compile_stack() {
+         return call();
+     }
+     // The driver diagnostics this thread's call is measured to report: the driver reports them
+diff --git a/crates/metal2vulkan-runtime/src/exit_guard.rs b/crates/metal2vulkan-runtime/src/exit_guard.rs
+index 110455f..86753c9 100644
+--- a/crates/metal2vulkan-runtime/src/exit_guard.rs
++++ b/crates/metal2vulkan-runtime/src/exit_guard.rs
+@@ -692,6 +692,16 @@ pub fn process_exiting() -> bool {
+ /// whole process (`taskpolicy -c`, darwin background, App Nap) lowers every thread's priority
+ /// whatever class the thread asks for: there a new thread still reads the default class, and
+ /// asking for it again changes nothing (measured on macOS 27.0.1).
++/// Default stack size (8 MiB) for runtime and shader-compiler worker threads.
++/// On iOS, `libdispatch` GCD worker threads and secondary `NSThread`s default to 512 KiB,
++/// which overflows during AIR -> SPIR-V lowering or PanVK Bifrost shader compilation.
++const DEFAULT_RUNTIME_STACK_BYTES: usize = 8 << 20;
++
++/// Minimum caller stack size (4 MiB) required to run shader translation or Vulkan pipeline
++/// compilation inline on the calling thread without offloading to an 8 MiB worker stack.
++#[cfg(target_vendor = "apple")]
++const MIN_COMPILE_STACK_BYTES: usize = 4 << 20;
++
+ pub(crate) fn spawn<F, T>(
+     builder: std::thread::Builder,
+     f: F,
+@@ -700,10 +710,12 @@ where
+     F: FnOnce() -> T + Send + 'static,
+     T: Send + 'static,
+ {
+-    builder.spawn(move || {
+-        RUNTIME.with(|runtime| runtime.set(true));
+-        f()
+-    })
++    builder
++        .stack_size(DEFAULT_RUNTIME_STACK_BYTES)
++        .spawn(move || {
++            RUNTIME.with(|runtime| runtime.set(true));
++            f()
++        })
+ }
+ 
+ /// Start one of the runtime's own threads in `scope`, running `f`, as [`spawn`] does: a thread
+@@ -718,10 +730,55 @@ where
+     F: FnOnce() -> T + Send + 'scope,
+     T: Send + 'scope,
+ {
+-    builder.spawn_scoped(scope, move || {
+-        RUNTIME.with(|runtime| runtime.set(true));
+-        f()
+-    })
++    builder
++        .stack_size(DEFAULT_RUNTIME_STACK_BYTES)
++        .spawn_scoped(scope, move || {
++            RUNTIME.with(|runtime| runtime.set(true));
++            f()
++        })
++}
++
++/// Whether the calling thread has a large enough stack (>= 4 MiB) to execute shader
++/// translation or Vulkan driver pipeline compilation inline without risking stack overflow.
++#[cfg(target_vendor = "apple")]
++pub(crate) fn has_compile_stack() -> bool {
++    // SAFETY: queries the calling pthread's own stack size; no pointer dereference.
++    unsafe { libc::pthread_get_stacksize_np(libc::pthread_self()) >= MIN_COMPILE_STACK_BYTES }
++}
++
++/// Always true outside Apple platforms.
++#[cfg(not(target_vendor = "apple"))]
++pub(crate) fn has_compile_stack() -> bool {
++    true
++}
++
++/// Execute `call` on an 8 MiB scoped trampoline thread whenever the calling thread has less
++/// than 4 MiB of stack (such as an iOS 512 KiB GCD dispatch thread in `backboardd`).
++/// Preserves program-thread (`RUNTIME == false`) exit-guard semantics on the trampoline.
++pub(crate) fn on_compile_stack<'env, R: Send + 'env>(
++    call: impl FnOnce() -> R + Send + 'env,
++) -> R {
++    if has_compile_stack() {
++        return call();
++    }
++    let mut asked = Some(call);
++    let made = std::thread::scope(|scope| {
++        let taken = &mut asked;
++        std::thread::Builder::new()
++            .name("metal2vulkan-stack".into())
++            .stack_size(DEFAULT_RUNTIME_STACK_BYTES)
++            .spawn_scoped(scope, move || taken.take().map(|f| f()))
++            .ok()
++            .map(|t| {
++                t.join()
++                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
++            })
++    });
++    match (made.flatten(), asked) {
++        (Some(res), _) => res,
++        (None, Some(f)) => f(),
++        (None, None) => unreachable!("the 8 MiB stack trampoline took the call"),
++    }
+ }
+ 
+ /// Start one of the runtime's threads that take a command buffer from its commit to its handlers,
+diff --git a/crates/metal2vulkan-runtime/src/library.rs b/crates/metal2vulkan-runtime/src/library.rs
+index 499f323..1704c26 100644
+--- a/crates/metal2vulkan-runtime/src/library.rs
++++ b/crates/metal2vulkan-runtime/src/library.rs
+@@ -92,8 +92,11 @@ impl Device {
+     /// bytes that are no metallib, on an Apple M4. AIR goes in through the translator
+     /// ([`Device::new_library_with_compile_library`]).
+     pub fn new_library_with_data(&self, data: &[u8]) -> Result<Library, Error> {
+-        let library = metal2vulkan::library::Library::from_metallib(data).map_err(device_error)?;
+-        Ok(self.new_library_with_compile_library(library))
++        crate::exit_guard::on_compile_stack(|| {
++            let library =
++                metal2vulkan::library::Library::from_metallib(data).map_err(device_error)?;
++            Ok(self.new_library_with_compile_library(library))
++        })
+     }
+ 
+     /// `newLibraryWithSource:options:error:` (and its completion-handler form): a library
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/mod.rs b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+index 788ac5e..477741c 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/mod.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+@@ -448,18 +448,20 @@ impl Device {
+         descriptor: &ComputePipelineDescriptor,
+         options: &PipelineOptions,
+     ) -> Result<(ComputePipelineState, Option<ComputePipelineReflection>), Error> {
+-        let state = self.new_compute_pipeline_state(descriptor, options)?;
+-        // The descriptor the state was made from, with the dynamic libraries its creation loaded
+-        // (`dynamic_library.rs`).
+-        let made = match &state.0.descriptor {
+-            Kernel::Compute(made) => made,
+-            Kernel::Tile(_) => return Err(internal("a compute state of a tile descriptor")),
+-        };
+-        let reflection = match options.options.reflects() {
+-            true => Some(made.reflection(&options.budget()).map_err(device_error)?),
+-            false => None,
+-        };
+-        Ok((state, reflection))
++        crate::exit_guard::on_compile_stack(|| {
++            let state = self.new_compute_pipeline_state(descriptor, options)?;
++            // The descriptor the state was made from, with the dynamic libraries its creation loaded
++            // (`dynamic_library.rs`).
++            let made = match &state.0.descriptor {
++                Kernel::Compute(made) => made,
++                Kernel::Tile(_) => return Err(internal("a compute state of a tile descriptor")),
++            };
++            let reflection = match options.options.reflects() {
++                true => Some(made.reflection(&options.budget()).map_err(device_error)?),
++                false => None,
++            };
++            Ok((state, reflection))
++        })
+     }
+ 
+     /// `newComputePipelineStateWithFunction:options:reflection:error:` with reflection:
+@@ -506,6 +508,21 @@ impl ComputePipelineState {
+         used: Option<&Used>,
+         added_unsupported: usize,
+     ) -> Result<ComputePipelineState, Error> {
++        if used.is_none() {
++            return crate::exit_guard::on_compile_stack(|| {
++                let mut descriptor = descriptor.clone();
++                descriptor.kernel =
++                    crate::dynamic_library::stage_with_dependencies(&descriptor.kernel);
++                ComputePipelineState::of_kernel(
++                    device,
++                    Kernel::Compute(descriptor),
++                    options,
++                    None,
++                    "new_compute_pipeline_state",
++                    added_unsupported,
++                )
++            });
++        }
+         let mut descriptor = descriptor.clone();
+         descriptor.kernel = crate::dynamic_library::stage_with_dependencies(&descriptor.kernel);
+         ComputePipelineState::of_kernel(
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/pool.rs b/crates/metal2vulkan-runtime/src/pipeline/pool.rs
+index 4c921ad..f36467f 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/pool.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/pool.rs
+@@ -389,7 +389,7 @@ impl Pool {
+                 },
+             })
+             .collect();
+-        let first = match first_here {
++        let first = match first_here && exit_guard::has_compile_stack() {
+             true => pieces.pop_front(),
+             false => None,
+         };
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/render.rs b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+index c687980..8d5e407 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/render.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+@@ -548,34 +548,40 @@ impl Device {
+         descriptor: &RenderPipelineDescriptor,
+         options: &PipelineOptions,
+     ) -> Result<(RenderPipelineState, Option<RenderPipelineReflection>), Error> {
+-        let reflects = options.options.reflects();
+-        let (state, reflected) =
+-            GraphicsState::create_reflecting(self, descriptor, options, (None, [0, 0]), reflects)?;
+-        // The descriptor the state was made from, with the dynamic libraries its creation loaded
+-        // (`dynamic_library.rs`).
+-        let reflection = match (reflects, state.descriptor().vertex()) {
+-            (true, Some(descriptor)) => {
+-                let compile = self.compile_device();
+-                let cache = &self.shared().shader_cache;
+-                Some(match reflected {
+-                    Some(Reflected::Kept(reflection)) => reflection,
+-                    Some(Reflected::Made(key, made)) => {
+-                        cache.keep_render_reflection(compile, &key, made.map_err(device_error)?)
+-                    }
+-                    None => {
+-                        let key = compile.render_descriptor_key(descriptor);
+-                        cache
+-                            .render_reflection(compile, &key, || {
+-                                descriptor.reflection(&options.budget())
+-                            })
+-                            .map_err(device_error)?
+-                    }
+-                })
+-            }
+-            (true, None) => return Err(internal("a render state made of a mesh descriptor")),
+-            (false, _) => None,
+-        };
+-        Ok((RenderPipelineState(Kind::Graphics(state)), reflection))
++        crate::exit_guard::on_compile_stack(|| {
++            let reflects = options.options.reflects();
++            let (state, reflected) = GraphicsState::create_reflecting(
++                self,
++                descriptor,
++                options,
++                (None, [0, 0]),
++                reflects,
++            )?;
++            // The descriptor the state was made from, with the dynamic libraries its creation loaded
++            // (`dynamic_library.rs`).
++            let reflection = match (reflects, state.descriptor().vertex()) {
++                (true, Some(descriptor)) => {
++                    let compile = self.compile_device();
++                    let cache = &self.shared().shader_cache;
++                    Some(match reflected {
++                        Some(Reflected::Kept(reflection)) => reflection,
++                        Some(Reflected::Made(key, made)) => cache
++                            .keep_render_reflection(compile, &key, made.map_err(device_error)?),
++                        None => {
++                            let key = compile.render_descriptor_key(descriptor);
++                            cache
++                                .render_reflection(compile, &key, || {
++                                    descriptor.reflection(&options.budget())
++                                })
++                                .map_err(device_error)?
++                        }
++                    })
++                }
++                (true, None) => return Err(internal("a render state made of a mesh descriptor")),
++                (false, _) => None,
++            };
++            Ok((RenderPipelineState(Kind::Graphics(state)), reflection))
++        })
+     }
+ 
+     /// `newRenderPipelineStateWithMeshDescriptor:options:reflection:error:` with no reflection:
+@@ -613,17 +619,19 @@ impl Device {
+         descriptor: &MeshPipelineDescriptor,
+         options: &PipelineOptions,
+     ) -> Result<(RenderPipelineState, Option<RenderPipelineReflection>), Error> {
+-        let state = GraphicsState::create_mesh(self, descriptor, options)?;
+-        let reflection = match (options.options.reflects(), state.descriptor()) {
+-            (true, StateDescriptor::Mesh(loaded)) => {
+-                Some(loaded.reflection(&options.budget()).map_err(device_error)?)
+-            }
+-            (true, StateDescriptor::Vertex(_)) => {
+-                return Err(internal("a mesh state made of a render descriptor"))
+-            }
+-            (false, _) => None,
+-        };
+-        Ok((RenderPipelineState(Kind::Graphics(state)), reflection))
++        crate::exit_guard::on_compile_stack(|| {
++            let state = GraphicsState::create_mesh(self, descriptor, options)?;
++            let reflection = match (options.options.reflects(), state.descriptor()) {
++                (true, StateDescriptor::Mesh(loaded)) => {
++                    Some(loaded.reflection(&options.budget()).map_err(device_error)?)
++                }
++                (true, StateDescriptor::Vertex(_)) => {
++                    return Err(internal("a mesh state made of a render descriptor"))
++                }
++                (false, _) => None,
++            };
++            Ok((RenderPipelineState(Kind::Graphics(state)), reflection))
++        })
+     }
+ }
+ 
+@@ -1150,6 +1158,33 @@ impl GraphicsState {
+         options: &PipelineOptions,
+         (used, added_unsupported): (Option<&Used>, [usize; 2]),
+         reflect: bool,
++    ) -> Result<(GraphicsState, Option<Reflected>), Error> {
++        if used.is_none() {
++            return crate::exit_guard::on_compile_stack(|| {
++                Self::create_reflecting_inner(
++                    device,
++                    descriptor,
++                    options,
++                    (None, added_unsupported),
++                    reflect,
++                )
++            });
++        }
++        Self::create_reflecting_inner(
++            device,
++            descriptor,
++            options,
++            (used, added_unsupported),
++            reflect,
++        )
++    }
++
++    fn create_reflecting_inner(
++        device: &Device,
++        descriptor: &RenderPipelineDescriptor,
++        options: &PipelineOptions,
++        (used, added_unsupported): (Option<&Used>, [usize; 2]),
++        reflect: bool,
+     ) -> Result<(GraphicsState, Option<Reflected>), Error> {
+         let mut loaded = descriptor.clone();
+         loaded.vertex = crate::dynamic_library::stage_with_dependencies(&loaded.vertex);
+@@ -1390,6 +1425,14 @@ impl GraphicsState {
+         device: &Device,
+         descriptor: &MeshPipelineDescriptor,
+         options: &PipelineOptions,
++    ) -> Result<GraphicsState, Error> {
++        crate::exit_guard::on_compile_stack(|| Self::create_mesh_inner(device, descriptor, options))
++    }
++
++    fn create_mesh_inner(
++        device: &Device,
++        descriptor: &MeshPipelineDescriptor,
++        options: &PipelineOptions,
+     ) -> Result<GraphicsState, Error> {
+         const CALL: &str = "new_mesh_render_pipeline_state";
+         // Metal's descriptor validation stops an attachment in a format the device's Metal

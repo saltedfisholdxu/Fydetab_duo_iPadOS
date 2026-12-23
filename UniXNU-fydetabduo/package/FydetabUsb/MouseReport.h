@@ -116,4 +116,89 @@ inline bool parseMouseLayout(const uint8_t *d, unsigned len, MouseLayout *out) {
   return true;
 }
 
+// Decode 1c4f:007c If1 System Control (rid=1) and Consumer Control (rid=2) reports into
+// NativeHidInput Report 2 bitmask:
+//   bit 0: Menu / AC Home
+//   bit 1: Power / Sleep
+//   bit 2: Volume Increment
+//   bit 3: Volume Decrement
+// Exact bit layout verified from live 247-byte HID report descriptor on Fydetab Duo FydeOS:
+//   rid=1 (len>=2): data[1] bits 0..2 = SystemPowerDown, SystemSleep, SystemWakeUp
+//   rid=2 (len>=4): 24-bit variable bitmap:
+//     data[1]: b0 Next, b1 Prev, b2 Stop, b3 PlayPause, b4 Mute, b5 Daily, b6 Vol+, b7 Vol-
+//     data[2]: b0 Config, b1 Calendar, b2 Power, b3 Menu, b4 FullScreen, b5 AllApps, b6 Bright-, b7 Bright+
+//     data[3]: b0 Search, b1 ACHome, b2 Back, b3 Forward, b4 Stop, b5 Refresh, b6 Bookmarks, b7 WWW
+inline uint8_t decodeIf1Consumer(uint8_t rid, const uint8_t *data, unsigned len) {
+  if (!data || len < 2) return 0;
+  uint8_t bits = 0;
+  if (rid == 1) {
+    if (data[1] & 0x03u) bits |= (1u << 1);  // SystemPowerDown / SystemSleep -> Power
+    return bits;
+  }
+  if (rid == 2) {
+    if (data[1] & 0x40u) bits |= (1u << 2);  // Consumer VolumeIncrement
+    if (data[1] & 0x80u) bits |= (1u << 3);  // Consumer VolumeDecrement
+    if (len >= 3) {
+      if (data[2] & 0x04u) bits |= (1u << 1);  // Consumer Power
+      if (data[2] & 0x08u) bits |= (1u << 0);  // Consumer Menu -> Home
+    }
+    if (len >= 4) {
+      if (data[3] & 0x02u) bits |= (1u << 0);  // Consumer ACHome -> Home
+    }
+    return bits;
+  }
+  // Fallback for generic USB keyboards sending a 16-bit Consumer usage code on another report ID.
+  if (len >= 3) {
+    const uint16_t u16 = static_cast<uint16_t>(data[1] | (static_cast<uint16_t>(data[2]) << 8));
+    if (u16 == 0x0223u || u16 == 0x0040u) bits |= (1u << 0);
+    else if (u16 == 0x0030u || u16 == 0x019eu) bits |= (1u << 1);
+    else if (u16 == 0x00e9u) bits |= (1u << 2);
+    else if (u16 == 0x00eau) bits |= (1u << 3);
+  }
+  return bits;
+}
+
+// Lock-free SPSC mouse packet ring buffer (64 slots = 64 ms at 1 kHz poll, 8x the 8 ms HID tick).
+// Preserves every button transition edge (press/release) without coalescing across button changes.
+constexpr uint32_t kMouseRingCap = 64;
+constexpr uint32_t kMouseRingMask = kMouseRingCap - 1;
+
+inline uint32_t packMouseEvent(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
+  return static_cast<uint32_t>(buttons & 0x07u) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(dx)) << 8) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(dy)) << 16) |
+         (static_cast<uint32_t>(static_cast<uint8_t>(wheel)) << 24);
+}
+
+inline void unpackMouseEvent(uint32_t packed, uint8_t *buttons, int8_t *dx, int8_t *dy, int8_t *wheel) {
+  *buttons = static_cast<uint8_t>(packed & 0x07u);
+  *dx = static_cast<int8_t>(static_cast<uint8_t>((packed >> 8) & 0xffu));
+  *dy = static_cast<int8_t>(static_cast<uint8_t>((packed >> 16) & 0xffu));
+  *wheel = static_cast<int8_t>(static_cast<uint8_t>((packed >> 24) & 0xffu));
+}
+
+inline bool mouseRingPush(volatile uint32_t *ring, volatile uint32_t *headPtr, volatile uint32_t *tailPtr,
+                          uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, bool isButtonEdge) {
+  const uint32_t head = __atomic_load_n(headPtr, __ATOMIC_RELAXED);
+  const uint32_t tail = __atomic_load_n(tailPtr, __ATOMIC_ACQUIRE);
+  const uint32_t used = head - tail;
+  // Reserve the last 2 slots strictly for button press/release edges so pure motion bursts can never drop a click edge.
+  const uint32_t limit = isButtonEdge ? kMouseRingCap : (kMouseRingCap - 2);
+  if (used >= limit) return false;
+  ring[head & kMouseRingMask] = packMouseEvent(buttons, dx, dy, wheel);
+  __atomic_store_n(headPtr, head + 1, __ATOMIC_RELEASE);
+  return true;
+}
+
+inline bool mouseRingPop(volatile uint32_t *ring, volatile uint32_t *headPtr, volatile uint32_t *tailPtr,
+                         uint8_t *buttons, int8_t *dx, int8_t *dy, int8_t *wheel) {
+  const uint32_t tail = __atomic_load_n(tailPtr, __ATOMIC_RELAXED);
+  const uint32_t head = __atomic_load_n(headPtr, __ATOMIC_ACQUIRE);
+  if (tail == head) return false;
+  const uint32_t packed = ring[tail & kMouseRingMask];
+  __atomic_store_n(tailPtr, tail + 1, __ATOMIC_RELEASE);
+  unpackMouseEvent(packed, buttons, dx, dy, wheel);
+  return true;
+}
+
 }  // namespace fydetabusb
