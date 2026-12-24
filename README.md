@@ -18,13 +18,14 @@ Porting **iPadOS 17.7.11 (21H461, `arm64`, XNU 10063.141.1)** onto the **Fyde In
 
 | Subsystem | Driver / Component | Status | Real-Hardware Observation |
 | --- | --- | --- | --- |
-| **UEFI & 2.5K Display** | `uefi-fydetabduo` (`CsotDsiPanel`, `DwMipiDsi2Lib` override, `Vop2Dxe`) | ✅ Verified | EL1 handoff, 1600×2560 linear BGRX8888 GOP (`0xE6C20000`), 40 kHz PWM14 backlight, 4096 MiB contiguous RAM above 4 GiB, folio keyboard works in DarwinBoot menu |
+| **UEFI & 2.5K Display** | `uefi-fydetabduo` (`CsotDsiPanel`, `DwMipiDsi2Lib` & `Vop2Dxe` overrides) | ✅ Verified | EL1 handoff, 1600×2560 linear BGRX8888 GOP (`0xE6C20000`), exact integer `275.000 MHz` `V0PLL` (`1100 MHz / 4`), 40 kHz PWM14 backlight, 4096 MiB contiguous RAM above 4 GiB, folio keyboard works in DarwinBoot menu |
 | **XNU Kernel & SMP** | `xnu-10063.141.1` + `ArmCpu` (`smp=1`, `cpumask=31`) | ✅ Verified | 4× Cortex-A76 + boot Cortex-A55 active (`evb10: smp running 4 conduit 1`), boots iPadOS 17.7.11 userland cleanly |
-| **microSD Root Storage** | `UniXNU-fydetabduo/package/Rk3588Sdmmc` (`0xFE2C0000`) | ✅ Verified | 4-bit DW-MSHC v2.70a polled PIO; **4.33 GiB read / 0 errors**, persistent 2 GiB APFS Data volume initialized; internal eMMC (`0xFE2E0000`) disabled in DTS |
-| **Folio Keyboard & Touchpad** | `UniXNU-fydetabduo/package/FydetabUsb` (`0xFC8C0000`) + `FydetabHid` | ✅ Verified | Asserts `POGO_EN_SOC` (`GPIO0_D0`), hands off EHCI→OHCI, traverses `GL852G` (`05e3:0610`) Hub, polls `1c4f:007c` keyboard + touchpad live (`errors=0`) |
-| **Display & iPadOS GUI** | `FydetabDisplay`, `FydetabVopDirect`, `Mali` (`mali_csffw.bin`) | ✅ Verified | **Boots directly to Apple logo and full 1600×2560 iPadOS 17.7.11 Lock Screen** with VOP2 direct scanout (`0` swap failures) and Mali-G610 CSF initialized |
-| **Mali-G610 Metal GPU Stack** | `NativeMaliMetal.addon` (Mesa 26.1 PanVK + Rust `metal2vulkan`) | 🧪 Built & Packaged | Compiled for `arm64-apple-ios17.0` (`NGPUADD2` + 4 KiB Owner TrustCache); Stage 3B on-device verification in progress |
-| **Touchscreen / Audio / Wi-Fi** | Himax (`I2C4 0x48`), ES8323 (`I2C7 0x11`), AP6275P (PCIe) | 🚧 Planned (Stage 3C) | Hardware registers & firmware inventory captured in [docs/hw-live-dump/](docs/hw-live-dump/) |
+| **microSD Root Storage & Logger** | `UniXNU-fydetabduo/package/Rk3588Sdmmc` (`0xFE2C0000`) | ✅ Verified | 4-bit DW-MSHC v2.70a + 512 MiB `FYDELOG2` persistent kernel ring logger; persistent 2 GiB APFS Data volume; internal eMMC (`0xFE2E0000`) disabled in DTS |
+| **Folio Keyboard & Touchpad** | `UniXNU-fydetabduo/package/FydetabUsb` (`0xFC8C0000`) + `FydetabHid` | ✅ Verified | Asserts `POGO_EN_SOC` (`GPIO0_D0`), hands off EHCI→OHCI, traverses `GL852G` (`05e3:0610`) Hub, polls `1c4f:007c` keyboard + touchpad + Home key live (`errors=0`) |
+| **In-Cell Touchscreen** | `FydetabPower` (`I2C4 0x48` HX83121A) + `FydetabHid` + `Vop2Dxe` | ✅ Verified (`boot-15`) | Exact `275.000 MHz` integer `V0PLL` + `LP2HS=0x8dd26` + post-`VIDEO_MODE` `TP_RST` unlock dual-chip TDDI cascade (`eb0=0x4 ok`, 10-finger HID + edge gestures); see [docs/TOUCHSCREEN_BRINGUP.md](docs/TOUCHSCREEN_BRINGUP.md) |
+| **Display & Mali-G610 Metal GPU** | `FydetabDisplay`, `FydetabVopDirect`, `Mali`, `NativeMaliMetal.addon` | ✅ Verified | **Boots to iPadOS 17.7.11 Home Screen & Settings** at 60 Hz VOP2 zero-copy direct scanout with Mesa 26.1 PanVK + fat-LTO `metal2vulkan` (8 MiB compiler stack isolation) |
+| **Power, RTC & DVFS** | `FydetabPower` (`I2C5`/`I2C6`) + `Rk3588DvfsBoard` (`rk3588-dvfs=6`) | ✅ Verified | SBS smart battery (`0x0b`), SC8886 charger status (`0x6b`), HYM8563 RTC (`0x51`), and A55 / dual-A76 / GPU DVFS governors running on hardware (slide-to-power-off cut WIP) |
+| **Wi-Fi / BT & Audio** | `FydetabWifi` (`AP6275P` PCIe), `ES8323` (`I2C7 0x11`) | 🚧 In Progress (Stage 3C) | `FydetabWifi` verifies AP6275P PCIe Gen1 x1 `L0` link (`14e4:449d`, `chipid 0x1042aae8`); firmware download & ES8323 audio next (hardware map in [docs/hw-index/](docs/hw-index/)) |
 
 ---
 
@@ -45,14 +46,20 @@ Fydetab_duo_iPadOS/
 │   ├── dts/fydetabduo.dts       # Board DTS (&emmc disabled, sdmmc@fe2c0000 enabled)
 │   ├── patches/xnu/             # Board XNU patches (sdmmc personality + vendored evb10 userland hooks)
 │   ├── package/
-│   │   ├── Rk3588Sdmmc/         # NativeSdmmc DW-MSHC driver + host unit test
+│   │   ├── Rk3588Sdmmc/         # NativeSdmmc DW-MSHC driver + FYDELOG2 persistent ring logger + host unit test
 │   │   ├── FydetabUsb/          # OHCI + GL852G Hub + 1c4f:007c magnetic folio HID driver
+│   │   ├── FydetabPower/        # Himax HX83121A I2C4 touch + SBS battery + SC8886 + HYM8563 RTC
 │   │   ├── FydetabDisplay/      # NativeLegacyDisplay (1600x2560 @2x)
 │   │   ├── FydetabVopDirect/    # Auto-detecting VOP2 IOMMU zero-copy scanout (32 MiB slots)
-│   │   ├── FydetabHid/          # NativeHidInput (IOHIDFamily keyboard + touchpad mouse pointer)
+│   │   ├── FydetabHid/          # NativeHidInput (10-finger touch digitizer + keyboard + touchpad mouse)
+│   │   ├── Rk3588DvfsBoard.cpp  # Board DVFS rail definitions (RK806 + RK8602/RK8603) + touch boost hook
+│   │   ├── FydetabWifi/         # AP6275P (BCM43752) PCIe Gen1 x1 link & ChipCommon probe
 │   │   └── Mali/                # Cloned from Ken-u/Mali (Mali-G610 CSF kernel driver; see Downloads below)
-│   └── scripts/                 # Two-pass kernel build, ABI audits, trust cache packer, SD/LAN flashers
-├── docs/hw-live-dump/           # Real Fydetab Duo hardware dumps & golden FydeOS VOP2/DSI/DSC registers
+│   └── scripts/                 # Two-pass kernel build, ABI audits, 4-gate ESP packager, SD/LAN flashers
+├── docs/
+│   ├── TOUCHSCREEN_BRINGUP.md   # Full Himax HX83121A TDDI bring-up & CruLib V0PLL root-cause guide
+│   ├── hw-index/                # Authoritative Fydetab Duo bus, GPIO, interrupt & reference tree index
+│   └── hw-live-dump/            # Real Fydetab Duo hardware dumps & golden FydeOS VOP2/DSI/DSC registers
 └── scripts/                     # Hardware probing & Phase 1 microSD helpers
 ```
 

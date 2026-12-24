@@ -114,19 +114,31 @@ CsotDsiPanelPrepare (
   GpioPinSetDirection (3, GPIO_PIN_PA6, GPIO_PIN_OUTPUT);
   MicroSecondDelay (5 * 1000);
 
-  /* lcd_rst_gpio (GPIO3_C6 -> LCD_RST_N): exact Linux panel-simple.c reset-enable-combined
-     sequence from rk3588s-tablet-12c.dtsi (reset-delay-ms=120, 5ms low pulse, init-delay-ms=120)
-     so the HX83121A in-cell TDDI boots identically to FydeOS Linux. */
+  /* lcd_rst_gpio (GPIO3_C6 -> LCD_RST_N).
+     panel-fydetab.c drives reset high and leaves the low pulse commented out.
+     A low pulse here restarts the HX83121A in-cell slave before DSI 0x11/0x29,
+     and the master then sits in TCON slot 0x0a until its 1s watchdog
+     (0x20017eb0 stays 1, Display-Off). */
   GpioPinSetFunction (3, GPIO_PIN_PC6, 0);
   GpioPinWrite (3, GPIO_PIN_PC6, TRUE);
   GpioPinSetDirection (3, GPIO_PIN_PC6, GPIO_PIN_OUTPUT);
-  MicroSecondDelay (120 * 1000);
+  MicroSecondDelay (120 * 1000);  /* reset-delay-ms */
 
-  GpioPinWrite (3, GPIO_PIN_PC6, FALSE);
-  MicroSecondDelay (5 * 1000);
+  /* TP_RST = GPIO1_B4, IRQ = GPIO1_B5. Hold the touch master in reset for the
+     whole DCS table. boot-8 released it here, before 0x11/0x29; the 1s slave
+     handshake watchdog fired during init (rst=0x10, eb0=1, slot 0x0a).
+     DwMipiDsi2 connector enable drives this pin high only after VIDEO_MODE.
+     Electrical 0 is reset (legacy gpio_set, not GPIO_ACTIVE_*). */
+  GpioPinSetFunction (1, GPIO_PIN_PB4, 0);
+  GpioPinSetPull (1, GPIO_PIN_PB4, GPIO_PIN_PULL_UP);
+  GpioPinWrite (1, GPIO_PIN_PB4, FALSE);
+  GpioPinSetDirection (1, GPIO_PIN_PB4, GPIO_PIN_OUTPUT);
 
-  GpioPinWrite (3, GPIO_PIN_PC6, TRUE);
-  MicroSecondDelay (120 * 1000);
+  GpioPinSetFunction (1, GPIO_PIN_PB5, 0);
+  GpioPinSetPull (1, GPIO_PIN_PB5, GPIO_PIN_PULL_UP);
+  GpioPinSetDirection (1, GPIO_PIN_PB5, GPIO_PIN_INPUT);
+
+  MicroSecondDelay (120 * 1000);  /* prepare-delay-ms, then 0x11 / 0x29 */
 
   /* Un-gate PCLK_PWM3 (gate 249 = CON15 bit 9) & CLK_PWM3 (gate 250 = CON15 bit 10)
      and ensure PWM3 soft-reset (SOFTRST_CON15 bits 9,10) is deasserted. */

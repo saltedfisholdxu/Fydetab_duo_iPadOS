@@ -15,8 +15,10 @@ ROOT="$HERE"
 
 UPSTREAM="${UPSTREAM:?set UPSTREAM in .env}"
 UNIXNU="${UNIXNU:?set UNIXNU in .env}"
-BUILD_ROOT="${BUILD_ROOT:-$ROOT/build}"
-OUT="${OUT:-$ROOT/out}"
+# Keep EDK2 objects and packed images off the Mac disk. XW-Data is the
+# external volume; override BUILD_ROOT or OUT only when that volume is absent.
+BUILD_ROOT="${BUILD_ROOT:-/Volumes/XW-Data/fydetab-unixnu/uefi/build}"
+OUT="${OUT:-/Volumes/XW-Data/fydetab-unixnu/uefi/out}"
 ln -sfn "$UPSTREAM" "$ROOT/upstream"
 
 TARGET=DEBUG
@@ -58,10 +60,12 @@ fi
 
 OVERLAY="$BUILD_ROOT/overlay"
 rm -rf "$OVERLAY"
-mkdir -p "$OVERLAY/Silicon/Rockchip/Library/DisplayLib"
+mkdir -p "$OVERLAY/Silicon/Rockchip/Library/DisplayLib" "$OVERLAY/Silicon/Rockchip/Drivers/Vop2Dxe"
 ln -s "$UPSTREAM/edk2-rockchip/Silicon/Rockchip/Library/DisplayLib/"* "$OVERLAY/Silicon/Rockchip/Library/DisplayLib/"
 ln -sf "$HERE/$PLAT_DIR/Override/DwMipiDsi2Lib/DwMipiDsi2Lib.c" "$OVERLAY/Silicon/Rockchip/Library/DisplayLib/DwMipiDsi2Lib.c"
 ln -sf "$HERE/$PLAT_DIR/Override/DwMipiDsi2Lib/DwMipiDsi2Lib.inf" "$OVERLAY/Silicon/Rockchip/Library/DisplayLib/DwMipiDsi2Lib.inf"
+ln -s "$UPSTREAM/edk2-rockchip/Silicon/Rockchip/Drivers/Vop2Dxe/"* "$OVERLAY/Silicon/Rockchip/Drivers/Vop2Dxe/"
+ln -sf "$HERE/$PLAT_DIR/Override/Vop2Dxe/Vop2Dxe.c" "$OVERLAY/Silicon/Rockchip/Drivers/Vop2Dxe/Vop2Dxe.c"
 
 export WORKSPACE="$BUILD_ROOT"
 export PACKAGES_PATH="$OVERLAY:$HERE:$UPSTREAM:$UPSTREAM/edk2:$UPSTREAM/edk2-non-osi:$UPSTREAM/edk2-platforms:$UPSTREAM/edk2-rockchip:$UPSTREAM/edk2-rockchip-non-osi:$UPSTREAM/devicetree:$UNIXNU/package:$UNIXNU/drivers/DarwinBoot"

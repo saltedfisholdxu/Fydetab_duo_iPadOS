@@ -29,6 +29,7 @@
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/MemoryAllocationLib.h>
+#include <Library/GpioLib.h>
 #include <Library/DrmModes.h>
 #include <Library/MediaBusFormat.h>
 #include <Library/DrmModes.h>
@@ -1258,9 +1259,17 @@ static void dw_mipi_dsi2_lp2hs_or_hs2lp_cfg(struct dw_mipi_dsi2 *dsi2)
 	ui = ALIGN(PSEC_PER_SEC, hstx_clk);
 	do_div(ui, hstx_clk);
 
-	/* PHY_LP2HS_TIME = (TLPX + THS-PREPARE + THS-ZERO) / Tphy_hstx_clk */
+	/* PHY_LP2HS_TIME = (TLPX + THS-PREPARE + THS-ZERO) / Tphy_hstx_clk.
+	   The D-PHY default math programs 0x94950. A live FydeOS dump of this
+	   panel (docs/hw-live-dump/fydeos-golden-display-regs.txt) reads
+	   DSI0 LP2HS = 0x8dd26 while HS2LP already matches 0x7c290. boot-10
+	   still had 0x94950, dbg matched FydeOS, and the Himax slot stayed at
+	   0x0a. Use the measured LP->HS time. */
 	tmp = cfg->lpx + cfg->hs_prepare + cfg->hs_zero;
 	tmp = DIV_ROUND_CLOSEST(tmp << 16, ui);
+	if (dsi2->id == 0) {
+		tmp = 0x8dd26ULL;
+	}
 	dsi_write(dsi2, DSI2_PHY_LP2HS_MAN_CFG, PHY_LP2HS_TIME(tmp));
 
 	/* PHY_HS2LP_TIME = (THS-TRAIL + THS-EXIT) / Tphy_hstx_clk */
@@ -1428,6 +1437,17 @@ static int dw_mipi_dsi2_connector_enable(ROCKCHIP_CONNECTOR_PROTOCOL *conn,
 	rockchip_panel_init(dsi2);
 
 	dw_mipi_dsi2_enable(dsi2);
+
+	/* Release HX83121A TP_RST (GPIO1_B4) only after video is scanning.
+	   Panel prepare holds the pin low so the master cannot start its 1s
+	   slave handshake until 0x11/0x29 and VIDEO_MODE are already done. */
+	if (dsi2->id == 0) {
+		GpioPinSetFunction (1, GPIO_PIN_PB4, 0);
+		GpioPinSetPull (1, GPIO_PIN_PB4, GPIO_PIN_PULL_UP);
+		GpioPinWrite (1, GPIO_PIN_PB4, TRUE);
+		GpioPinSetDirection (1, GPIO_PIN_PB4, GPIO_PIN_OUTPUT);
+		MicroSecondDelay (50 * 1000);
+	}
 
 	mDsi2Diag.Magic         = 0x44534932U;
 	mDsi2Diag.LaneHsRate    = dsi2->lane_hs_rate;

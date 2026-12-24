@@ -106,6 +106,8 @@ Rk806Configure (
 
   RK806Init ();
 
+  RK806SetPowerOnPress20ms ();
+
   RK806PinSetFunction (MASTER, 1, 2); // rk806_dvs1_pwrdn
 
   for (RegCfgIndex = 0; RegCfgIndex < ARRAY_SIZE (rk806_init_data); RegCfgIndex++) {

@@ -690,10 +690,13 @@ void batteryThread(void *, wait_result_t) {
 }
 
 // ---- Himax HX83121A Touchscreen (I2C4 @ 0x48, GPIO1_PB5 IRQ low, GPIO1_PB4 RST high) ----
-// Follows refs/fydetab-duo-linux/drivers/input/touchscreen/hxchipset/himax_ic_HX83121.c & himax_ic_incell_core.c:
-//   - hx83121_chip_detect(): pin reset (5ms low / 50ms high) -> sense_off (safe mode 0x0C + TCON/ADC reset) -> ICID 0x900000D0
-//   - himax_boot_upgrade(): reload_disable(0) (0x10007F00=0) -> power_on_init (72EC/7F04/7294/72C0 + sense_on(0) + wait 72C0==0x72C0)
-//   - hx83121a_read_event_stack(): read 0x30 directly (128B on first IRQ after reset, 68B in normal operation).
+// UEFI holds TP_RST low through the DCS table and raises it only after DSI
+// VIDEO_MODE. boot-8 released the master first: the 1s slave handshake
+// watchdog fired during init (rst=0x10, eb0=1, slot 0x0a, excp 0xec).
+// boot-11 already has FydeOS LP2HS (0x8dd26) and a pin-only retry, and eb0
+// stayed 1. The untested combination is Linux hx83121a_sense_off (TCON
+// 0x80020020 only, not ADC 0x80020094) plus himax_mcu_power_on_init, which
+// is what himax_tp runs after the panel is already scanning. Then read 0x30.
 constexpr int kPanelW = 1600;
 constexpr int kPanelH = 2560;
 constexpr unsigned kMaxFingers = 10;
@@ -759,13 +762,92 @@ bool isHimaxException(const uint8_t *buf, unsigned coordLen) {
   return true;
 }
 
-void himaxPinReset() {
+void himaxPulseReset(unsigned lowMs, unsigned highMs) {
   if (!gGpio1) return;
-  // Matches Linux RST_LOW_PERIOD_S (5ms) / RST_HIGH_PERIOD_S (50ms).
+  // Electrical low resets the master. Linux RST_LOW is 5 ms and RST_HIGH is
+  // 50 ms (HX_ZERO_FLASH is off). hx83121a_sense_off's own retry is 20/50.
   wr32(gGpio1, kGpioSwportDrL, (1u << (12 + 16)));
-  IOSleep(6);
+  wr32(gGpio1, kGpioSwportDdrL, (1u << (12 + 16)) | (1u << 12) | (1u << (13 + 16)));
+  IOSleep(lowMs);
   wr32(gGpio1, kGpioSwportDrL, (1u << (12 + 16)) | (1u << 12));
-  IOSleep(55);
+  IOSleep(highMs);
+}
+
+// Stop the firmware and enter safe mode. boot-12 ran hx83121a_sense_off
+// (TCON 0x80020020 only): safe mode 0x0C, reload 0x72c0, eb0 stayed 1.
+// Linux chip detect calls hx83121_sense_off first, which also pulses ADC
+// 0x80020094 0 then 1. That step has not run on top of the matched LP2HS.
+bool hx83121aSenseOff() {
+  uint32_t ctrl = 0xffffffffu;
+  for (unsigned cnt = 0; cnt < 35; ++cnt) {
+    const uint32_t b = ctrl & 0xffu;
+    if (cnt == 0 || (b != 0xA5u && b != 0x00u && b != 0x87u)) {
+      if (!hxRegWrite(0x9000005cu, 0xA5u)) return false;
+    }
+    IOSleep(10);
+    uint32_t st = 0;
+    if (!hxRegRead(0x900000a8u, &st)) return false;
+    if ((st & 0xffu) != 0x05u) break;
+    if (!hxRegRead(0x9000005cu, &ctrl)) return false;
+    if ((ctrl & 0xffu) == 0x87u) break;
+  }
+  for (unsigned cnt = 0; cnt < 6; ++cnt) {
+    if (!hxBusWriteByte(0x31, 0x27)) return false;
+    if (!hxBusWriteByte(0x32, 0x95)) return false;
+    uint32_t st = 0;
+    if (!hxRegRead(0x900000a8u, &st)) return false;
+    printf("fydetab-touch: linux-reinit safe st=%#x try=%u\n", st, cnt);
+    if ((st & 0xffu) == 0x0Cu) {
+      if (!hxRegWrite(0x80020020u, 0)) return false;
+      IODelay(1000);
+      if (!hxRegWrite(0x80020094u, 0)) return false;
+      IODelay(1000);
+      if (!hxRegWrite(0x80020094u, 1u)) return false;
+      printf("fydetab-touch: linux-detect tcon+adc reset\n");
+      return true;
+    }
+    IOSleep(5);
+    himaxPulseReset(20, 50);
+  }
+  return false;
+}
+
+void hxInterfaceOn();
+
+// himax_mcu_power_on_init + hx83121a_sense_on(0): clear the scan setup,
+// drop the firmware-stop bit, pin-reset, then wait for reload 0x000072C0.
+bool hx83121aPowerOnInit() {
+  const bool wr = hxRegWrite(0x100072ecu, 0) &&
+                   hxRegWrite(0x10007f04u, 0) &&
+                   hxRegWrite(0x10007294u, 1u) &&
+                   hxRegWrite(0x100072c0u, 0);
+  hxInterfaceOn();
+  const bool clr = hxRegWrite(0x9000005cu, 0);
+  IOSleep(10);
+  himaxPulseReset(5, 50);
+  uint32_t rel = 0xffffffffu;
+  for (unsigned i = 0; i < 30; ++i) {
+    if (hxRegRead(0x100072c0u, &rel) && rel == 0x000072c0u) break;
+    IOSleep(10);
+  }
+  printf("fydetab-touch: linux-reinit reload=%#x wr=%u clr=%u\n",
+         rel, wr ? 1u : 0u, clr ? 1u : 0u);
+  return wr && clr && rel == 0x000072c0u;
+}
+
+// himax_resume_proc -> _ap_notify_fw_sus(0): 0x10007FD0 = 0 leaves LPWUG.
+bool hxNotifyAwake() {
+  return hxRegWrite(0x10007fd0u, 0x00000000u);
+}
+
+uint32_t hxWaitDisplayOn() {
+  uint32_t eb0 = 0xffffffffu;
+  // Master waits up to 1.0 s for the slave handshake. Poll past that window.
+  for (unsigned i = 0; i < 150; ++i) {
+    if (hxRegRead(0x20017eb0u, &eb0) && (eb0 & 0xffu) == 4u) return eb0;
+    IOSleep(10);
+  }
+  return eb0;
 }
 
 void hxInterfaceOn() {
@@ -781,63 +863,6 @@ void hxInterfaceOn() {
     }
     IODelay(1100);
   }
-}
-
-bool hx83121SenseOff(bool checkEn, uint32_t *outState0) {
-  uint32_t d5c = 0, st = 0;
-  for (unsigned cnt = 0; cnt < 50; ++cnt) {
-    if (cnt == 0 || ((d5c & 0xffu) != 0xa5u && (d5c & 0xffu) != 0x00u && (d5c & 0xffu) != 0x87u)) {
-      (void)hxRegWrite(0x9000005cu, 0x000000a5u);
-    }
-    IOSleep(20);
-    if (!hxRegRead(0x900000a8u, &st)) break;
-    if (cnt == 0 && outState0) *outState0 = st;
-    if ((st & 0xffu) != 0x05u) break;
-    if (!checkEn) break;
-    if (!hxRegRead(0x9000005cu, &d5c)) break;
-    if ((d5c & 0xffu) == 0x87u) break;
-  }
-
-  for (unsigned cnt = 0; cnt < 15; ++cnt) {
-    if (!hxBusWriteByte(0x31, 0x27) || !hxBusWriteByte(0x32, 0x95)) return false;
-    if (hxRegRead(0x900000a8u, &st) && (st & 0xffu) == 0x0cu) {
-      // Reset TCON (0x80020020) and ADC (0x80020094), matching hx83121_sense_off().
-      (void)hxRegWrite(0x80020020u, 0x00000000u);
-      IODelay(1100);
-      (void)hxRegWrite(0x80020094u, 0x00000000u);
-      IODelay(1100);
-      (void)hxRegWrite(0x80020094u, 0x00000001u);
-      return true;
-    }
-    IOSleep(10);
-    himaxPinReset();
-  }
-  return false;
-}
-
-unsigned hx83121PowerOnInit(uint32_t *outReload) {
-  // Matches himax_boot_upgrade() -> fp_reload_disable(0) + himax_mcu_power_on_init() + hx83121a_sense_on(0).
-  (void)hxRegWrite(0x10007f00u, 0x00000000u);  // reload_disable(0): enable flash reload
-  (void)hxRegWrite(0x100072ecu, 0x00000000u);  // hx83121a raw_out_sel = 0
-  (void)hxRegWrite(0x10007f04u, 0x00000000u);  // sorting_mode_en = 0
-  (void)hxRegWrite(0x10007294u, 0x00000001u);  // set_frame_addr = 1
-  (void)hxRegWrite(0x100072c0u, 0x00000000u);  // clear 2nd_flash_reload marker
-  hxInterfaceOn();
-  (void)hxRegWrite(0x9000005cu, 0x00000000u);  // clear ctrl_fw_isr
-  IOSleep(11);
-  himaxPinReset();
-
-  uint32_t rel = 0;
-  unsigned tries = 0;
-  for (; tries < 30; ++tries) {
-    if (hxRegRead(0x100072c0u, &rel) && rel == 0x000072c0u) {
-      ++tries;
-      break;
-    }
-    IOSleep(10);
-  }
-  if (outReload) *outReload = rel;
-  return tries;
 }
 
 void hxReadDiagRegs(uint32_t *state, uint32_t *reload, uint32_t *dbgMsg, uint32_t *ddSt, uint32_t *rstEvt) {
@@ -1021,15 +1046,24 @@ void publishTouch(unsigned count, const int ids[kMaxFingers], const int xs[kMaxF
 }
 
 void touchThread(void *, wait_result_t) {
-  initHardwareClocksAndMux(true, false, false);
+  // Preload TP_RST high before the IOMUX switch. Switching GPIO1_B4 to GPIO while
+  // the data register is low is another reset, after display-on.
   if (!gGpio1) gGpio1 = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kGpio1Base), 0x100));
-  if (!gGpio1 || !gI2c4.ready) return;
+  if (!gGpio1) return;
+  wr32(gGpio1, kGpioSwportDrL,  (1u << (12 + 16)) | (1u << 12));
+  wr32(gGpio1, kGpioSwportDdrL, (1u << (12 + 16)) | (1u << 12) | (1u << (13 + 16)));
+  initHardwareClocksAndMux(true, false, false);
+  if (!gI2c4.ready) return;
 
   // Wait up to 4 s for NativeHidInput (and VOP2/DSI) to settle before initializing TDDI,
   // mirroring FydeOS 99-install-himax-mod.rules waiting for GPU/display bring-up.
   for (unsigned wait = 0; wait < 80 && gTouchSink == nullptr; ++wait) IOSleep(50);
 
-  // Read-only pre-reset snapshot BEFORE touching GPIO1_PB4 (TP_RST) to distinguish UEFI vs TP_RST state.
+  // Keep TP_RST high. Do not pulse it low: UEFI already released the MCU, and a
+  // later falling edge drops the display-on handshake.
+  wr32(gGpio1, kGpioSwportDrL,  (1u << (12 + 16)) | (1u << 12));
+  wr32(gGpio1, kGpioSwportDdrL, (1u << (12 + 16)) | (1u << 12) | (1u << (13 + 16)));
+
   {
     const uint32_t preDr = rd32(gGpio1, kGpioSwportDrL);
     const uint32_t preDdr = rd32(gGpio1, kGpioSwportDdrL);
@@ -1041,38 +1075,34 @@ void touchThread(void *, wait_result_t) {
       uint32_t pec = 0, pf0 = 0, pf4 = 0, pf8 = 0, pfc = 0;
       hxReadDiagRegs(&ps, &pr, &pd, &pdd, &pre);
       hxReadTraceRegs(&pec, &pf0, &pf4, &pf8, &pfc);
-      printf("fydetab-touch: pre-reset ack=1 dr=%#x ddr=%#x ext=%#x st=%#x rel=%#x dbg=%#x dd=%#x rst=%#x ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x\n",
+      printf("fydetab-touch: attach ack=1 dr=%#x ddr=%#x ext=%#x st=%#x rel=%#x dbg=%#x dd=%#x rst=%#x ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x\n",
              preDr, preDdr, preExt, ps, pr, pd, pdd, pre, pec, pf0, pf4, pf8, pfc);
     } else {
-      printf("fydetab-touch: pre-reset ack=0 dr=%#x ddr=%#x ext=%#x\n", preDr, preDdr, preExt);
+      printf("fydetab-touch: attach ack=0 dr=%#x ddr=%#x ext=%#x\n", preDr, preDdr, preExt);
+      printf("fydetab-touch: Himax @ I2C4 0x48 did not ACK (CLK=%uMHz CLKDIV=%#x EXT=%#x)\n",
+             gI2c4.srcClkHz / 1000000u, rd32(gI2c4.base, kClkDiv), rd32(gGpio1, kGpioExtPort));
+      return;
     }
   }
 
-  // Ensure GPIO1_PB4 (pin 12, RST) is output and GPIO1_PB5 (pin 13, IRQ) is input.
-  wr32(gGpio1, kGpioSwportDrL,  (1u << (12 + 16)) | (1u << 12));
-  wr32(gGpio1, kGpioSwportDdrL, (1u << (12 + 16)) | (1u << 12) | (1u << (13 + 16)));
-  IOSleep(10);
-
-  // Full Linux hx83121_chip_detect() + himax_boot_upgrade() initialization sequence.
-  himaxPinReset();
-  uint8_t wakeByte = 0;
-  if (!hxBusRead(0x13, &wakeByte, 1, true)) {
-    printf("fydetab-touch: Himax @ I2C4 0x48 did not ACK (CLK=%uMHz CLKDIV=%#x EXT=%#x)\n",
-           gI2c4.srcClkHz / 1000000u, rd32(gI2c4.base, kClkDiv), rd32(gGpio1, kGpioExtPort));
-    return;
+  hxInterfaceOn();
+  (void)hxNotifyAwake();
+  uint32_t eb0 = hxWaitDisplayOn();
+  printf("fydetab-touch: display-on eb0=%#x %s\n", eb0, (eb0 & 0xffu) == 4u ? "ok" : "STUCK");
+  if ((eb0 & 0xffu) != 4u) {
+    // Video is already scanning and LP2HS matches FydeOS. Pin-only reset left
+    // eb0 at 1 (boot-11). Run the Linux post-display sequence once.
+    printf("fydetab-touch: linux-reinit sense-off + power-on-init\n");
+    const bool off = hx83121aSenseOff();
+    printf("fydetab-touch: linux-reinit sense-off %s\n", off ? "ok" : "FAIL");
+    if (off) (void)hx83121aPowerOnInit();
+    hxInterfaceOn();
+    (void)hxNotifyAwake();
+    eb0 = hxWaitDisplayOn();
+    printf("fydetab-touch: linux-reinit eb0=%#x %s\n", eb0, (eb0 & 0xffu) == 4u ? "ok" : "STUCK");
   }
 
-  uint32_t state0 = 0xffffffffu;
-  const bool safeOk = hx83121SenseOff(true, &state0);
-  uint32_t icid = 0xffffffffu;
-  (void)hxRegRead(0x900000d0u, &icid);
-  printf("fydetab-touch: detect icid=%#x state0=%#x safe=%u clk=%uMHz clkdiv=%#x\n",
-         icid, state0, safeOk ? 1u : 0u, gI2c4.srcClkHz / 1000000u, rd32(gI2c4.base, kClkDiv));
-
-  uint32_t reload = 0xffffffffu;
-  const unsigned reloadTries = hx83121PowerOnInit(&reload);
-
-  uint32_t state = 0, dbgMsg = 0, ddSt = 0, rstEvt = 0;
+  uint32_t state = 0, reload = 0xffffffffu, dbgMsg = 0, ddSt = 0, rstEvt = 0;
   uint32_t casc = 0, cpReg = 0, f4Reg = 0, f8Reg = 0, fcReg = 0;
   uint32_t fwVer = 0xffffffffu, cfgVer = 0xffffffffu, cidVer = 0xffffffffu;
   uint32_t rxtx = 0xffffffffu, maxpt = 0xffffffffu, xyres = 0xffffffffu;
@@ -1084,8 +1114,8 @@ void touchThread(void *, wait_result_t) {
   (void)hxRegRead(0x100070f4u, &rxtx);
   (void)hxRegRead(0x100070f8u, &maxpt);
   (void)hxRegRead(0x100070fcu, &xyres);
-  printf("fydetab-touch: ready st=%#x rel=%#x(%u) fw=%#x cfg=%#x cid=%#x dbg=%#x dd=%#x rst=%#x info=%#x/%#x/%#x irq=%u\n",
-         state, reload, reloadTries, fwVer, cfgVer, cidVer, dbgMsg, ddSt, rstEvt,
+  printf("fydetab-touch: ready st=%#x rel=%#x fw=%#x cfg=%#x cid=%#x dbg=%#x dd=%#x rst=%#x info=%#x/%#x/%#x irq=%u\n",
+         state, reload, fwVer, cfgVer, cidVer, dbgMsg, ddSt, rstEvt,
          rxtx, maxpt, xyres, (rd32(gGpio1, kGpioExtPort) >> 13) & 1u);
   printf("fydetab-touch: trace0 ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x\n",
          casc, cpReg, f4Reg, f8Reg, fcReg);
@@ -1097,17 +1127,14 @@ void touchThread(void *, wait_result_t) {
   unsigned traceIdx = 0;
 
   uint8_t buf[128] = {};
-  bool hwResetActivate = true;  // matches Linux HX_HW_RESET_ACTIVATE: drain 128B & drop 1st IRQ after reset
   unsigned active = 0;
   unsigned logged = 0;
   unsigned liftLogged = 0;
   unsigned badLogged = 0;
   unsigned excpCount = 0;
-  unsigned excpResets = 0;
   unsigned irqSeen = 0;
   unsigned loops = 0;
   uint64_t lastTouchUs = 0;
-  uint64_t lastResetUs = 0;
   int strokeX0 = 0, strokeY0 = 0, strokeX1 = 0, strokeY1 = 0;
   bool diagPrinted = false;
 
@@ -1156,16 +1183,8 @@ void touchThread(void *, wait_result_t) {
     }
     ++irqSeen;
     memset(buf, 0, sizeof(buf));
-    const unsigned readLen = hwResetActivate ? 128u : 68u;
-    if (!himaxReadStack(buf, readLen)) {
+    if (!himaxReadStack(buf, 68)) {
       IOSleep(2);
-      continue;
-    }
-    if (hwResetActivate) {
-      hwResetActivate = false;
-      printf("fydetab-touch: post-reset irq#%u (+%llums) drained 128B: [0..3]=%02x %02x %02x %02x [52..55]=%02x %02x %02x %02x\n",
-             irqSeen, static_cast<unsigned long long>((nowUs() - readyUs) / 1000ull),
-             buf[0], buf[1], buf[2], buf[3], buf[52], buf[53], buf[54], buf[55]);
       continue;
     }
     if (isHimaxException(buf, 56)) {
@@ -1186,15 +1205,8 @@ void touchThread(void *, wait_result_t) {
         int z[kMaxFingers] = {};
         publishTouch(0, z, z, z);
       }
-      // Match Linux himax_mcu_excp_ic_reset(): pin reset only (not sense_off + power_on_init).
-      if (excpResets < 3 && (lastResetUs == 0 || (now - lastResetUs) >= 2000000ull)) {
-        ++excpResets;
-        lastResetUs = now;
-        himaxPinReset();
-        hwResetActivate = true;
-      } else {
-        IOSleep(20);
-      }
+      // A TP_RST pulse here reboots the MCU after display-on and restalls slot 0x0a.
+      IOSleep(20);
       continue;
     }
     unsigned pktLen = 0;

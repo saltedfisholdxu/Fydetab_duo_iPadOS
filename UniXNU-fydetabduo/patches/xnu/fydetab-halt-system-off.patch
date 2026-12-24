@@ -1,0 +1,110 @@
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -350,11 +350,62 @@
+  * SecureDT accessors are used: this can run in the panic path, where IOKit
+  * registry locks may be held and nothing may be allocated.
+  *
+- * Halt is turned into a reset on purpose. PSCI SYSTEM_OFF powers the board
+- * down and it has no remote power-on, so a "halt" has to leave it recoverable.
++ * Slide-to-power-off is kPEHaltCPU. Live FydeOS 6.12.54 on Fydetab Duo leaves
++ * RK806 SLEEP_CONFIG0 (0x62) at 0x88 (PWRCTRL1_FUN=0, GPIO0_A2 stays PMIC_SLEEP1)
++ * and powers off directly over SPI2 via RK806_SYS_CFG3 (0x72) |= BIT(0) (DEV_OFF).
++ * Try that first (logging & synchronously flushing FYDELOG2 before cutting power),
++ * then fall back to PSCI SYSTEM_OFF (0x84000008). Restart stays SYSTEM_RESET.
+  */
++extern "C" void fydetab_klog_flush_now(void) __attribute__((weak_import));
++extern "C" int rk3588_rk806_read(uint8_t reg, uint8_t *value) __attribute__((weak_import));
++extern "C" int rk3588_rk806_write(uint8_t reg, uint8_t value) __attribute__((weak_import));
++
++extern "C" void
++fydetab_rk806_dev_off(void)
++{
++	IOLog("fydetab: shutdown -> rk806 dev_off\n");
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++	if (!&rk3588_rk806_read || !&rk3588_rk806_write) {
++		IOLog("fydetab: rk806 spi2 hooks absent\n");
++		if (&fydetab_klog_flush_now) {
++			fydetab_klog_flush_now();
++		}
++		return;
++	}
++	uint8_t r5a = 0, r5b = 0, r62 = 0, r72 = 0, r76 = 0;
++	const int rc5a = rk3588_rk806_read(0x5a, &r5a);
++	const int rc5b = rk3588_rk806_read(0x5b, &r5b);
++	const int rc62 = rk3588_rk806_read(0x62, &r62);
++	const int rc72 = rk3588_rk806_read(0x72, &r72);
++	const int rc76 = rk3588_rk806_read(0x76, &r76);
++	IOLog("fydetab: rk806 pre 5a=%#x(%d) 5b=%#x(%d) 62=%#x(%d) 72=%#x(%d) 76=%#x(%d)\n",
++	    r5a, rc5a, r5b, rc5b, r62, rc62, r72, rc72, r76, rc76);
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++	if (rc72 == 0 && (r5a == 0x80 || r5b == 0x62)) {
++		const uint8_t target = (uint8_t)(r72 | 0x01u);
++		const int wr = rk3588_rk806_write(0x72, target);
++		IOLog("fydetab: rk806 write 0x72=%#x rc=%d\n", target, wr);
++		if (&fydetab_klog_flush_now) {
++			fydetab_klog_flush_now();
++		}
++		for (int i = 0; i < 100; ++i) {
++			IODelay(1000);
++		}
++		uint8_t post72 = 0;
++		const int prc = rk3588_rk806_read(0x72, &post72);
++		IOLog("fydetab: rk806 dev_off still alive after 100ms, 72=%#x(%d)\n", post72, prc);
++		if (&fydetab_klog_flush_now) {
++			fydetab_klog_flush_now();
++		}
++	}
++}
++
+ static int
+-pe_psci_system_reset(void)
++pe_psci_call(uint64_t function)
+ {
+ 	DTEntry entry;
+ 	char const *method = NULL;
+@@ -367,7 +418,16 @@
+ 		hvc = true;
+ 	}
+ 
+-	register uint64_t x0 __asm__ ("x0") = 0x84000009ULL; /* SYSTEM_RESET, SMC64/HVC64 */
++	if (function == 0x84000008ULL) {
++		fydetab_rk806_dev_off();
++	}
++
++	IOLog("fydetab: psci call %#llx (%s)\n", (unsigned long long)function, hvc ? "hvc" : "smc");
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++
++	register uint64_t x0 __asm__ ("x0") = function;
+ 	register uint64_t x1 __asm__ ("x1") = 0;
+ 	register uint64_t x2 __asm__ ("x2") = 0;
+ 	register uint64_t x3 __asm__ ("x3") = 0;
+@@ -376,6 +436,10 @@
+ 	} else {
+ 		__asm__ volatile ("smc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x3) : "memory");
+ 	}
++	IOLog("fydetab: psci %#llx returned %#llx\n", (unsigned long long)function, (unsigned long long)x0);
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
+ 	for (;;) {
+ 		__asm__ volatile ("wfe");
+ 	}
+@@ -411,8 +475,10 @@
+ 		return (*PE_halt_restart)(type);
+ 	} else {
+ #if defined(__arm64__)
+-		if (type == kPEHaltCPU || type == kPERestartCPU || type == kPEPanicRestartCPU) {
+-			(void)pe_psci_system_reset();
++		if (type == kPEHaltCPU) {
++			(void)pe_psci_call(0x84000008ULL); /* SYSTEM_OFF */
++		} else if (type == kPERestartCPU || type == kPEPanicRestartCPU) {
++			(void)pe_psci_call(0x84000009ULL); /* SYSTEM_RESET */
+ 		}
+ #endif
+ 		return -1;

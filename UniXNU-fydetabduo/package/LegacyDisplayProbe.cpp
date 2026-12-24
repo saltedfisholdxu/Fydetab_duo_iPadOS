@@ -793,6 +793,9 @@ extern "C" void fydetab_usb_start(void);
 extern "C" void fydetab_power_start(void) __attribute__((weak_import));
 // package/Mali: the Mali-G610 bring-up (mali=<milestone>); returns at once without that argument.
 extern "C" void mali_start(void);
+// UniXNU-rk3588-common: Cortex-A76 / A55 / GPU governors (rk3588-dvfs=6).
+extern "C" void rk3588_dvfs_start(void);
+extern "C" void fydetab_wifi_start(void);
 void native_legacy_display_late_probe(void);
 extern void native_keystore_probe(void);
 static void legacy_late_probe_body(void);
@@ -806,6 +809,8 @@ static void legacy_late_probe_body(void) {
     fydetab_usb_start();
     if(&fydetab_power_start)fydetab_power_start();
     mali_start();
+    rk3588_dvfs_start();
+    fydetab_wifi_start();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");

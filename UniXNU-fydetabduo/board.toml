@@ -44,6 +44,8 @@ archives = [
   "build-fydetabduo-usb.py",
   "build-fydetabduo-power.py",
   "build-fydetabduo-display.py",
+  "build-rk3588-dvfs.py kits/fydetabduo/Rk3588DvfsBoard.cpp",
+  "build-fydetabduo-drivers.py FydetabWifi",
 ]
 
 [payload]
@@ -113,6 +115,7 @@ kernel_args = [
   "mali-div=0",
   "mali-npll=800",
   "mali-epri=50",
+  "rk3588-dvfs=6",
 ]
 
 [payload.adt]

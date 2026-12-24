@@ -14,6 +14,7 @@ COMPONENTS = {
     'Rk3588Sdmmc': (('kits/fydetabduo/Rk3588Sdmmc/NativeSdmmc.cpp',), 'rk3588-sdmmc', ('build/storage-abi/include',), True),
     'FydetabUsb': (('kits/fydetabduo/FydetabUsb/NativeUsb.cpp',), 'fydetab-usb', ('build/fydetab-usb',), 'object'),
     'FydetabPower': (('kits/fydetabduo/FydetabPower/FydetabPower.cpp',), 'fydetab-power', ('build/fydetab-power',), 'object'),
+    'FydetabWifi': (('kits/fydetabduo/FydetabWifi/FydetabWifi.cpp',), 'fydetab-wifi', (), False),
     'Mali': (('kits/fydetabduo/Mali/Mali.cpp',), 'mali', (), False),
     'NativeLegacyDisplay': (('kits/fydetabduo/FydetabDisplay/NativeLegacyDisplay.cpp',), 'native-legacy-display',
                             ('build/native-legacy-display', 'drivers/GopFramebuffer'), 'object'),

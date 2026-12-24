@@ -19,15 +19,16 @@ This file gives coding agents and LLMs exact guardrails, hardware facts, build s
 - **RAM Map (UEFI v4 verified)**:
   - Lower bank: 2657 MiB free at `0x40000000..0xE6189000` (32-bit DMA bounce pool for OHCI at `0x62000000`, mapped via `ml_io_map_wcomb`).
   - Upper bank: 4096 MiB contiguous free at `0x100000000..0x200000000` (XNU owns `0xF8000000` = 3.875 GiB).
-- **Display**: 12.35" CSOT `PNC357DB1-4` 1600×2560 portrait MIPI DSI0 4-lane D-PHY with 1/3 VESA DSC (`H: 1600 1660 1680 1700`, `V: 2560 2672 2676 2694`, `OscFreq = 275000 kHz`, `DsiLaneRate = 676000`), linear BGRX8888 GOP (`PcdDisplayRotationDefault = 0`), backlight `PWM14_M1` @ 40 kHz (`0xFEBF0020`, `GPIO4_B2` func `0xB`).
+- **Display & In-Cell Touchscreen**: 12.35" CSOT `PNC357DB1-4` 1600×2560 portrait MIPI DSI0 4-lane D-PHY with 1/3 VESA DSC (`H: 1600 1660 1680 1700`, `V: 2560 2672 2676 2694`, exact integer `V0PLL = 1100 MHz / 4 = 275.000 MHz` via `Vop2Dxe.c` override to avoid upstream `CruLib` signed-`k` `-0.5` bug, `DsiLaneRate = 676000`, `LP2HS = 0x8dd26`), linear BGRX8888 GOP (`PcdDisplayRotationDefault = 0`), backlight `PWM14_M1` @ 40 kHz (`0xFEBF0020`, `GPIO4_B2` func `0xB`). Himax `HX83121A` dual-chip TDDI on `I2C4` @ `0x48` (`TP_RST = GPIO1_PB4` released post-`VIDEO_MODE`, `TP_INT = GPIO1_PB5` active-low) -> `FydetabPower` + `NativeHidInput` 10-finger `IOHIDDevice` with edge-tip gesture injection (see `docs/TOUCHSCREEN_BRINGUP.md`).
 - **Storage**: Removable microSD slot `mmc@fe2c0000` (Synopsys DW-MSHC v2.70a, 4-bit polled PIO in `Rk3588Sdmmc`, verified 4.33 GiB / 0 errors).
 - **Folio Keyboard & Touchpad**: Magnetic pogo port powered by `POGO_EN_SOC` (`GPIO0_D0` @ `0xFD8A0000`) -> `USB20_HOST1` OHCI (`0xFC8C0000`, after halting/clearing EHCI `0xFC880000` `CONFIGFLAG=0`) -> `GL852G` (`05e3:0610`) Hub -> Low-Speed `1c4f:007c` (If0 Boot Keyboard, If1 Touchpad Report ID 3). Must use staggered 8 ms periodic schedule (1 ms triggers Hub EOF2 babble `st=0x301`).
-- **Unported Peripherals (captured in `docs/hw-live-dump/fydetab-hw-dump.txt`)**:
-  - Touchscreen: Himax `hxcommon` on `I2C4` @ `0x48`
-  - Audio Codec: Everest `ES8323` on `I2C7` @ `0x11` (compatible with `ES8388`)
-  - Battery Fuel Gauge: `sbs-battery` on `I2C5` @ `0x0b`
-  - RTC: `hym8563` on `I2C6` @ `0x51`
-  - Wi-Fi/BT: `AP6275P` (`BCM43752A2`, PCIe)
+- **Power, Clocks & Remaining Peripherals (captured in `docs/hw-live-dump/fydetab-hw-dump.txt` and `docs/hw-index/devices.md`)**:
+  - Battery Fuel Gauge & Charger: `sbs-battery` on `I2C5` @ `0x0b` + `SC8886` status on `I2C6` @ `0x6b` (working)
+  - RTC: `hym8563` on `I2C6` @ `0x51` (working)
+  - CPU/GPU DVFS: `rk3588-dvfs=6` governing A55 (`RK806 DCDC2`), dual A76 (`RK8602`/`RK8603` @ `I2C0 0x42/0x43`), and Mali-G610 (`RK806 DCDC1`) (working)
+  - Wi-Fi/BT: `AP6275P` (`BCM43752A2`, PCIe `pcie2x1l2` segment 4; Gen1 x1 `L0` link + `14e4:449d` / `chipid 0x1042aae8` verified by `FydetabWifi`; firmware load pending)
+  - Audio Codec: Everest `ES8323` on `I2C7` @ `0x11` (compatible with `ES8388`; planned)
+- **Peripheral index**: Before writing a driver, read `docs/hw-index/README.md`. Bus addresses and GPIOs in `docs/hw-index/devices.md` override guesses from the SoC default pinctrl. UART2 on this board is M0, not the `rk3588s.dtsi` M1 default. The Linux-for-Fydetab `g18p0/mali_csffw.bin` is not the firmware pinned by `Ken-u/Mali`.
 
 ## Quick Build & Verification Workflow for Agents
 
@@ -43,5 +44,8 @@ This file gives coding agents and LLMs exact guardrails, hardware facts, build s
 ## Next Engineering Milestones
 
 1. **Stage 3A & 3B Verified on Real Hardware (`boot-7`)**: UEFI -> UniXNU -> iPadOS 17.7.11 Home Screen, 60 Hz VOP2 direct scanout, `NativeMaliMetal.addon` (PanVK + 8 MiB stack-isolated `metal2vulkan` fat-LTO bridge), Settings -> About -> iPadOS Version, folio keyboard/touchpad/Home key, SBS battery (`I2C5 0x0b`), HYM8563 RTC (`I2C6 0x51`), and 512 MiB `FYDELOG2` persistent SD ring logger are all working on hardware.
-2. **Stage 3C P0 — Himax `HX83121A` Dual-Chip Cascade Touchscreen (`I2C4 0x48`)**: Extract read-only timing/register init from FydeOS `panel-simple-dsi-fyde` + `himax_tp.ko` to resolve Master-Slave cascade handshake stall at TCON slot `0x0a` (`0x0dc6e` -> 1.0s WDT `excp 0xec`, `0x20017eb0=1` vs `4`); see `docs/PITFALLS_AND_SOLUTIONS.md` Section 2.
-3. **Stage 3C P1 — Polish & Remaining Peripherals**: Drop `mali-plugin-stacks=Preferences` debug overhead + add Cortex-A76 DVFS (`RK8602`/`RK8603` at `I2C0 0x42/0x43`) for faster cold shader compiles, port ES8323 audio (`I2C7 0x11`) and AP6275P PCIe Wi-Fi/BT, and consider eMMC migration only after full raw backup.
+2. **Stage 3C P0 — Himax `HX83121A` Touchscreen Verified on Real Hardware (`boot-15`)**: Fixed upstream `edk2-rk3588` `CruLib` signed-`k` (`0x8000 = -0.5` -> `273 MHz`) pixel-clock drift via pure-integer `V0PLL = 1100.000 MHz / 4 = 275.000 MHz` (`Vop2Dxe.c` override, keeping `AUPLL` untouched and `MODE_CON00=0x155`) combined with `LP2HS=0x8dd26` and post-`VIDEO_MODE` `TP_RST` release. `boot-15` confirmed `display-on eb0=0x4 ok`, cycling TCON slots (`dbg224=0x12`), live touch down/lift tracking, and 309 dispatched HID digitizer events. See `docs/TOUCHSCREEN_BRINGUP.md`.
+3. **Stage 3C Open Items**:
+   - **Slide-to-power-off (`RB_HALT`)**: `boot-15` flushed `fydetab: halt watchdog armed (8s)` and `vfs_unmountall(nonsystem) end`, then backlight/power stayed on past 30 s — investigate `vfs_unmountall(FALSE)` / `PE_halt_restart` hook path before cutting power via `RK806_SYS_CFG3 (0x72) |= BIT(0)` (`DEV_OFF`).
+   - **Early-boot touch latency**: Investigate `I2C4` 400 kHz Fast Mode, `touchThread` scheduling priority, and early-boot DVFS tuning under cold startup load.
+   - **Remaining peripherals**: `rk3588-dvfs=6` (A55 + dual A76 + GPU) is active and `FydetabWifi` verified the AP6275P PCIe Gen1 x1 link (`14e4:449d`, `chipid 0x1042aae8`). Next ports are AP6275P Wi-Fi firmware/NIC bring-up and ES8323 audio (`I2C7 0x11`). eMMC migration only after a full raw backup.

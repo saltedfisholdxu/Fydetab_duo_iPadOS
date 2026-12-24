@@ -312,6 +312,7 @@ class NativeSdmmc : public IOService {
   bool start(IOService *provider) override;
   void stop(IOService *provider) override;
   void free() override;
+  void flushKlogNow(bool shuttingDown);
 
   IOReturn readBlocks(uint64_t lba, uint32_t count, void *out) {
     if (!gate) return kIOReturnNotReady;
@@ -326,9 +327,18 @@ class NativeSdmmc : public IOService {
     return (result == sdmmc::kErrCmdTimeout || result == sdmmc::kErrDataTimeout) ? kIOReturnTimeout : kIOReturnIOError;
   }
 
-  IOReturn writeBlocks(uint64_t lba, uint32_t count, const void *in) {
+  IOReturn writeBlocks(uint64_t lba, uint32_t count, const void *in, bool tryLockOnly = false) {
     if (!gate) return kIOReturnNotReady;
-    IOLockLock(gate);
+    if (tryLockOnly) {
+      bool locked = false;
+      for (unsigned i = 0; i < 200; ++i) {
+        if (IOLockTryLock(gate)) { locked = true; break; }
+        IODelay(1000);
+      }
+      if (!locked) return kIOReturnBusy;
+    } else {
+      IOLockLock(gate);
+    }
     const int result = host.writeBlocks(lba, count, in);
     native_emmc_write_calls = native_emmc_write_calls + 1;
     native_emmc_write_blocks = host.stats.writeBlocks;
@@ -339,9 +349,18 @@ class NativeSdmmc : public IOService {
     return (result == sdmmc::kErrCmdTimeout || result == sdmmc::kErrDataTimeout) ? kIOReturnTimeout : kIOReturnIOError;
   }
 
-  IOReturn flush() {
+  IOReturn flush(bool tryLockOnly = false) {
     if (!gate) return kIOReturnNotReady;
-    IOLockLock(gate);
+    if (tryLockOnly) {
+      bool locked = false;
+      for (unsigned i = 0; i < 200; ++i) {
+        if (IOLockTryLock(gate)) { locked = true; break; }
+        IODelay(1000);
+      }
+      if (!locked) return kIOReturnBusy;
+    } else {
+      IOLockLock(gate);
+    }
     const int result = host.flushCache();
     native_emmc_flush_calls = native_emmc_flush_calls + 1;
     IOLockUnlock(gate);
@@ -1330,6 +1349,69 @@ void encodeLogSlotHdr(uint8_t (&blk)[sdmmc::kBlockBytes], uint32_t bootSeq, uint
 
 }  // namespace
 
+static NativeSdmmc *volatile gKlogController = nullptr;
+static volatile int gKlogInFlush = 0;
+static uint64_t gKlogSlotLba = 0;
+static uint64_t gKlogMaxPayload = 0;
+static uint64_t gKlogFlushed = 0;
+static uint32_t gKlogRingSize = 0;
+static uint32_t gKlogBootSeq = 0;
+static uint8_t *gKlogScratch = nullptr;
+
+void NativeSdmmc::flushKlogNow(bool shuttingDown) {
+  if (!gKlogScratch || !gKlogRingSize || !gKlogSlotLba) return;
+  if (shuttingDown) {
+    for (unsigned wait = 0; wait < 200; ++wait) {
+      if (__atomic_exchange_n(&gKlogInFlush, 1, __ATOMIC_ACQ_REL) == 0) goto acquired;
+      IODelay(1000);
+    }
+    return;
+  }
+  if (__atomic_exchange_n(&gKlogInFlush, 1, __ATOMIC_ACQ_REL) != 0) return;
+
+acquired:
+  uint64_t head = __atomic_load_n(&fydetab_klog_head, __ATOMIC_ACQUIRE);
+  if (head > gKlogMaxPayload) head = gKlogMaxPayload;
+  if (head > gKlogFlushed) {
+    // Write starting at the sector boundary of `gKlogFlushed` so partial last sectors stay cleanly contiguous.
+    uint64_t startByte = gKlogFlushed & ~static_cast<uint64_t>(sdmmc::kBlockBytes - 1u);
+    const uint64_t oldestAvail = (head > gKlogRingSize) ? (head - gKlogRingSize) : 0;
+    if (startByte < oldestAvail) {
+      startByte = (oldestAvail + sdmmc::kBlockBytes - 1u) & ~static_cast<uint64_t>(sdmmc::kBlockBytes - 1u);
+    }
+    bool writeOk = true;
+    for (uint64_t pos = startByte; pos < head && writeOk; pos += kLogFlushChunk) {
+      const uint64_t rawBytes = (head - pos > kLogFlushChunk) ? kLogFlushChunk : (head - pos);
+      const uint32_t sectors = static_cast<uint32_t>((rawBytes + sdmmc::kBlockBytes - 1u) / sdmmc::kBlockBytes);
+      const uint32_t paddedBytes = sectors * sdmmc::kBlockBytes;
+      for (uint64_t i = 0; i < rawBytes; ++i) {
+        gKlogScratch[i] = static_cast<uint8_t>(fydetab_klog_buf[(pos + i) & (gKlogRingSize - 1u)]);
+      }
+      if (paddedBytes > rawBytes) bzero(gKlogScratch + rawBytes, paddedBytes - rawBytes);
+      if (writeBlocks(gKlogSlotLba + 1u + (pos / sdmmc::kBlockBytes), sectors, gKlogScratch, shuttingDown) !=
+          kIOReturnSuccess) {
+        writeOk = false;
+      }
+    }
+    if (writeOk) {
+      gKlogFlushed = head;
+      alignas(8) uint8_t hdrBlk[sdmmc::kBlockBytes];
+      clock_sec_t calSec = 0;
+      clock_usec_t calUsec = 0;
+      clock_get_calendar_microtime(&calSec, &calUsec);
+      encodeLogSlotHdr(hdrBlk, gKlogBootSeq, gKlogFlushed, nowUs() / 1000000ull, static_cast<uint64_t>(calSec));
+      (void)writeBlocks(gKlogSlotLba, 1, hdrBlk, shuttingDown);
+      (void)flush(shuttingDown);
+    }
+  }
+  __atomic_store_n(&gKlogInFlush, 0, __ATOMIC_RELEASE);
+}
+
+extern "C" void fydetab_klog_flush_now(void) {
+  NativeSdmmc *controller = gKlogController;
+  if (controller) controller->flushKlogNow(true);
+}
+
 void NativeSdmmc::runKlogFlusher() {
   if (!&fydetab_klog_buf || !&fydetab_klog_head || !&fydetab_klog_size) return;
   const uint32_t ringSize = fydetab_klog_size;
@@ -1367,39 +1449,17 @@ void NativeSdmmc::runKlogFlusher() {
 
   uint8_t *scratch = static_cast<uint8_t *>(IOMallocData(kLogFlushChunk));
   if (!scratch) return;
-  uint64_t flushed = 0;
+  gKlogSlotLba = slotLba;
+  gKlogMaxPayload = maxPayload;
+  gKlogFlushed = 0;
+  gKlogRingSize = ringSize;
+  gKlogBootSeq = super.bootSeq;
+  gKlogScratch = scratch;
+  __asm__ volatile("dmb ish" ::: "memory");
+  gKlogController = this;
 
   for (;;) {
-    uint64_t head = __atomic_load_n(&fydetab_klog_head, __ATOMIC_ACQUIRE);
-    if (head > maxPayload) head = maxPayload;
-    if (head > flushed) {
-      // Write starting at the sector boundary of `flushed` so partial last sectors stay cleanly contiguous.
-      uint64_t startByte = flushed & ~static_cast<uint64_t>(sdmmc::kBlockBytes - 1u);
-      const uint64_t oldestAvail = (head > ringSize) ? (head - ringSize) : 0;
-      if (startByte < oldestAvail) startByte = (oldestAvail + sdmmc::kBlockBytes - 1u) & ~static_cast<uint64_t>(sdmmc::kBlockBytes - 1u);
-      bool writeOk = true;
-      for (uint64_t pos = startByte; pos < head && writeOk; pos += kLogFlushChunk) {
-        const uint64_t rawBytes = (head - pos > kLogFlushChunk) ? kLogFlushChunk : (head - pos);
-        const uint32_t sectors = static_cast<uint32_t>((rawBytes + sdmmc::kBlockBytes - 1u) / sdmmc::kBlockBytes);
-        const uint32_t paddedBytes = sectors * sdmmc::kBlockBytes;
-        for (uint64_t i = 0; i < rawBytes; ++i) {
-          scratch[i] = static_cast<uint8_t>(fydetab_klog_buf[(pos + i) & (ringSize - 1u)]);
-        }
-        if (paddedBytes > rawBytes) bzero(scratch + rawBytes, paddedBytes - rawBytes);
-        if (writeBlocks(slotLba + 1u + (pos / sdmmc::kBlockBytes), sectors, scratch) != kIOReturnSuccess) {
-          writeOk = false;
-        }
-      }
-      if (writeOk) {
-        flushed = head;
-        clock_sec_t calSec = 0;
-        clock_usec_t calUsec = 0;
-        clock_get_calendar_microtime(&calSec, &calUsec);
-        encodeLogSlotHdr(blk, super.bootSeq, flushed, nowUs() / 1000000ull, static_cast<uint64_t>(calSec));
-        (void)writeBlocks(slotLba, 1, blk);
-        (void)flush();
-      }
-    }
+    flushKlogNow(false);
     IOSleep(2000);
   }
 }

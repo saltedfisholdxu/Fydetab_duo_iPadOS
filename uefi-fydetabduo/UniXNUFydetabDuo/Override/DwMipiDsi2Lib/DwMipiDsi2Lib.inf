@@ -41,6 +41,7 @@
   BaseMemoryLib
   MemoryAllocationLib
   RockchipDisplayLib
+  GpioLib
 
 [Packages]
   MdePkg/MdePkg.dec

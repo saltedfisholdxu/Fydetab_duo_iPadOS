@@ -13,8 +13,8 @@ PLAN.md
 **/.env
 UniXNU-fydetabduo/local.toml
 uefi-fydetabduo/upstream
-uefi-fydetabduo/build/
-uefi-fydetabduo/out/
+uefi-fydetabduo/build
+uefi-fydetabduo/out
 
 # Generated firmware / GPU binary includes and upstream Mali checkout (cloned via README)
 UniXNU-fydetabduo/package/Mali/

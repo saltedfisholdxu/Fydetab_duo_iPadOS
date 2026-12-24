@@ -14,3 +14,8 @@ evb10-userland-mounts.patch
 evb10-vc-mirror.patch
 # Honor Apple's built-in cs_integrity_skip=1 inside cs_native4k_prepare() to skip 2.7 GiB boot pre-hash
 fydetab-cs-integrity-skip.patch
+# Slide-to-power-off: PSCI SYSTEM_OFF. Restart stays SYSTEM_RESET.
+fydetab-halt-system-off.patch
+# RB_HALT: arm an 8s PSCI SYSTEM_OFF before proc_shutdown. boot-12 died in
+# "Killing all processes", so a watchdog placed at vfs_unmountall never ran.
+fydetab-halt-watchdog.patch

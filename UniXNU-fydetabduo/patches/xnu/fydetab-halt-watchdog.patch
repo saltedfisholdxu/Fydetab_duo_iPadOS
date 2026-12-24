@@ -1,0 +1,102 @@
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -65,6 +65,7 @@
+ #include <mach/task.h>                  /* for task_suspend() */
+ #include <sys/sysproto.h>               /* abused for sync() */
+ #include <kern/clock.h>                 /* for delay_for_interval() */
++#include <kern/thread.h>
+ #include <libkern/OSAtomic.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOMessage.h>
+@@ -173,6 +174,44 @@
+ extern int vm_swapfile_gc_thread_running;
+ extern uint32_t cl_sparse_push_error;
+ 
++#if defined(__arm64__)
++extern void fydetab_klog_flush_now(void) __attribute__((weak_import));
++extern void fydetab_rk806_dev_off(void) __attribute__((weak_import));
++
++/*
++ * Slide-to-power-off is RB_HALT. Earlier logs truncated in runKlogFlusher()'s
++ * 2s IOSleep window, hiding everything after unmount/Killing. Flush FYDELOG2
++ * synchronously at shutdown checkpoints and inside this existing 8s watchdog,
++ * which tries RK806 DEV_OFF over SPI2 before PSCI SYSTEM_OFF.
++ */
++static void
++fydetab_halt_watchdog(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
++	delay_for_interval(8, 1000000000u); /* NSEC_PER_SEC as uint32 */
++	printf("fydetab: halt watchdog fired (8s)\n");
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++	if (&fydetab_rk806_dev_off) {
++		fydetab_rk806_dev_off();
++	}
++	register uint64_t x0 __asm__ ("x0") = 0x84000008ULL; /* SYSTEM_OFF */
++	register uint64_t x1 __asm__ ("x1") = 0;
++	register uint64_t x2 __asm__ ("x2") = 0;
++	register uint64_t x3 __asm__ ("x3") = 0;
++	__asm__ volatile ("smc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x3) : "memory");
++	printf("fydetab: halt stalled, PSCI SYSTEM_OFF returned %#llx\n", (unsigned long long)x0);
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++	for (;;) {
++		__asm__ volatile ("wfe");
++	}
++}
++#endif
++
+ int
+ reboot_kernel(int howto, char *message)
+ {
+@@ -190,6 +229,22 @@
+ 		return EBUSY;
+ 	}
+ 
++#if defined(__arm64__)
++	if (howto & RB_HALT) {
++		thread_t watchdog = THREAD_NULL;
++
++		printf("fydetab: halt watchdog armed (8s)\n");
++		if (kernel_thread_start(fydetab_halt_watchdog, NULL, &watchdog) == KERN_SUCCESS) {
++			thread_deallocate(watchdog);
++		} else {
++			printf("fydetab: halt watchdog failed to start\n");
++		}
++		if (&fydetab_klog_flush_now) {
++			fydetab_klog_flush_now();
++		}
++	}
++#endif
++
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+ 	/* Turn OFF future swapfile reclaimation / compaction etc.*/
+@@ -267,6 +322,11 @@
+ 		{
+ 			startTime = mach_absolute_time();
+ 			vfs_unmountall(TRUE);
++#if defined(__arm64__)
++			if (&fydetab_klog_flush_now) {
++				fydetab_klog_flush_now();
++			}
++#endif
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+ 		}
+ 
+@@ -282,6 +342,11 @@
+ 		{
+ 			startTime = mach_absolute_time();
+ 			vfs_unmountall(FALSE);
++#if defined(__arm64__)
++			if (&fydetab_klog_flush_now) {
++				fydetab_klog_flush_now();
++			}
++#endif
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+ 		}
+ 

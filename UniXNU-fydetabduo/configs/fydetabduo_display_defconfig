@@ -14,7 +14,7 @@ CONFIG_XNU_NATIVE_VIRTIO_BLOCK=n
 CONFIG_XNU_NATIVE_RAM_BLOCK=n
 CONFIG_XNU_NATIVE_VIRTIO_CONSOLE=n
 
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/rk3588-sdmmc/libRk3588Sdmmc.a -Wl,-force_load,{tree}/build/mali/libMali.a -Wl,-force_load,{tree}/build/fydetab-hid/libFydetabHid.a -Wl,-force_load,{tree}/build/fydetab-vop-direct/libFydetabVopDirect.a -Wl,-force_load,{tree}/build/fydetab-usb/libFydetabUsb.a -Wl,-force_load,{tree}/build/fydetab-power/libFydetabPower.a {tree}/build/link-stubs/libLinkStubs.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/rk3588-sdmmc/libRk3588Sdmmc.a -Wl,-force_load,{tree}/build/mali/libMali.a -Wl,-force_load,{tree}/build/fydetab-hid/libFydetabHid.a -Wl,-force_load,{tree}/build/fydetab-vop-direct/libFydetabVopDirect.a -Wl,-force_load,{tree}/build/fydetab-usb/libFydetabUsb.a -Wl,-force_load,{tree}/build/fydetab-power/libFydetabPower.a -Wl,-force_load,{tree}/build/rk3588-dvfs/libRk3588Dvfs.a -Wl,-force_load,{tree}/build/fydetab-wifi/libFydetabWifi.a {tree}/build/link-stubs/libLinkStubs.a"
 
 CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
 CONFIG_XNU_TRUST_CACHE_RUNTIME=y
