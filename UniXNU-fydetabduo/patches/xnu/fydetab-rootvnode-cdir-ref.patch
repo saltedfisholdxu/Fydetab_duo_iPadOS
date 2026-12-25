@@ -1,0 +1,32 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -426,10 +426,19 @@
+ 	mount_t new_mount = (new_rootvnode != NULL) ? new_rootvnode->v_mount : NULL;
+ 	vnode_t new_devvp = (new_mount != NULL) ? new_mount->mnt_devvp : NULL;
+ 	vnode_t old_rootvnode = rootvnode;
++	vnode_t old_cdir = kernproc->p_fd.fd_cdir;
+ 
+ 	new_rootvnode->v_flag |= VROOT;
+ 	rootvp = new_devvp;
+ 	rootvnode = new_rootvnode;
++	/*
++	 * Mounting a union filesystem over "/" invokes checkdirs(), which visits
++	 * kernproc (pid 0 on allproc) via proc_iterate(PROC_ALLPROCLIST) and calls
++	 * vnode_rele() on kernproc->p_fd.fd_cdir AND again on rootvnode. Give
++	 * kernproc->p_fd.fd_cdir its own usecount reference so unmounting "/" at
++	 * shutdown does not underflow the root vnode's v_usecount to -1.
++	 */
++	(void)vnode_ref_ext(new_rootvnode, 0, VNODE_REF_FORCE);
+ 	kernproc->p_fd.fd_cdir = new_rootvnode;
+ 	if (new_devvp != NULL) {
+ 		rootdev = vnode_specrdev(new_devvp);
+@@ -439,6 +448,9 @@
+ 		rootdev = NODEV;
+ 	}
+ 
++	if (old_cdir) {
++		vnode_rele(old_cdir);
++	}
+ 	if (old_rootvnode) {
+ 		vnode_rele(old_rootvnode);
+ 	}

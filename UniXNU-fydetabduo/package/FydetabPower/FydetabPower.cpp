@@ -44,8 +44,12 @@ void *volatile gTouchSinkCtx = nullptr;
 
 // ---- RK3588S MMIO addresses (verified against edk2-rk3588 RK3588.h & Soc.h) ----
 constexpr uint64_t kCruBase     = 0xfd7c0000ull;
+constexpr uint64_t kPmu1IocBase = 0xfd5f0000ull;
 constexpr uint64_t kBusIocBase  = 0xfd5f8000ull;
+constexpr uint64_t kGpio0Base   = 0xfd8a0000ull;
 constexpr uint64_t kGpio1Base   = 0xfec20000ull;
+constexpr uint64_t kSpi2Base    = 0xfeb20000ull;
+constexpr uint64_t kPwm3Base    = 0xfebf0000ull;
 constexpr uint64_t kI2c4Base    = 0xfeac0000ull;
 constexpr uint64_t kI2c5Base    = 0xfead0000ull;
 constexpr uint64_t kI2c6Base    = 0xfec80000ull;
@@ -328,8 +332,12 @@ struct RkI2c {
 
 RkI2c gI2c4, gI2c5, gI2c6;
 volatile uint32_t *gCru = nullptr;
+volatile uint32_t *gPmu1Ioc = nullptr;
 volatile uint32_t *gBusIoc = nullptr;
+volatile uint32_t *gGpio0 = nullptr;
 volatile uint32_t *gGpio1 = nullptr;
+volatile uint32_t *gSpi2 = nullptr;
+volatile uint32_t *gPwm3 = nullptr;
 
 void ungateCruClock(uint32_t gateId) {
   if (!gCru) return;
@@ -1273,7 +1281,82 @@ void touchThread(void *, wait_result_t) {
 bool gRtcRegistered = false;
 bool gStarted = false;
 
+// ---- Shutdown/panic lock-free helpers (pre-mapped at boot, zero allocations in halt path) ----
+enum : uint32_t {
+  kSpiCtrl0 = 0x00, kSpiCtrl1 = 0x04, kSpiEnable = 0x08, kSpiSer = 0x0c, kSpiBaud = 0x10,
+  kSpiTxThreshold = 0x14, kSpiRxThreshold = 0x18, kSpiRxLevel = 0x20, kSpiStatus = 0x24,
+  kSpiDmaTxLevel = 0x40, kSpiDmaRxLevel = 0x44, kSpiTxData = 0x400, kSpiRxData = 0x800,
+};
+constexpr uint32_t kSpiCtrl0Base = (1u << 0) | (1u << 10) | (1u << 11) | (1u << 13);
+constexpr uint32_t kSpiXferTx = 1u << 18, kSpiXferRx = 2u << 18;
+constexpr unsigned kSpiFifo = 64;
+
+bool spi2WaitIdle() {
+  if (!gSpi2) return false;
+  const uint64_t began = nowUs();
+  while (rd32(gSpi2, kSpiStatus) & 1u) {
+    if (nowUs() - began > 100000ull) return false;
+    IODelay(1);
+  }
+  return true;
+}
+
+void spi2Config(uint32_t transfer) {
+  wr32(gSpi2, kSpiEnable, 0);
+  wr32(gSpi2, kSpiCtrl0, kSpiCtrl0Base | transfer);
+  wr32(gSpi2, kSpiTxThreshold, kSpiFifo / 2 - 1);
+  wr32(gSpi2, kSpiRxThreshold, kSpiFifo / 2 - 1);
+  wr32(gSpi2, kSpiDmaTxLevel, kSpiFifo / 2 - 1);
+  wr32(gSpi2, kSpiDmaRxLevel, 0);
+  wr32(gSpi2, kSpiBaud, 12);
+}
+
 }  // namespace
+
+extern "C" void fydetab_backlight_off(void) {
+  if (!gPwm3) return;
+  // PWM14 is channel 2 at +0x20 of PWM3 (0xFEBF0000): DUTY at +0x28, CTRL at +0x2C (bit 0 = ENABLE).
+  const uint32_t ctrl = rd32(gPwm3, 0x2c);
+  wr32(gPwm3, 0x2c, ctrl & ~1u);
+  wr32(gPwm3, 0x28, 0u);
+}
+
+extern "C" int fydetab_rk806_raw_rw(int write, uint8_t reg, uint8_t *value) {
+  if (!gSpi2 || !value) return -1;
+  (void)spi2WaitIdle();
+  int result = 0;
+  const uint8_t header[4] = {static_cast<uint8_t>(write ? 0x80u : 0x00u), reg, 0x00u, write ? *value : static_cast<uint8_t>(0)};
+  wr32(gSpi2, kSpiSer, rd32(gSpi2, kSpiSer) | 1u);
+  spi2Config(kSpiXferTx);
+  wr32(gSpi2, kSpiEnable, 1);
+  for (unsigned i = 0; i < (write ? 4u : 3u); ++i) wr32(gSpi2, kSpiTxData, header[i]);
+  if (!spi2WaitIdle()) result = -1;
+  wr32(gSpi2, kSpiEnable, 0);
+  if (!write && !result) {
+    spi2Config(kSpiXferRx);
+    wr32(gSpi2, kSpiCtrl1, 0);
+    wr32(gSpi2, kSpiEnable, 1);
+    const uint64_t began = nowUs();
+    while (!rd32(gSpi2, kSpiRxLevel)) {
+      if (nowUs() - began > 100000ull) { result = -1; break; }
+      IODelay(1);
+    }
+    if (!result) *value = static_cast<uint8_t>(rd32(gSpi2, kSpiRxData));
+    if (!spi2WaitIdle()) result = -1;
+    wr32(gSpi2, kSpiEnable, 0);
+  }
+  wr32(gSpi2, kSpiSer, rd32(gSpi2, kSpiSer) & ~1u);
+  return result;
+}
+
+extern "C" void fydetab_pmic_pwrctrl1_high(void) {
+  // Switch GPIO0_A2 (PMIC_SLEEP1 / RK806 PWRCTRL1) to GPIO output HIGH as backup power-down signal.
+  if (gPmu1Ioc) wr32(gPmu1Ioc, 0x0000, (0x0f00u << 16) | 0x0000u);  // GPIO0A_IOMUX_SEL_L[11:8] = 0 (GPIO)
+  if (gGpio0) {
+    wr32(gGpio0, kGpioSwportDrL,  (1u << (2 + 16)) | (1u << 2));
+    wr32(gGpio0, kGpioSwportDdrL, (1u << (2 + 16)) | (1u << 2));
+  }
+}
 
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *ctx) {
   gTouchSinkCtx = ctx;
@@ -1307,6 +1390,12 @@ extern "C" void fydetab_power_start(void) {
   if (gStarted) return;
   gStarted = true;
   fydetab_rtc_early_init();
+
+  // Pre-map shutdown/backlight registers now so halt/panic paths never allocate or call ml_io_map.
+  if (!gPwm3) gPwm3 = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kPwm3Base), 0x1000));
+  if (!gSpi2) gSpi2 = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kSpi2Base), 0x1000));
+  if (!gGpio0) gGpio0 = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kGpio0Base), 0x1000));
+  if (!gPmu1Ioc) gPmu1Ioc = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kPmu1IocBase), 0x1000));
 
   unsigned powerOn = 1;
   PE_parse_boot_argn("fydetab-power", &powerOn, sizeof(powerOn));

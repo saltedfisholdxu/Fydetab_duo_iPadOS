@@ -16,6 +16,10 @@ evb10-vc-mirror.patch
 fydetab-cs-integrity-skip.patch
 # Slide-to-power-off: PSCI SYSTEM_OFF. Restart stays SYSTEM_RESET.
 fydetab-halt-system-off.patch
-# RB_HALT: arm an 8s PSCI SYSTEM_OFF before proc_shutdown. boot-12 died in
-# "Killing all processes", so a watchdog placed at vfs_unmountall never ran.
+# RB_HALT: arm a 6s RK806/PSCI SYSTEM_OFF watchdog and flush FYDELOG2 at
+# shutdown checkpoints so late hangs never leave backlight stuck on.
 fydetab-halt-watchdog.patch
+# Fix upstream XNU set_rootvnode() missing separate vnode_ref for kernproc->p_fd.fd_cdir;
+# without it, union-mounting SystemCryptex over "/" causes checkdirs() to release
+# disk5s1's root vnode twice for 1 ref, panicking vnode_rele_ext (-1) on shutdown.
+fydetab-rootvnode-cdir-ref.patch
