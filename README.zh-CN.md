@@ -14,17 +14,19 @@
 
 ---
 
-## 当前进展（实机验证）
+## 当前进展（实机验证 — `boot-23`）
 
 | 子系统 | 驱动 / 组件 | 状态 | 实机验证现象 |
 | --- | --- | --- | --- |
-| **UEFI 与 2.5K 屏幕** | `uefi-fydetabduo`（`CsotDsiPanel`、`DwMipiDsi2Lib` 覆盖、`Vop2Dxe`） | ✅ 已验证 | EL1 交接正常，1600×2560 线性 BGRX8888 GOP（`0xE6C20000`），40 kHz PWM14 背光，4 GiB 以上连续 4096 MiB 内存，DarwinBoot 菜单支持磁吸键盘选择 |
-| **XNU 内核与多核 SMP** | `xnu-10063.141.1` + `ArmCpu`（`smp=1`、`cpumask=31`） | ✅ 已验证 | 4× Cortex-A76 大核 + 启动 Cortex-A55 小核全部上线（`evb10: smp running 4 conduit 1`），稳定拉起 iPadOS 17.7.11 用户态 |
-| **microSD 根存储** | `UniXNU-fydetabduo/package/Rk3588Sdmmc`（`0xFE2C0000`） | ✅ 已验证 | 4-bit DW-MSHC v2.70a 轮询 PIO；**累计读取 4.33 GiB / 0 错误**，持久化 2 GiB APFS Data 卷已初始化；DTS 内禁用机身 eMMC（`0xFE2E0000`） |
-| **磁吸键盘与触控板** | `UniXNU-fydetabduo/package/FydetabUsb`（`0xFC8C0000`）+ `FydetabHid` | ✅ 已验证 | 拉高 `POGO_EN_SOC`（`GPIO0_D0`），完成 EHCI→OHCI 交接，枚举 `GL852G`（`05e3:0610`）Hub，轮询 `1c4f:007c` 键盘与触控板（`errors=0`） |
-| **显示与 iPadOS 图形界面** | `FydetabDisplay`、`FydetabVopDirect`、`Mali`（`mali_csffw.bin`） | ✅ 已验证 | **实机已成功点亮苹果 Logo 并进入完整的 1600×2560 iPadOS 17.7.11 锁屏界面**，VOP2 直扫零丢帧（`0` swap failures），Mali-G610 CSF 初始化正常 |
-| **Mali-G610 Metal GPU 栈** | `NativeMaliMetal.addon`（Mesa 26.1 PanVK + Rust `metal2vulkan`） | 🧪 已编译打包 | 已交叉编译 `arm64-apple-ios17.0` 产物并封装 `NGPUADD2` + 4 KiB Owner TrustCache，Stage 3B 实机验证中 |
-| **触屏 / 音频 / Wi-Fi** | Himax（`I2C4 0x48`）、ES8323（`I2C7 0x11`）、AP6275P（PCIe） | 🚧 规划中（Stage 3C） | 实机硬件寄存器与固件清单已归档于 [docs/hw-live-dump/](docs/hw-live-dump/) |
+| **UEFI 与 2.5K 屏幕** | `uefi-fydetabduo`（`CsotDsiPanel`、`DwMipiDsi2Lib` 与 `Vop2Dxe` 覆盖） | ✅ 已验证 | EL1 交接正常，1600×2560 线性 BGRX8888 GOP（`0xE6C20000`），纯整数 `275.000 MHz` `V0PLL`（`1100 MHz / 4`），40 kHz PWM14 背光，4 GiB 以上连续 4096 MiB 内存，DarwinBoot 菜单支持磁吸键盘选择 |
+| **XNU 内核、SMP 与系统修复** | `xnu-10063.141.1` + `ArmCpu`（`smp=1`、`cpumask=31`）+ 板级补丁 | ✅ 已验证（`boot-18..21`） | 4× Cortex-A76 + 启动 Cortex-A55 全部上线（`evb10: smp running 4 conduit 1`），滑动关机零 panic（`RB_HALT` → 无锁 RK806 SPI2 `DEV_OFF`），默认北京时间 `Asia/Shanghai`，禁用 `com.apple.fairplayd.A2` 修复「设置 → 名称」点完成卡死，4 条 UIKitCore 竖屏软键盘对齐 `text_fixups` |
+| **microSD 根存储与日志** | `UniXNU-fydetabduo/package/Rk3588Sdmmc`（`0xFE2C0000`） | ✅ 已验证 | 4-bit DW-MSHC v2.70a + 512 MiB `FYDELOG2` 持久化环形内核日志；持久化 2 GiB APFS Data 卷；DTS 内严格禁用机身 eMMC（`0xFE2E0000`） |
+| **磁吸键盘与触控板** | `UniXNU-fydetabduo/package/FydetabUsb`（`0xFC8C0000`）+ `FydetabHid` | ✅ 已验证 | 拉高 `POGO_EN_SOC`（`GPIO0_D0`），完成 EHCI→OHCI 交接，枚举 `GL852G`（`05e3:0610`）Hub，轮询 `1c4f:007c` 键盘 + 触控板 + Home 键（`errors=0`） |
+| **In-Cell 触摸屏** | `FydetabPower`（`I2C4 0x48` HX83121A，400 kHz，prio 92）+ `FydetabHid` + `Vop2Dxe` | ✅ 已验证（`boot-15..23`） | 纯整数 `275.000 MHz` `V0PLL` + `LP2HS=0x8dd26` + `VIDEO_MODE` 后释放 `TP_RST` 解锁双芯片 TDDI 级联（`eb0=0x4 ok`，10 指 HID 触控与边缘手势，400 kHz 快速模式并带 100 kHz 自动回退）；详见 [docs/TOUCHSCREEN_BRINGUP.md](docs/TOUCHSCREEN_BRINGUP.md) |
+| **显示与 Mali-G610 Metal GPU** | `FydetabDisplay`、`FydetabVopDirect`、`Mali`、`NativeMaliMetal.addon` | ✅ 已验证 | **稳定进入 iPadOS 17.7.11 主屏幕与设置**，60 Hz VOP2 零拷贝直扫 + Mesa 26.1 PanVK + fat-LTO `metal2vulkan`（8 MiB 独立编译线程栈隔离） |
+| **音频（扬声器与 3.5 mm 耳机）** | `FydetabAudio`（`ES8323` `I2C7 0x11` + `I2S0`）+ `hal/Evb10AudioPlugIn.c` | ✅ 已验证（`boot-22..23`） | 立体声扬声器（`GPIO4_A5`）与 3.5 mm 耳机（`GPIO4_A4`）支持 `GPIO1_C0` 200 ms 去抖热插拔切换，12.288 MHz MCLK，CoreAudio HAL 插件合入 `NativeMaliMetal.addon`，实机零欠载（`boot-23` 50.1 万帧） |
+| **实体音量键、电源、RTC 与 DVFS** | `FydetabPower`（`SARADC` ch1、`I2C5`/`I2C6`、`SPI2` RK806）+ `FydetabHid` + `Rk3588DvfsBoard` | ✅ 已验证（`boot-18..23`） | RK3588 SARADC v2 ch1 实体音量加/减（`16..18 mV` / `415 mV` → HID Consumer `0xE9`/`0xEA` → CoreAudio 实时调音），SBS 电池（`0x0b`）、SC8886 充电状态（`0x6b`）、HYM8563 RTC（`0x51`）、无锁 RK806 `DEV_OFF` 断电、`rk3588-dvfs=6`（A55 + 双 A76 + GPU） |
+| **Wi-Fi / 蓝牙与其余外设** | `FydetabWifi`（`AP6275P` PCIe）、`UART9` 蓝牙、`PDM1` 数字麦、`LIS2DW12` | 🚧 进行中（Stage 3C） | `FydetabWifi` 已验证 AP6275P PCIe Gen1 x1 `L0` 链路（`14e4:449d`，`chipid 0x1042aae8`）；下一步为 Wi-Fi 固件下载与网卡驱动（硬件总线索引见 [docs/hw-index/](docs/hw-index/)） |
 
 ---
 
@@ -40,19 +42,29 @@ Fydetab_duo_iPadOS/
 │   ├── build.sh                 # 编译 idblock.bin、unixnu-fydetabduo_EFI.itb 与 8 MiB UEFI 镜像
 │   └── .env.example             # 上游 edk2-rk3588 / UniXNU 路径配置模板
 ├── UniXNU-fydetabduo/           # UniXNU schema v2 板级仓库（RK3588S / iPadOS 17.7.11）
-│   ├── board.toml               # 板级配置、userdata 分区表、内核归档清单、启动参数与 ADT 属性
+│   ├── board.toml               # 板级配置、userdata 分区表、内核归档、text_fixups、启动参数与 ADT
 │   ├── configs/                 # fydetabduo_defconfig（Pass A）与 fydetabduo_display_defconfig（Pass B）
 │   ├── dts/fydetabduo.dts       # 板级设备树（禁用 &emmc，仅启用 sdmmc@fe2c0000）
-│   ├── patches/xnu/             # 板级 XNU 补丁（sdmmc personality + evb10 用户态挂载钩子）
+│   ├── hal/                     # Evb10Audio.driver CoreAudio HAL 插件（Evb10AudioPlugIn.c + Info.plist）
+│   ├── patches/xnu/             # 板级 XNU 补丁（sdmmc、RK806 关机/rootvnode、北京时间、fairplayd）
 │   ├── package/
-│   │   ├── Rk3588Sdmmc/         # NativeSdmmc DW-MSHC 驱动与宿主机单元测试
+│   │   ├── Rk3588Sdmmc/         # NativeSdmmc DW-MSHC 驱动 + FYDELOG2 持久化环形日志 + 宿主机单测
 │   │   ├── FydetabUsb/          # OHCI + GL852G Hub + 1c4f:007c 磁吸键鼠 HID 驱动
+│   │   ├── FydetabPower/        # Himax HX83121A 400 kHz 触控 + SARADC 音量键 + SBS/SC8886 + HYM8563 + RK806 关机
+│   │   ├── FydetabAudio/        # 顺芯 ES8323（I2C7 0x11）+ I2S0 音频驱动与耳机热插拔切换
 │   │   ├── FydetabDisplay/      # NativeLegacyDisplay（1600×2560 @2x）
 │   │   ├── FydetabVopDirect/    # 自动探测 VOP2 IOMMU 零拷贝直扫（32 MiB 槽位）
-│   │   ├── FydetabHid/          # NativeHidInput（IOHIDFamily 键盘 + 触控板鼠标指针）
+│   │   ├── FydetabHid/          # NativeHidInput（10 指触控 + 键盘 + 触控板 + Consumer 音量键）
+│   │   ├── Rk3588DvfsBoard.cpp  # 板级 DVFS 供电轨定义（RK806 + RK8602/RK8603）与触控提频钩子
+│   │   ├── FydetabWifi/         # AP6275P（BCM43752）PCIe Gen1 x1 链路与 ChipCommon 探测
 │   │   └── Mali/                # 从 Ken-u/Mali 克隆（Mali-G610 CSF 内核驱动，见下方下载说明）
-│   └── scripts/                 # 两阶段内核构建、ABI 校验、TrustCache 打包、SD/局域网刷机脚本
-├── docs/hw-live-dump/           # 实机硬件信息与 FydeOS 黄金 VOP2/DSI/DSC 寄存器快照
+│   ├── tests/                   # 宿主机 ASan/UBSan + plutil 回归测试（test-launchd-disabled.py）
+│   └── scripts/                 # 两阶段内核构建、音频 HAL 构建、四重门禁 ESP 打包、SD/局域网刷机脚本
+├── docs/
+│   ├── PITFALLS_AND_SOLUTIONS.md # 实机踩坑复盘红线与防回归检查清单
+│   ├── TOUCHSCREEN_BRINGUP.md   # Himax HX83121A TDDI 点亮与 CruLib V0PLL 根因复盘
+│   ├── hw-index/                # Fydetab Duo 权威总线、GPIO、中断与参考树索引
+│   └── hw-live-dump/            # 实机硬件信息与 FydeOS 黄金 VOP2/DSI/DSC 寄存器快照
 └── scripts/                     # 实机探测脚本与 Phase 1 microSD 辅助工具
 ```
 
@@ -150,22 +162,18 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
    cd refs/UniXNU
    ./unixnu build userdata -D ../../UniXNU-fydetabduo --out "$UNIXNU_OUT" --ipsw "$UNIXNU_IPSW"
    ```
-2. **准备 TrustCache 与 2048 MiB 裸 APFS Data 种子**：
-   - 不含 GPU 插件（Phase 3A）：直接使用 `original-static-system.bundle`（SHA-256 `7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7`）。
-   - 含 Stage 3B `NativeMaliMetal.addon`：使用 `UniXNU-fydetabduo/scripts/make-owner-trust-bundle.py` 生成自签 Owner TrustCache（校验 4 KiB `page_shift=12`），并将 SHA-256 写入 `UniXNU-fydetabduo/board.toml` 的 `trust_cache_sha256`。
+2. **构建 `Evb10Audio.driver` HAL 插件、三二进制 Owner TrustCache 与 Data 种子**：
+   - 不含 GPU/音频插件：直接使用 `original-static-system.bundle`（SHA-256 `7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7`）。
+   - 含 Stage 3B/3C `NativeMaliMetal.addon` + `Evb10Audio.driver`：运行宿主机脚本交叉编译音频 HAL、合入 `NativeMaliMetal.addon` 并刷新 3 二进制 Owner TrustCache（`NativeMaliMetal`、`libvulkan_panfrost.dylib`、`Evb10Audio`，校验 4 KiB `page_shift=12`）与 `board.toml` 中的 `trust_cache_sha256`：
+     ```bash
+     python3 UniXNU-fydetabduo/scripts/build-fydetabduo-audio-hal.py
+     ```
    - 在 macOS 上准备裁剪后的 2048 MiB APFS Data 种子镜像（`owner-data-2048.trim.img`，卷 UUID `3E8C2B1A-5D47-4F90-A6C3-9B1D7E0F2A48`，并通过 `fsck_apfs -n` 校验）。
-3. **打包 256 MiB ESP（`payload.img`）并写入多启动菜单项**：
+3. **通过四重门禁脚本打包 256 MiB ESP**（严禁裸跑 `./unixnu build payload`）：
    ```bash
-   cd refs/UniXNU
-   ./unixnu build payload -D ../../UniXNU-fydetabduo --out "$UNIXNU_OUT" --ipsw "$UNIXNU_IPSW" \
-     --trust-cache /path/to/owner-mali-trust.bundle \
-     --gpu-addon /path/to/NativeMaliMetal.addon \
-     --data-ramdisk /path/to/owner-data-2048.trim.img \
-     --unique-chip-id 0xF1DE7AB035880001
-   python3 ../../UniXNU-fydetabduo/scripts/patch-fydetab-toml.py \
-     "$UNIXNU_OUT/fydetabduo/ipados-17.7.11-21H461/fydetabduo_display/payload/payload.img" \
-     --default xnu --timeout 8
+   UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh --publish
    ```
+   脚本会强制检查 FAT32 五大非空载荷（Gate 1）、`NGPUADD2` 中 GPU 与 `Evb10Audio.driver` 完整性（Gate 1b）、`payload.json` 四项 SHA-256（Gate 2）、ADT `fyde,fydetab-duo` / `home-button-type=2`（Gate 3）以及全部启动菜单项 `args < 1000` 字节（Gate 4）。
 
 ---
 

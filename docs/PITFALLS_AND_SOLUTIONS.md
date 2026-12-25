@@ -1,7 +1,7 @@
 # Fydetab Duo iPadOS 17.7.11 — 踩坑复盘红线与待克问题工程方案
 
-> 更新日期：2026-12-23
-> 当前真机状态（`boot-7` 验证通过）：UEFI → UniXNU → iPadOS 17.7.11 稳定启动，60 Hz VOP2 直扫 + Mali-G610 Metal 硬件加速正常，Pogo 键盘/触控板/Home 键/SBS 电池正常，**解锁进入主屏幕稳定不闪退**，**打开「设置 → 通用 → 关于本机 → iPadOS 版本」不再死锁（首次冷编译约 2~3 秒后正常进入二级页）**。当前唯一核心待克外设：**Himax `HX83121A` 12.35" In-Cell 触摸屏**。
+> 更新日期：2026-12-25
+> 当前真机状态（`boot-23` 验证通过）：UEFI → UniXNU → iPadOS 17.7.11 稳定启动，60 Hz VOP2 直扫 + Mali-G610 Metal 硬件加速、Himax `HX83121A` 10 指触控（400 kHz / prio 92）、竖屏软键盘对齐、北京时间默认时区、`Settings → Name` 正常修改、滑动关机零 panic 断电（RK806 `DEV_OFF`）、`ES8323` 扬声器/3.5 mm 耳机热插拔音频（零欠载）、RK3588 SARADC 实体音量键、Pogo 键盘/触控板/Home 键、SBS 电池、HYM8563 RTC 与 `rk3588-dvfs=6` 均已在真机闭环。当前下一阶段核心待克外设：**AP6275P Wi-Fi 固件下载与网卡驱动**（PCIe `14e4:449d` 链路已就绪）。
 
 ---
 
@@ -15,7 +15,7 @@
 ### 卡点 2：内核启动参数超过 1000 字节硬上限（`kernel_args >= 1000 bytes`）
 - **故障表现**：打包报错拒绝生成，或菜单变体（如 `xnu-gui-log` 追加参数后）截断失效。
 - **根本原因**：构建脚本重复向 `board.toml` 注入 `mali-*` 参数，未给 `patch-fydetab-toml.py` 预留余量。
-- **防再犯红线**：[`UniXNU-fydetabduo/board.toml`](../UniXNU-fydetabduo/board.toml) 基础 `kernel_args` 总长必须控制在 **`< 880` 字节**（当前 `817` 字节，变体最大 `866` 字节），[`build-plugin-and-esp.sh`](../UniXNU-fydetabduo/scripts/malimetal/build-plugin-and-esp.sh) 只允许更新 `trust_cache_sha256`，禁止自动往 `board.toml` 追加启动参数。
+- **防再犯红线**：[`UniXNU-fydetabduo/board.toml`](../UniXNU-fydetabduo/board.toml) 基础 `kernel_args` 总长必须控制在 **`< 880` 字节**（截至 `boot-23` 为 `875` 字节，变体最大 `924/999` 字节），[`build-plugin-and-esp.sh`](../UniXNU-fydetabduo/scripts/malimetal/build-plugin-and-esp.sh) 只允许更新 `trust_cache_sha256`，禁止自动往 `board.toml` 追加启动参数。新增默认开关时优先让驱动默认开启或清理冗余默认值（如移除与默认 `0` 重复的 `armcpu-mmio-sgi=0`）。
 
 ### 卡点 3：UEFI 卡死在 `UNIXNU 0.1.0 starting as firmware boot option`
 - **故障表现**：在 FydeOS 下刷完 `esp` 重启后，停在 EDK II 启动项首行进不去菜单。
@@ -45,44 +45,56 @@
 - **Pogo 键盘底座 OHCI 调度**：必须先停掉并清零 EHCI `CONFIGFLAG=0`，再以 **8 ms 错峰周期链表** 轮询 `1c4f:007c`（1 ms 会触发 GL852G Hub EOF2 babble `st=0x301`）；触控板物理方向需逆时针旋转 90°（`dx = rawDy, dy = -rawDx`）。
 - **外置工作盘弹出顺序**：`/Volumes/UnixnuWork` 是挂载在 `/Volumes/XW-Data/fydetab-unixnu/unixnu-work.sparsebundle` 上的稀疏镜像，且被 OrbStack `unixnu-build` 虚拟机自动共享挂载。下班弹出前必须按序执行：**停止 `:18765` HTTP 服务 → `orb stop unixnu-build` → 先弹出 `/Volumes/UnixnuWork` → 再弹出物理盘 `/Volumes/XW-Data`**。
 
+### 卡点 7：`edk2-rk3588` `CruLib` signed-`k` 像素时钟偏移导致 Himax TDDI 触控超时（`boot-15` 已解决）
+- **故障表现**：Himax `HX83121A` 主片卡死在 TCON slot `0x0a`，每 1.0 秒触发 `excp 0xec` 看门狗复位，`0x20017eb0 == 1` 进不了正常触控态。
+- **根本原因**：上游 `edk2-rk3588` `CruLib` 将小数分频 `k = 0x8000` 当作无符号数，而硬件按有符号 `-0.5` 解释，把像素时钟从 `275.000 MHz` 拉偏至 `273 MHz`，导致双片级联 TDDI 同步失效。
+- **防再犯红线**：永久保留 [`Vop2Dxe.c`](../uefi-fydetabduo/UniXNUFydetabDuo/Override/Vop2Dxe/Vop2Dxe.c) 的纯整数 `V0PLL = 1100.000 MHz / 4 = 275.000 MHz` 覆盖（不动 `AUPLL`，保持 `MODE_CON00=0x155`）、`LP2HS = 0x8dd26` 以及 `VIDEO_MODE` 后释放 `TP_RST` 的顺序。详见 [`TOUCHSCREEN_BRINGUP.md`](TOUCHSCREEN_BRINGUP.md)。
+
+### 卡点 8：滑动关机（`RB_HALT`）触发 `vnode_rele_ext(-1)` Panic 及锁内断电卡死（`boot-18` 已解决）
+- **故障表现**：滑动关机后在 `vfs_unmountall(FALSE)` 触发 `vnode_rele_ext(-1)` Panic 或停在黑屏背光常亮 30 秒以上不断电。
+- **根本原因**：① 上游 XNU `set_rootvnode()` 未给 `kernproc->p_fd.fd_cdir` 单独加 `vnode_ref`，在 SystemCryptex union-mount 覆盖 `/` 时 `checkdirs()` 对 `disk5s1` 根 vnode 释放两次；② 关机/Panic 路径不能分配内存或走带锁驱动。
+- **防再犯红线**：永久保留 [`fydetab-rootvnode-cdir-ref.patch`](../UniXNU-fydetabduo/patches/xnu/fydetab-rootvnode-cdir-ref.patch)、[`fydetab-halt-system-off.patch`](../UniXNU-fydetabduo/patches/xnu/fydetab-halt-system-off.patch)、[`fydetab-halt-watchdog.patch`](../UniXNU-fydetabduo/patches/xnu/fydetab-halt-watchdog.patch) 以及 [`FydetabPower.cpp`](../UniXNU-fydetabduo/package/FydetabPower/FydetabPower.cpp) 启动期预映射的 `PWM14`/`SPI2` 无锁 RK806 `DEV_OFF`（`0x72 |= BIT(0)`）路径。
+
+### 卡点 9：`com.apple.fairplayd.A2` 退出循环死锁 `lockdownd` 导致改设备名卡 UI（`boot-21` 已解决）
+- **故障表现**：打开「设置 → 通用 → 关于本机 → 名称」输入新名称点 `Done` 后 UI 永久卡死。
+- **根本原因**：无 Apple SEP 环境下 `com.apple.fairplayd.A2` 反复以状态码 `0` 退出重启，阻塞依赖它的 `lockdownd`（`SetDeviceName`）与 FairPlay 客户端。
+- **防再犯红线**：永久保留 [`fydetab-disable-fairplayd.patch`](../UniXNU-fydetabduo/patches/xnu/fydetab-disable-fairplayd.patch)（启动时无损拼接 `/private/var/db/com.apple.xpc.launchd/disabled.plist` 并写 `disabled.migrated`，保留 `fydetab-disable-fairplay=0` 逃生开关）；改动该补丁前后必跑宿主机 ASan/UBSan + `plutil` 回归测试 [`test-launchd-disabled.py`](../UniXNU-fydetabduo/tests/test-launchd-disabled.py)。
+
+### 卡点 10：16:10 竖屏（800×1280 pt）Crescendo 软键盘右侧裁切（`boot-19` 已解决）
+- **故障表现**：竖屏呼出系统软键盘时，`delete` / `done` / `shift` / 收起键盘按钮被裁出屏幕右边界。
+- **根本原因**：`UIKitCore` 在 `1280 > 1210` 且 `!enableProKeyboard` 分支落入 12.9" 逻辑并启用 Crescendo `TUIKeyplaneView`，将键盘撑宽到 `834 pt`。
+- **防再犯红线**：[`board.toml`](../UniXNU-fydetabduo/board.toml) 的 `text_fixups` 必须同时保留 4 条 iPadOS 17.7.11 基线修补（`profiles.py` 会整表替换而非追加）与 4 条 `UIKitCore` 键盘修补，切回经典 `UIKBKeyplaneView`（Wildcat-Portrait）。
+
+### 卡点 11：音频 GPIO 供电轨雷区 & macOS APFS `decmpfs` 经 VirtioFS 读出全零头文件（`boot-22` 已解决）
+- **致命 GPIO 雷区**：EVB10 参考代码的扬声器功放使能是 `GPIO4_A2`，但 **Fydetab Duo 的 `GPIO4_A2` 是整机主 `vcc_5v0` 供电使能脚**！误写会直接拉掉整机 5 V 轨。Fydetab Duo 必须锁定 `hp-con=GPIO4_A4`、`spk-con=GPIO4_A5`、`hp-det=GPIO1_C0`。
+- **VirtioFS `decmpfs` 坑点**：macOS CommandLineTools 的 `CoreAudio.framework/Headers/*.h` 使用 APFS 透明压缩（`decmpfs`），在 OrbStack Linux VM 内直接读取会得到全 `\x00` 字节导致编译失败。
+- **防再犯红线**：编译音频 HAL 插件必须通过 [`build-fydetabduo-audio-hal.py`](../UniXNU-fydetabduo/scripts/build-fydetabduo-audio-hal.py) 先在 macOS 宿主机拷贝头文件到工作区，再进 Linux 用 `clang-20` 编译并合入 `NativeMaliMetal.addon`；[`pack-fydetabduo-esp.sh`](../UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh) Gate 1b / Gate 4 会在启用 `evb10-audio-hal=1` 时强制校验 `audio/Evb10Audio.driver/Evb10Audio` 与 `Info.plist` 存在。
+
+### 卡点 12：串口环形日志含 `\x00` 字节导致 `grep` 误判 Binary
+- **现象与约定**：`FYDELOG2` 环形日志导出文件（`.cache/hw-logs/boot-*.log`）末尾或擦除区间含 `\x00`，直接 `grep` 会输出 `Binary file matches` 漏看关键日志。分析日志统一用 Python 去 `\x00` 或 `grep -a`。
+
 ---
 
-## 二、 明日待办问题与根治工程方案
+## 二、 已闭环里程碑记录与当前待办方案
 
-### 待办 1：打通 Himax `HX83121A` 12.35" In-Cell 触摸屏（最高优先级 P0）
-
-#### 1. 已锁定的硬件实证与反汇编结论
-通过 FydeOS 真机只读寄存器快照与 XNU `boot-6` 1:1 对比，结合 `Himax_firmware.bin`（NDS32 V3m 大端指令集）反汇编，已排除 SoC 显示链路问题并精确定位根因：
-- **已排除项**：RK3588 的 `CRU / VOP2 / DSC0 / VOP_GRF / DSI0 / DCPHY0` 寄存器、DDIC `0x300xx004` 寄存器、I2C4 100 kHz 通信以及片内 SPI Flash 固件版本（`fw=0x4104c20b cfg=0xa3f2bc cid=0xb5aa5`）与 FydeOS **100% 一致**。
-- **精确差异点**：
-  | 寄存器 | FydeOS（触控正常） | XNU（1.0s 看门狗复位 `excp 0xec`） | 固件反汇编含义 |
-  | --- | --- | --- | --- |
-  | `0x10007f40` | `0xd7468819`（bit30=1） | `0x97468819`（bit30=0） | 主从初始化完成标志位 |
-  | `0x20017eb0` | `0x00000004` | `0x00000001` | `4` = Display-On 正常触控扫描态；`1` = Display-Off/LPWUG 态 |
-  | `0x10007b74 / 78` | `0x07060610 / 0x70d` | `0x02000210 / 0x702` | `0x0d382` 按 `0xaaaa9999`（正常）vs `0x55556666` 配置的扫描参数 |
-  | `0x20017f54 / dc4` | `0 / 0` | `1 / 1` | 休眠/异常降级标志 |
-  | `0x80020e08 / 1224` | `12→10→0e→0c→0b→04→01` 循环 | **卡死在 slot `0x0a`，`dbg224=0x57`** | `0x0e184 → 0x0dc6e`：主片通过级联桥 `0xd000xxxx` 死循环等待从片在 slot `0x09` 写入握手字 `0x5555aaaa / 0xaaaa6666` 超时触发 1.0s WDT |
-- **为什么 FydeOS 能握手成功**：FydeOS `dmesg` 显示其并非使用标准 `panel-simple`，而是运行定制驱动 **`panel-simple-dsi-fyde`** + **`himax_tp.ko`**（存在 `supplier:mipi-dsi:fde20000.dsi.0 -> i2c:4-0048` 时序绑定），在面板上电/唤醒时协同控制双芯片级联 TDDI 的 `LCD_RST_N`（`GPIO3_PC6`）、`TP_RST`（`GPIO1_PB4`）与 DSI `0x11/0x29` / AHB 唤醒寄存器。
-
-#### 2. 明日三步实证施工方案（预计 40 分钟闭环，拒绝盲猜）
-1. **Step 1 — 只读提取 FydeOS 定制模块节拍（5 分钟）**：
-   在平板进入 FydeOS 后，只读打包回传 `/lib/modules/$(uname -r)/` 下的 `himax_tp.ko` 以及内核中 `panel-simple-dsi-fyde` 符号段到主机 `.cache/`（`.gitignore` 已屏蔽二进制，绝不入 Git）。
-2. **Step 2 — 静态反汇编比对 `panel-simple-dsi-fyde` 与 `himax_tp.ko`（15 分钟）**：
-   用 `llvm-objdump -d` 精确提取：
-   - `panel-simple-dsi-fyde` 在 `prepare` / `enable` 阶段相比标准 `panel-simple` 多做了哪一步（例如 `LCD_RST_N` 与 `TP_RST` 同步脉冲、或额外的 MIPI DCS 级联使能命令）；
-   - `himax_tp.ko` 在 `probe` / `drm_notifier_callback(UNBLANK)` 中写入的具体 AHB 寄存器序列（如 `0x10007fd0` `_ap_notify_fw_sus(0)`、`0x90000048`、或 Zero-Flash/Overlay 动作）。
-3. **Step 3 — 1:1 移植并真机验收（20 分钟）**：
-   将提取到的精确时序合入 [`CsotDsiPanel.c`](../uefi-fydetabduo/UniXNUFydetabDuo/Library/RockchipPlatformLib/CsotDsiPanel.c) 与 [`FydetabPower.cpp`](../UniXNU-fydetabduo/package/FydetabPower/FydetabPower.cpp)，真机验证 `0x20017eb0 == 4`、TCON slot 自由循环、零 `excp 0xec`，直接打通 [`NativeHidInput.cpp`](../UniXNU-fydetabduo/package/FydetabHid/NativeHidInput.cpp) 的 `native_touch_*` 10 指触控事件链。
+### 已闭环：Himax `HX83121A` 触控屏、关机、键盘、时区、音频与实体音量键（`boot-15` ~ `boot-23` ✅）
+- **Himax `HX83121A` 触控屏**（原待办 1，✅ 已解决）：通过纯整数 `V0PLL=275.000 MHz` + `LP2HS=0x8dd26` + `VIDEO_MODE` 后释放 `TP_RST` 打通（`boot-15`），并在 `boot-18..23` 升级至 I2C4 400 kHz 快速模式（自动回退 100 kHz）+ `fydetab-touch` 优先级 92；完整过程保留在 [`TOUCHSCREEN_BRINGUP.md`](TOUCHSCREEN_BRINGUP.md)。
+- **早期卡顿与「iPadOS Version」停顿**（原待办 2，✅ 已显著缓解）：移除 `xnu-gui-log` 冗余 `mali-plugin-stacks=Preferences`，合入 `rk3588-dvfs=6`（`rk3588-dvfs-boost-ms=600`、`rk3588-gpu-min=400`），并固定磁盘着色器缓存；首次冷编译仅几秒，后续命中缓存流畅进入。
+- **0-Panic 滑动关机 / 竖屏键盘 / 北京时间 / `fairplayd.A2` / ES8323 音频 / SARADC 实体音量键**（✅ 已解决）：全部经 `boot-18` ~ `boot-23` 真机验证并合入 `main`（`0486762..c1a66ce`）。
 
 ---
 
-### 待办 2：消除点击「iPadOS Version」首次进入时的 2~3 秒停顿（P1 体验优化）
+### 当前待办 1：打通 `AP6275P`（`BCM43752A2`）PCIe Wi-Fi 固件下载与网卡驱动（最高优先级 P0）
+- **当前已验证基线**：[`FydetabWifi.cpp`](../UniXNU-fydetabduo/package/FydetabWifi/FydetabWifi.cpp) 已在真机拉起 `pcie2x1l2`（segment 4）Gen1 x1 `L0` 链路，读出 PCI VID:PID `14e4:449d` 与 `chipid 0x1042aae8`。
+- **下一步施工要点**：
+  1. 准备 Fydetab Duo 原厂 `BCM43752A2` PCIe 固件（`fw_bcm43752a2_pcie_ag.bin`、`nvram_AP6275P.txt`、`clm_bcm43752a2_pcie_ag.blob`）放至本地 `.cache/firmware/`（严禁入 Git）；
+  2. 实现 PCIe Backplane 窗口映射、ARM CR4/CA7 核复位与 RAM/NVRAM 下载、MsgBuf 共享内存环（H2D/D2H）握手；
+  3. 对接 `IO80211` / `ifnet` 虚拟网卡与 `wifid`，真机验证扫描 SSID、WPA2/WPA3 关联、DHCP 与网络访问。
 
-#### 1. 停顿原因
-- 本次合入 `0003` + `0004` 补丁变更了 `RUNTIME_ID`（`fa5ffc35ef655fbd78772cc4004b424a`），使旧着色器缓存自然失效；首次点进「iPadOS 版本」富文本二级页时，在 8 MiB 编译线程上冷编译该页新增的 ~20 条 AIR→SPIR-V→PanVK Bifrost 着色器管线耗时约 2~3 秒（编译产物随后已持久化写入 microSD Data 分区 `/var/mobile/Library/Caches/com.apple.Preferences/m2v`，同版本二次点击即命中缓存）。
-- 同时，当前默认引导项 `xnu-gui-log` 挂载了调试参数 `mali-plugin-stacks=Preferences`，每次 `Preferences` 触发插件编译/调用都会额外采集栈信息。
+### 当前待办 2：蓝牙（`UART9`）、内置 `PDM1` 数字麦与辅助传感器（P1）
+- **蓝牙**：`UART9_M2`（`GPIO3_D2..D5`）+ `BT_REG_ON_H`（`GPIO0_D4`）+ H4 固件加载（`/dev/cu.BLTH`）。
+- **内置麦克风**：RK3588 `PDM1_M1`（`GPIO1_B2`/`B3`）接入 `FydetabAudio` 输入流（当前优先已完成 3.5 mm 耳机 + 扬声器输出闭环）。
+- **辅助传感器**：`LIS2DW12` 加速度计（`I2C3 0x19`，自动旋屏）、霍尔磁吸合盖（`GPIO0_D3`）、指纹模组（`SPI3`）。
 
-#### 2. 优化落地方案
-1. **移除 `Preferences` 栈采样调试开关**：在 [`patch-fydetab-toml.py`](../UniXNU-fydetabduo/scripts/patch-fydetab-toml.py) 中去掉 `xnu-gui-log` 的 `"mali-plugin-stacks": "Preferences"`（或日常默认切至纯净 `xnu` 条目），消除设置 App 的调试追踪开销；
-2. **固定 `RUNTIME_ID` 复用持久化着色器缓存**：后续 Stage 3C 触控/音频/Wi-Fi 均在内核 C++ 驱动中开发，不再改动 `m2v` 源码，`Preferences` 与 `backboardd` 的磁盘着色器缓存将跨重启永久命中；
-3. **补齐 RK3588 大核 A76 DVFS 提频（`RK8602/RK8603` @ `I2C0 0x42/0x43`）**：将 Cortex-A76 从引导安全频点提升至 2.2 GHz+，使任何新装/冷启动 App 的首次着色器编译耗时再缩短 40%~50%。
+### 当前待办 3：eMMC 双持迁移（P2，需先冷备份）
+- 在 Wi-Fi 等核心外设成熟后再考虑迁入内置 256 GiB eMMC；操作前必须先用外置 512 GiB 硬盘盒对 `/dev/mmcblk0` 完成全盘只读冷备份。

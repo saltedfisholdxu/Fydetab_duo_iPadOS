@@ -14,18 +14,19 @@ Porting **iPadOS 17.7.11 (21H461, `arm64`, XNU 10063.141.1)** onto the **Fyde In
 
 ---
 
-## Current Status (Real Hardware Verified)
+## Current Status (Real Hardware Verified — `boot-23`)
 
 | Subsystem | Driver / Component | Status | Real-Hardware Observation |
 | --- | --- | --- | --- |
 | **UEFI & 2.5K Display** | `uefi-fydetabduo` (`CsotDsiPanel`, `DwMipiDsi2Lib` & `Vop2Dxe` overrides) | ✅ Verified | EL1 handoff, 1600×2560 linear BGRX8888 GOP (`0xE6C20000`), exact integer `275.000 MHz` `V0PLL` (`1100 MHz / 4`), 40 kHz PWM14 backlight, 4096 MiB contiguous RAM above 4 GiB, folio keyboard works in DarwinBoot menu |
-| **XNU Kernel & SMP** | `xnu-10063.141.1` + `ArmCpu` (`smp=1`, `cpumask=31`) | ✅ Verified | 4× Cortex-A76 + boot Cortex-A55 active (`evb10: smp running 4 conduit 1`), boots iPadOS 17.7.11 userland cleanly |
+| **XNU Kernel, SMP & System Fixes** | `xnu-10063.141.1` + `ArmCpu` (`smp=1`, `cpumask=31`) + board XNU patches | ✅ Verified (`boot-18..21`) | 4× Cortex-A76 + boot Cortex-A55 active (`evb10: smp running 4 conduit 1`), 0-panic slide-to-power-off (`RB_HALT` -> lock-free RK806 SPI2 `DEV_OFF`), default `Asia/Shanghai` timezone, `com.apple.fairplayd.A2` disabled (fixes Settings → Name `Done` freeze), 4 UIKitCore portrait keyboard alignment `text_fixups` |
 | **microSD Root Storage & Logger** | `UniXNU-fydetabduo/package/Rk3588Sdmmc` (`0xFE2C0000`) | ✅ Verified | 4-bit DW-MSHC v2.70a + 512 MiB `FYDELOG2` persistent kernel ring logger; persistent 2 GiB APFS Data volume; internal eMMC (`0xFE2E0000`) disabled in DTS |
 | **Folio Keyboard & Touchpad** | `UniXNU-fydetabduo/package/FydetabUsb` (`0xFC8C0000`) + `FydetabHid` | ✅ Verified | Asserts `POGO_EN_SOC` (`GPIO0_D0`), hands off EHCI→OHCI, traverses `GL852G` (`05e3:0610`) Hub, polls `1c4f:007c` keyboard + touchpad + Home key live (`errors=0`) |
-| **In-Cell Touchscreen** | `FydetabPower` (`I2C4 0x48` HX83121A) + `FydetabHid` + `Vop2Dxe` | ✅ Verified (`boot-15`) | Exact `275.000 MHz` integer `V0PLL` + `LP2HS=0x8dd26` + post-`VIDEO_MODE` `TP_RST` unlock dual-chip TDDI cascade (`eb0=0x4 ok`, 10-finger HID + edge gestures); see [docs/TOUCHSCREEN_BRINGUP.md](docs/TOUCHSCREEN_BRINGUP.md) |
+| **In-Cell Touchscreen** | `FydetabPower` (`I2C4 0x48` HX83121A, 400 kHz, prio 92) + `FydetabHid` + `Vop2Dxe` | ✅ Verified (`boot-15..23`) | Exact `275.000 MHz` integer `V0PLL` + `LP2HS=0x8dd26` + post-`VIDEO_MODE` `TP_RST` unlock dual-chip TDDI cascade (`eb0=0x4 ok`, 10-finger HID + edge gestures, 400 kHz Fast Mode with 100 kHz fallback); see [docs/TOUCHSCREEN_BRINGUP.md](docs/TOUCHSCREEN_BRINGUP.md) |
 | **Display & Mali-G610 Metal GPU** | `FydetabDisplay`, `FydetabVopDirect`, `Mali`, `NativeMaliMetal.addon` | ✅ Verified | **Boots to iPadOS 17.7.11 Home Screen & Settings** at 60 Hz VOP2 zero-copy direct scanout with Mesa 26.1 PanVK + fat-LTO `metal2vulkan` (8 MiB compiler stack isolation) |
-| **Power, RTC & DVFS** | `FydetabPower` (`I2C5`/`I2C6`) + `Rk3588DvfsBoard` (`rk3588-dvfs=6`) | ✅ Verified | SBS smart battery (`0x0b`), SC8886 charger status (`0x6b`), HYM8563 RTC (`0x51`), and A55 / dual-A76 / GPU DVFS governors running on hardware (slide-to-power-off cut WIP) |
-| **Wi-Fi / BT & Audio** | `FydetabWifi` (`AP6275P` PCIe), `ES8323` (`I2C7 0x11`) | 🚧 In Progress (Stage 3C) | `FydetabWifi` verifies AP6275P PCIe Gen1 x1 `L0` link (`14e4:449d`, `chipid 0x1042aae8`); firmware download & ES8323 audio next (hardware map in [docs/hw-index/](docs/hw-index/)) |
+| **Audio (Speakers & 3.5 mm Jack)** | `FydetabAudio` (`ES8323` `I2C7 0x11` + `I2S0`) + `hal/Evb10AudioPlugIn.c` | ✅ Verified (`boot-22..23`) | Stereo speakers (`GPIO4_A5`) and 3.5 mm headphones (`GPIO4_A4`) with 200 ms debounced `GPIO1_C0` hot-plug switching, 12.288 MHz MCLK, CoreAudio HAL plug-in bundled in `NativeMaliMetal.addon`, 0 underruns (`boot-23`: 501k frames) |
+| **Hardware Volume Keys, Power, RTC & DVFS** | `FydetabPower` (`SARADC` ch1, `I2C5`/`I2C6`, `SPI2` RK806) + `FydetabHid` + `Rk3588DvfsBoard` | ✅ Verified (`boot-18..23`) | Hardware Vol+/Vol- via RK3588 SARADC v2 ch1 (`16..18 mV` / `415 mV` -> HID Consumer `0xE9`/`0xEA` -> live CoreAudio volume), SBS battery (`0x0b`), SC8886 charger status (`0x6b`), HYM8563 RTC (`0x51`), lock-free RK806 `DEV_OFF` shutdown, and `rk3588-dvfs=6` (A55 + dual-A76 + GPU) |
+| **Wi-Fi / BT & Remaining Peripherals** | `FydetabWifi` (`AP6275P` PCIe), `UART9` BT, `PDM1` DMIC, `LIS2DW12` | 🚧 In Progress (Stage 3C) | `FydetabWifi` verifies AP6275P PCIe Gen1 x1 `L0` link (`14e4:449d`, `chipid 0x1042aae8`); Wi-Fi firmware load & NIC driver next (hardware map in [docs/hw-index/](docs/hw-index/)) |
 
 ---
 
@@ -41,22 +42,26 @@ Fydetab_duo_iPadOS/
 │   ├── build.sh                 # Builds idblock.bin, unixnu-fydetabduo_EFI.itb, 8 MiB UEFI disk image
 │   └── .env.example             # Template for upstream edk2-rk3588 / UniXNU paths
 ├── UniXNU-fydetabduo/           # UniXNU schema v2 board repository (RK3588S / iPadOS 17.7.11)
-│   ├── board.toml               # Board metadata, userdata layout, archives, boot-args, ADT properties
+│   ├── board.toml               # Board metadata, userdata layout, archives, text_fixups, boot-args, ADT
 │   ├── configs/                 # fydetabduo_defconfig (Pass A) & fydetabduo_display_defconfig (Pass B)
 │   ├── dts/fydetabduo.dts       # Board DTS (&emmc disabled, sdmmc@fe2c0000 enabled)
-│   ├── patches/xnu/             # Board XNU patches (sdmmc personality + vendored evb10 userland hooks)
+│   ├── hal/                     # Evb10Audio.driver CoreAudio HAL plug-in (Evb10AudioPlugIn.c + Info.plist)
+│   ├── patches/xnu/             # Board XNU patches (sdmmc, RK806 halt/rootvnode, Asia/Shanghai tz, fairplayd)
 │   ├── package/
 │   │   ├── Rk3588Sdmmc/         # NativeSdmmc DW-MSHC driver + FYDELOG2 persistent ring logger + host unit test
 │   │   ├── FydetabUsb/          # OHCI + GL852G Hub + 1c4f:007c magnetic folio HID driver
-│   │   ├── FydetabPower/        # Himax HX83121A I2C4 touch + SBS battery + SC8886 + HYM8563 RTC
+│   │   ├── FydetabPower/        # Himax HX83121A 400 kHz touch + SARADC Vol+/Vol- + SBS/SC8886 + HYM8563 + RK806 power-off
+│   │   ├── FydetabAudio/        # Everest ES8323 (I2C7 0x11) + I2S0 audio driver with debounced jack hot-plug
 │   │   ├── FydetabDisplay/      # NativeLegacyDisplay (1600x2560 @2x)
 │   │   ├── FydetabVopDirect/    # Auto-detecting VOP2 IOMMU zero-copy scanout (32 MiB slots)
-│   │   ├── FydetabHid/          # NativeHidInput (10-finger touch digitizer + keyboard + touchpad mouse)
+│   │   ├── FydetabHid/          # NativeHidInput (10-finger touch + keyboard + touchpad + Consumer Vol+/Vol- keys)
 │   │   ├── Rk3588DvfsBoard.cpp  # Board DVFS rail definitions (RK806 + RK8602/RK8603) + touch boost hook
 │   │   ├── FydetabWifi/         # AP6275P (BCM43752) PCIe Gen1 x1 link & ChipCommon probe
 │   │   └── Mali/                # Cloned from Ken-u/Mali (Mali-G610 CSF kernel driver; see Downloads below)
-│   └── scripts/                 # Two-pass kernel build, ABI audits, 4-gate ESP packager, SD/LAN flashers
+│   ├── tests/                   # Host ASan/UBSan + plutil regression tests (test-launchd-disabled.py)
+│   └── scripts/                 # Two-pass kernel build, Audio HAL builder, 4-gate ESP packager, SD/LAN flashers
 ├── docs/
+│   ├── PITFALLS_AND_SOLUTIONS.md # Real-hardware RCA redlines & regression prevention checklist
 │   ├── TOUCHSCREEN_BRINGUP.md   # Full Himax HX83121A TDDI bring-up & CruLib V0PLL root-cause guide
 │   ├── hw-index/                # Authoritative Fydetab Duo bus, GPIO, interrupt & reference tree index
 │   └── hw-live-dump/            # Real Fydetab Duo hardware dumps & golden FydeOS VOP2/DSI/DSC registers
@@ -157,22 +162,19 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
    cd refs/UniXNU
    ./unixnu build userdata -D ../../UniXNU-fydetabduo --out "$UNIXNU_OUT" --ipsw "$UNIXNU_IPSW"
    ```
-2. **Prepare TrustCache & 2048 MiB raw APFS Data seed**:
-   - Without GPU addon (Phase 3A): use `original-static-system.bundle` (SHA-256 `7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7`).
-   - With Stage 3B `NativeMaliMetal.addon`: generate an owner TrustCache bundle (4 KiB `page_shift=12` checked) using `UniXNU-fydetabduo/scripts/make-owner-trust-bundle.py` and add its SHA-256 to `trust_cache_sha256` in `UniXNU-fydetabduo/board.toml`.
+2. **Build `Evb10Audio.driver` HAL plug-in & prepare 3-binary Owner TrustCache + Data seed**:
+   - Without GPU/audio addons: use `original-static-system.bundle` (SHA-256 `7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7`).
+   - With Stage 3B/3C `NativeMaliMetal.addon` + `Evb10Audio.driver`: build and merge the audio HAL plug-in + 3-binary owner TrustCache (`NativeMaliMetal`, `libvulkan_panfrost.dylib`, `Evb10Audio`, 4 KiB `page_shift=12` checked) via:
+     ```bash
+     python3 UniXNU-fydetabduo/scripts/build-fydetabduo-audio-hal.py
+     ```
+     (which stages macOS CoreAudio headers on the host before invoking `clang-20` inside Linux, merges `audio.addon` into `NativeMaliMetal.addon`, and updates `trust_cache_sha256` in `UniXNU-fydetabduo/board.toml`).
    - Create a trimmed 2048 MiB raw APFS Data seed (`owner-data-2048.trim.img`, volume UUID `3E8C2B1A-5D47-4F90-A6C3-9B1D7E0F2A48`, verified with `fsck_apfs -n` on macOS).
-3. **Build 256 MiB ESP (`payload.img`) and add boot menu variants**:
+3. **Package the 256 MiB ESP via the 4-Gate packager** (never call bare `./unixnu build payload` directly):
    ```bash
-   cd refs/UniXNU
-   ./unixnu build payload -D ../../UniXNU-fydetabduo --out "$UNIXNU_OUT" --ipsw "$UNIXNU_IPSW" \
-     --trust-cache /path/to/owner-mali-trust.bundle \
-     --gpu-addon /path/to/NativeMaliMetal.addon \
-     --data-ramdisk /path/to/owner-data-2048.trim.img \
-     --unique-chip-id 0xF1DE7AB035880001
-   python3 ../../UniXNU-fydetabduo/scripts/patch-fydetab-toml.py \
-     "$UNIXNU_OUT/fydetabduo/ipados-17.7.11-21H461/fydetabduo_display/payload/payload.img" \
-     --default xnu --timeout 8
+   UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh --publish
    ```
+   This enforces FAT32 payload completeness (Gate 1), `NGPUADD2` GPU + `Evb10Audio.driver` bundle validation (Gate 1b), cryptographic `payload.json` SHA-256 matches (Gate 2), ADT `fyde,fydetab-duo` / `home-button-type=2` checks (Gate 3), and `unixnu.toml` menu variants `< 1000` bytes (Gate 4).
 
 ---
 

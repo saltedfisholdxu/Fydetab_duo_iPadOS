@@ -44,7 +44,7 @@ CSOT `PNC357DB1-4`, native portrait `1600x2560`, physical dimensions `166 mm x 2
 - **GPIOs**: `himax,irq-gpio = GPIO1_B5`, `himax,rst-gpio = GPIO1_B4` (both pulled up in `touch_gpio` pinctrl; electrical LOW on `GPIO1_B4` resets the MCU).
 - **Coordinate range**: `0..1600` x `0..2560` (`report_type = 1`).
 - **Linux reference drivers**: `drivers/input/touchscreen/hxchipset/himax_ic_HX83121.c` (6.12 / noble) and openFyde `himax_tp` (`013-add-hxchip-touchscreen-driver.patch`).
-- **In this repo**: Working on real hardware (`boot-15`). Implemented in `UniXNU-fydetabduo/package/FydetabPower/FydetabPower.cpp` (I2C4 master + HX83121A stack reader) and `UniXNU-fydetabduo/package/FydetabHid/NativeHidInput.cpp` (10-finger `IOHIDDevice` + edge-tip gesture wrapper). Full bring-up write-up: [../TOUCHSCREEN_BRINGUP.md](../TOUCHSCREEN_BRINGUP.md).
+- **In this repo**: Working on real hardware (`boot-15`, upgraded to 400 kHz Fast Mode with 100 kHz fallback + priority 92 in `boot-18..23`). Implemented in `UniXNU-fydetabduo/package/FydetabPower/FydetabPower.cpp` (I2C4 master + HX83121A stack reader) and `UniXNU-fydetabduo/package/FydetabHid/NativeHidInput.cpp` (10-finger `IOHIDDevice` + edge-tip gesture wrapper). Full bring-up write-up: [../TOUCHSCREEN_BRINGUP.md](../TOUCHSCREEN_BRINGUP.md).
 
 ## Storage
 
@@ -71,7 +71,7 @@ CSOT `PNC357DB1-4`, native portrait `1600x2560`, physical dimensions `166 mm x 2
 ### RK806 PMIC
 
 - `SPI2` CS0 (`0xfeb20000`), compatible `rockchip,rk806`, `spi-max-frequency = 1000000`, IRQ `GPIO0_A7` (level-low).
-- Live FydeOS 6.12 leaves `RK806_SLEEP_CONFIG0 (0x62) = 0x88` (`PWRCTRL1_FUN = 0`, `GPIO0_A2` unclaimed) and powers off via SPI2 write `RK806_SYS_CFG3 (0x72) |= BIT(0)` (`DEV_OFF`).
+- Live FydeOS 6.12 leaves `RK806_SLEEP_CONFIG0 (0x62) = 0x88` (`PWRCTRL1_FUN = 0`, `GPIO0_A2` unclaimed) and powers off via SPI2 write `RK806_SYS_CFG3 (0x72) |= BIT(0)` (`DEV_OFF`). Verified 0-panic slide-to-power-off (`boot-18..23`) via pre-mapped lock-free `fydetab_backlight_off` + `fydetab_rk806_raw_rw` (`FydetabPower.cpp`) and `fydetab-rootvnode-cdir-ref.patch` / `fydetab-halt-system-off.patch` / `fydetab-halt-watchdog.patch`.
 - Supplies GPU (`vdd_gpu_s0` = `DCDC_REG1`, 0.55–0.95 V) and little CPU cluster (`vdd_cpu_lit_s0` = `DCDC_REG2`, 0.55–0.95 V). Big CPU clusters use external I2C0 bucks.
 
 ### Big CPU & NPU Regulators
@@ -99,13 +99,14 @@ CSOT `PNC357DB1-4`, native portrait `1600x2560`, physical dimensions `166 mm x 2
 - `HYM8563` (`0x51`, IRQ `GPIO0_B0` level-low): Real-time clock and 32.768 kHz external clock source for Wi-Fi/BT (`AP6275P`).
 - **In this repo**: `FydetabPower.cpp` (`hym8563Read` / `hym8563Write` -> `armdt_platform_clock_register`).
 
-## Audio (Planned)
+## Audio (Verified on Real Hardware — `boot-22..23`)
 
-Same codec and I2S bus as RK3588 EVB10, but different board GPIOs:
+Same codec and I2S bus as RK3588 EVB10, but **different board GPIOs** (WARNING: EVB10's `spk-con = GPIO4_A2` is Fydetab Duo's main `vcc_5v0` power rail — never toggle `GPIO4_A2` from audio code!):
 
-- `ES8388` / `ES8323` (`0x11` on `I2C7`), `MCLK = mclkout_i2s0` (`12.288 MHz`, `mclk-fs = 256`), CPU DAI `i2s0_8ch` (`i2s@fe470000`).
-- Speaker amp enable: `GPIO4_A5` (active-high); headphone enable: `GPIO4_A4` (active-high); headphone detect: `GPIO1_C0` (active-low); inline mic button: SARADC channel 3.
-- Outputs: headphone `LOUT1`/`ROUT1`, speaker `LOUT2`/`ROUT2`. Digital mic on `pdm1` (`pdm1m1_clk1` + `pdm1m1_sdi3`).
+- `ES8388` / `ES8323` (`0x11` on `I2C7`), `MCLK = mclkout_i2s0` (`12.288 MHz`, `mclk-fs = 256`), CPU DAI `i2s0_8ch` (`i2s@fe470000`), `PD_AUDIO` power domain enabled on demand, ES8323 `CHIPLOPOW1/2 (0x05/0x06)` cleared on init.
+- Speaker amp enable: `GPIO4_A5` (active-high); headphone enable: `GPIO4_A4` (active-high); headphone detect: `GPIO1_C0` (active-low, 200 ms debounced live hot-plug); inline mic button: SARADC channel 3.
+- Outputs: headphone `LOUT1`/`ROUT1`, speaker `LOUT2`/`ROUT2`. Digital mic on `pdm1` (`pdm1m1_clk1` + `pdm1m1_sdi3`, planned).
+- **In this repo**: `UniXNU-fydetabduo/package/FydetabAudio/FydetabAudio.cpp`, `UniXNU-fydetabduo/hal/Evb10AudioPlugIn.c`, and `UniXNU-fydetabduo/scripts/build-fydetabduo-audio-hal.py` (merged into `NativeMaliMetal.addon` + verified by `pack-fydetabduo-esp.sh` Gate 1b & Gate 4).
 
 ## Wi-Fi & Bluetooth (`AP6275P` / `BCM43752A2`)
 
@@ -138,7 +139,7 @@ Wi-Fi is connected over **PCIe** (`pcie2x1l2`), **not SDIO** (`mmc@fe2d0000` is 
 
 | Device | Bus / Channel | Pins | Notes |
 | --- | --- | --- | --- |
-| Volume Keys | `SARADC` ch 1 | 1.8 V idle; Vol+ 20 mV, Vol- 500 mV | `adc-keys` |
+| Volume Keys | `SARADC` ch 1 (`0xfec10000`) | Idle ~1798 mV; Vol+ ~16–18 mV (`<260 mV`), Vol- ~415 mV (`260..1150 mV`) | Verified (`boot-23`): `FydetabPower.cpp` `keysThread` -> `NativeHidInput` Report 2 (`0xE9`/`0xEA`) |
 | Hall Sensor | `hall-mh248` | `GPIO0_D3` (both edges) | `hall-mh248-fyde` |
 | Accelerometer | `I2C3` `0x19` (`lis2dw12`) | IRQ `GPIO1_D3` (level-low) | `i2c3m1` |
 | Fingerprint | `SPI3` `madev@0` | IRQ `GPIO3_B0`, power `GPIO1_B0`, reset `GPIO3_B1` | `microarray,microarray-fp` |
@@ -152,8 +153,9 @@ Wi-Fi is connected over **PCIe** (`pcie2x1l2`), **not SDIO** (`mmc@fe2d0000` is 
 | Panel power, DCS & DSI timing | `uefi-fydetabduo/UniXNUFydetabDuo/Library/RockchipPlatformLib/CsotDsiPanel.c`, `Override/DwMipiDsi2Lib/DwMipiDsi2Lib.c`, `Override/Vop2Dxe/Vop2Dxe.c` |
 | Pogo power & PMIC init | `uefi-fydetabduo/UniXNUFydetabDuo/Library/RockchipPlatformLib/RockchipPlatformLib.c` |
 | microSD & persistent `FYDELOG2` | `UniXNU-fydetabduo/package/Rk3588Sdmmc/NativeSdmmc.cpp` |
-| Touchscreen, Battery, Charger, RTC | `UniXNU-fydetabduo/package/FydetabPower/FydetabPower.cpp` |
-| Touch / Keyboard / Touchpad HID | `UniXNU-fydetabduo/package/FydetabHid/NativeHidInput.cpp` |
+| Touchscreen, SARADC Vol Keys, Battery, Charger, RTC, RK806 Shutdown | `UniXNU-fydetabduo/package/FydetabPower/FydetabPower.cpp` |
+| Touch / Keyboard / Touchpad / Consumer Vol HID | `UniXNU-fydetabduo/package/FydetabHid/NativeHidInput.cpp` |
+| ES8323 / I2S0 Audio Driver & CoreAudio HAL | `UniXNU-fydetabduo/package/FydetabAudio/FydetabAudio.cpp`, `UniXNU-fydetabduo/hal/Evb10AudioPlugIn.c` |
 | Folio OHCI + Hub USB | `UniXNU-fydetabduo/package/FydetabUsb/NativeUsb.cpp` |
 | CPU / GPU DVFS rails | `UniXNU-fydetabduo/package/Rk3588DvfsBoard.cpp` |
 | AP6275P PCIe probe | `UniXNU-fydetabduo/package/FydetabWifi/FydetabWifi.cpp` |
