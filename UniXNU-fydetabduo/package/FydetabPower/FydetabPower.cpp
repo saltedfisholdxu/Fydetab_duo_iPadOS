@@ -25,6 +25,8 @@
 #include <string.h>
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
+extern "C" void thread_set_thread_name(thread_t thread, const char *name);
 extern "C" void armdt_platform_clock_register(int (*read)(uint64_t *seconds), void (*set)(uint64_t seconds)) __attribute__((weak_import));
 
 // Strong touch-screen seqlock symbols consumed by NativeHidInput (overriding weak stubs in FydetabHidProbe.cpp).
@@ -356,9 +358,12 @@ void initHardwareClocksAndMux(bool wantI2c4, bool wantI2c5, bool wantI2c6) {
       wr32(gBusIoc, kBusIocGpio1AL, (0xff00u << 16) | 0x9900u);  // GPIO1_PA2/PA3 = func 9 (i2c4m3)
       wr32(gBusIoc, kBusIocGpio1BH, (0x00ffu << 16) | 0x0000u);  // GPIO1_PB4/PB5 = func 0 (Himax RST/IRQ GPIO)
     }
-    // Read CLK_I2C4_SEL (CRU_CLKSEL_CON38 bit 9: 0=100 MHz, 1=200 MHz) and run at 100 kHz matching Linux DTS default.
+    // Read CLK_I2C4_SEL (CRU_CLKSEL_CON38 bit 9: 0=100 MHz, 1=200 MHz). Default 400 kHz Fast Mode (overridable via fydetab-touch-khz).
     const uint32_t i2c4ClkHz = (gCru && ((rd32(gCru, kCruClkSel38) >> 9) & 1u)) ? 200000000u : 100000000u;
-    gI2c4.init(kI2c4Base, 100, i2c4ClkHz);
+    unsigned touchKhz = 400;
+    PE_parse_boot_argn("fydetab-touch-khz", &touchKhz, sizeof(touchKhz));
+    if (touchKhz < 50u || touchKhz > 400u) touchKhz = 400u;
+    gI2c4.init(kI2c4Base, touchKhz, i2c4ClkHz);
   }
   if (wantI2c5) {
     ungateCruClock(172);  // PCLK_I2C5_GATE
@@ -1072,19 +1077,27 @@ void touchThread(void *, wait_result_t) {
   wr32(gGpio1, kGpioSwportDrL,  (1u << (12 + 16)) | (1u << 12));
   wr32(gGpio1, kGpioSwportDdrL, (1u << (12 + 16)) | (1u << 12) | (1u << (13 + 16)));
 
+  unsigned touchDiag = 0;
+  PE_parse_boot_argn("fydetab-touch-diag", &touchDiag, sizeof(touchDiag));
+
   {
     const uint32_t preDr = rd32(gGpio1, kGpioSwportDrL);
     const uint32_t preDdr = rd32(gGpio1, kGpioSwportDdrL);
     const uint32_t preExt = rd32(gGpio1, kGpioExtPort);
     uint8_t preAckByte = 0;
-    const bool preAck = hxBusRead(0x13, &preAckByte, 1, true);
+    bool preAck = hxBusRead(0x13, &preAckByte, 1, true);
+    if (!preAck && gI2c4.targetKhz > 100u) {
+      printf("fydetab-touch: no ACK at %u kHz, falling back to 100 kHz\n", gI2c4.targetKhz);
+      gI2c4.targetKhz = 100u;
+      preAck = hxBusRead(0x13, &preAckByte, 1, true);
+    }
     if (preAck) {
       uint32_t ps = 0, pr = 0, pd = 0, pdd = 0, pre = 0;
       uint32_t pec = 0, pf0 = 0, pf4 = 0, pf8 = 0, pfc = 0;
       hxReadDiagRegs(&ps, &pr, &pd, &pdd, &pre);
       hxReadTraceRegs(&pec, &pf0, &pf4, &pf8, &pfc);
-      printf("fydetab-touch: attach ack=1 dr=%#x ddr=%#x ext=%#x st=%#x rel=%#x dbg=%#x dd=%#x rst=%#x ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x\n",
-             preDr, preDdr, preExt, ps, pr, pd, pdd, pre, pec, pf0, pf4, pf8, pfc);
+      printf("fydetab-touch: attach %ukHz ack=1 dr=%#x ddr=%#x ext=%#x st=%#x rel=%#x dbg=%#x dd=%#x rst=%#x ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x\n",
+             gI2c4.targetKhz, preDr, preDdr, preExt, ps, pr, pd, pdd, pre, pec, pf0, pf4, pf8, pfc);
     } else {
       printf("fydetab-touch: attach ack=0 dr=%#x ddr=%#x ext=%#x\n", preDr, preDdr, preExt);
       printf("fydetab-touch: Himax @ I2C4 0x48 did not ACK (CLK=%uMHz CLKDIV=%#x EXT=%#x)\n",
@@ -1111,28 +1124,27 @@ void touchThread(void *, wait_result_t) {
   }
 
   uint32_t state = 0, reload = 0xffffffffu, dbgMsg = 0, ddSt = 0, rstEvt = 0;
-  uint32_t casc = 0, cpReg = 0, f4Reg = 0, f8Reg = 0, fcReg = 0;
   uint32_t fwVer = 0xffffffffu, cfgVer = 0xffffffffu, cidVer = 0xffffffffu;
-  uint32_t rxtx = 0xffffffffu, maxpt = 0xffffffffu, xyres = 0xffffffffu;
   hxReadDiagRegs(&state, &reload, &dbgMsg, &ddSt, &rstEvt);
-  hxReadTraceRegs(&casc, &cpReg, &f4Reg, &f8Reg, &fcReg);
   (void)hxRegRead(0x10007004u, &fwVer);
   (void)hxRegRead(0x10007084u, &cfgVer);
   (void)hxRegRead(0x10007000u, &cidVer);
-  (void)hxRegRead(0x100070f4u, &rxtx);
-  (void)hxRegRead(0x100070f8u, &maxpt);
-  (void)hxRegRead(0x100070fcu, &xyres);
-  printf("fydetab-touch: ready st=%#x rel=%#x fw=%#x cfg=%#x cid=%#x dbg=%#x dd=%#x rst=%#x info=%#x/%#x/%#x irq=%u\n",
-         state, reload, fwVer, cfgVer, cidVer, dbgMsg, ddSt, rstEvt,
-         rxtx, maxpt, xyres, (rd32(gGpio1, kGpioExtPort) >> 13) & 1u);
-  printf("fydetab-touch: trace0 ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x\n",
-         casc, cpReg, f4Reg, f8Reg, fcReg);
-  hxLogExtendedDiag("init", true);
+  printf("fydetab-touch: ready %ukHz st=%#x rel=%#x fw=%#x cfg=%#x cid=%#x dbg=%#x dd=%#x rst=%#x irq=%u\n",
+         gI2c4.targetKhz, state, reload, fwVer, cfgVer, cidVer, dbgMsg, ddSt, rstEvt,
+         (rd32(gGpio1, kGpioExtPort) >> 13) & 1u);
+  const bool verboseDiag = (touchDiag != 0) || ((eb0 & 0xffu) != 4u);
+  if (verboseDiag) {
+    uint32_t casc = 0, cpReg = 0, f4Reg = 0, f8Reg = 0, fcReg = 0;
+    hxReadTraceRegs(&casc, &cpReg, &f4Reg, &f8Reg, &fcReg);
+    printf("fydetab-touch: trace0 ec=%#x f0=%#x f4=%#x f8=%#x fc=%#x\n",
+           casc, cpReg, f4Reg, f8Reg, fcReg);
+    hxLogExtendedDiag("init", true);
+  }
 
-  // Sample live NDS32 firmware step progression (+120/350/700/1000 ms) while IRQ stays idle high.
+  // Sample live NDS32 firmware step progression (+120/350/700/1000 ms) only in diagnostic/fallback mode.
   const uint64_t readyUs = nowUs();
   static constexpr unsigned kTraceMs[4] = {120, 350, 700, 1000};
-  unsigned traceIdx = 0;
+  unsigned traceIdx = verboseDiag ? 0u : 4u;
 
   uint8_t buf[128] = {};
   unsigned active = 0;
@@ -1364,6 +1376,7 @@ extern "C" void native_touch_set_sink(void (*sink)(void *), void *ctx) {
   gTouchSink = sink;
 }
 
+
 extern "C" void fydetab_rtc_early_init(void) {
   if (gRtcRegistered) return;
   unsigned enabled = 1;
@@ -1408,6 +1421,10 @@ extern "C" void fydetab_power_start(void) {
   PE_parse_boot_argn("fydetab-touch", &touchOn, sizeof(touchOn));
   if (touchOn) {
     thread_t t = nullptr;
-    if (kernel_thread_start(touchThread, nullptr, &t) == KERN_SUCCESS && t) thread_deallocate(t);
+    if (kernel_thread_start_priority(touchThread, nullptr, 92, &t) == KERN_SUCCESS && t) {
+      thread_set_thread_name(t, "fydetab-touch");
+      thread_deallocate(t);
+    }
   }
+
 }
