@@ -23,3 +23,9 @@ fydetab-halt-watchdog.patch
 # without it, union-mounting SystemCryptex over "/" causes checkdirs() to release
 # disk5s1's root vnode twice for 1 ref, panicking vnode_rele_ext (-1) on shutdown.
 fydetab-rootvnode-cdir-ref.patch
+# Replace Apple's factory US/Pacific localtime symlink on /private/var with Asia/Shanghai
+# (overridable via fydetab-tz=<Zone|0>; preserves non-default user timezone choices).
+fydetab-default-timezone.patch
+# Disable com.apple.fairplayd.A2 in launchd disabled.plist so its status-0 exit loop does not
+# deadlock lockdownd (SetDeviceName UI freeze) and AppleMediaServices FairPlay clients.
+fydetab-disable-fairplayd.patch

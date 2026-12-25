@@ -1,0 +1,277 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10628,6 +10628,266 @@
+ 	printf("fydetab: timezone: localtime -> %s (was '%s', err=%d)\n", target, cur[0] ? cur : "<none>", err);
+ }
+ 
++static const char *
++fydetab_mem_find_first(const char *hay, size_t hlen, const char *needle)
++{
++	size_t nlen = strlen(needle);
++	if (nlen == 0 || nlen > hlen) {
++		return NULL;
++	}
++	for (size_t i = 0; i <= hlen - nlen; i++) {
++		if (memcmp(hay + i, needle, nlen) == 0) {
++			return hay + i;
++		}
++	}
++	return NULL;
++}
++
++static const char *
++fydetab_mem_find_last(const char *hay, size_t hlen, const char *needle)
++{
++	size_t nlen = strlen(needle);
++	if (nlen == 0 || nlen > hlen) {
++		return NULL;
++	}
++	for (size_t i = hlen - nlen + 1; i > 0; i--) {
++		if (memcmp(hay + (i - 1), needle, nlen) == 0) {
++			return hay + (i - 1);
++		}
++	}
++	return NULL;
++}
++
++/*
++ * Ensure launchd disabled.plist XML maps <key>com.apple.fairplayd.A2</key> to <true/>.
++ * Returns:
++ *   0  -> already satisfied (no rewrite needed)
++ *   1  -> updated XML written to out (*out_len bytes)
++ *  -1  -> out_cap too small
++ */
++static int
++fydetab_plist_ensure_disabled_key(const char *src, size_t src_len,
++    char *out, size_t out_cap, size_t *out_len, const char **mode_out)
++{
++	static const char key_tag[] = "<key>com.apple.fairplayd.A2</key>";
++	static const char entry[] = "\t<key>com.apple.fairplayd.A2</key>\n\t<true/>\n";
++	static const char expanded_dict[] = "<dict>\n\t<key>com.apple.fairplayd.A2</key>\n\t<true/>\n</dict>";
++	static const char canonical[] =
++	    EVB10_PL_HEAD
++	    EVB10_PL_TRUE("com.apple.fairplayd.A2")
++	    EVB10_PL_TAIL;
++	const size_t key_len = sizeof(key_tag) - 1;
++	const size_t entry_len = sizeof(entry) - 1;
++	const size_t expanded_len = sizeof(expanded_dict) - 1;
++	const size_t canonical_len = sizeof(canonical) - 1;
++
++	if (src != NULL && src_len > 0 && fydetab_mem_find_first(src, src_len, "<plist") != NULL) {
++		const char *end = src + src_len;
++		const char *kpos = fydetab_mem_find_first(src, src_len, key_tag);
++		if (kpos != NULL) {
++			const char *v = kpos + key_len;
++			while (v < end && (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r')) {
++				v++;
++			}
++			if ((size_t)(end - v) >= 7 && memcmp(v, "<true/>", 7) == 0) {
++				*out_len = 0;
++				*mode_out = "already";
++				return 0;
++			}
++			if ((size_t)(end - v) >= 8 && memcmp(v, "<false/>", 8) == 0) {
++				size_t prefix = (size_t)(v - src);
++				size_t suffix = (size_t)(end - (v + 8));
++				size_t need = prefix + 7 + suffix;
++				if (need > out_cap) {
++					return -1;
++				}
++				memcpy(out, src, prefix);
++				memcpy(out + prefix, "<true/>", 7);
++				memcpy(out + prefix + 7, v + 8, suffix);
++				*out_len = need;
++				*mode_out = "flipped-false";
++				return 1;
++			}
++		} else {
++			const char *close_dict = fydetab_mem_find_last(src, src_len, "</dict>");
++			if (close_dict != NULL) {
++				size_t prefix = (size_t)(close_dict - src);
++				size_t suffix = (size_t)(end - close_dict);
++				size_t need = prefix + entry_len + suffix;
++				if (need > out_cap) {
++					return -1;
++				}
++				memcpy(out, src, prefix);
++				memcpy(out + prefix, entry, entry_len);
++				memcpy(out + prefix + entry_len, close_dict, suffix);
++				*out_len = need;
++				*mode_out = "spliced-dict";
++				return 1;
++			}
++			size_t empty_len = 7;
++			const char *empty_dict = fydetab_mem_find_first(src, src_len, "<dict/>");
++			if (empty_dict == NULL) {
++				empty_len = 8;
++				empty_dict = fydetab_mem_find_first(src, src_len, "<dict />");
++			}
++			if (empty_dict != NULL) {
++				size_t prefix = (size_t)(empty_dict - src);
++				size_t suffix = (size_t)(end - (empty_dict + empty_len));
++				size_t need = prefix + expanded_len + suffix;
++				if (need > out_cap) {
++					return -1;
++				}
++				memcpy(out, src, prefix);
++				memcpy(out + prefix, expanded_dict, expanded_len);
++				memcpy(out + prefix + expanded_len, empty_dict + empty_len, suffix);
++				*out_len = need;
++				*mode_out = "expanded-empty-dict";
++				return 1;
++			}
++		}
++	}
++
++	if (canonical_len > out_cap) {
++		return -1;
++	}
++	memcpy(out, canonical, canonical_len);
++	*out_len = canonical_len;
++	if (src == NULL) {
++		*mode_out = "created";
++	} else if (src_len == 0) {
++		*mode_out = "replaced-empty";
++	} else {
++		*mode_out = "replaced-nonxml";
++	}
++	return 1;
++}
++
++/*
++ * On non-Apple hardware, com.apple.fairplayd.A2 (KeepAlive=true) exits immediately
++ * with status 0 without checking in on its Mach services (com.apple.fairplayd,
++ * com.apple.unfreed). launchd keeps those Mach receive rights alive and respawns it
++ * forever, permanently deadlocking lockdownd (create_cesm_context -> FairPlayGetHWInfo)
++ * before it opens /var/run/lockdown.sock — which freezes Settings -> About -> Name -> done
++ * and AppleMediaServices FairPlay clients. Disabling com.apple.fairplayd.A2 in launchd's
++ * disabled.plist lets bootstrap_look_up fail fast so lockdownd serves requests normally.
++ * Escape hatch: fydetab-disable-fairplay=0.
++ */
++static void
++fydetab_launchd_disabled_policy(proc_t p, user_addr_t scratch)
++{
++	static const char plist_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
++	static const char migrated_path[] = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
++	int disable_fp = 1;
++
++	if (evb10_data_status != 0) {
++		return;
++	}
++	(void) PE_parse_boot_argn("fydetab-disable-fairplay", &disable_fp, sizeof(disable_fp));
++	if (!disable_fp) {
++		printf("fydetab: launchd: fydetab-disable-fairplay=0, keeping disabled.plist untouched\n");
++		return;
++	}
++
++	vfs_context_t ctx = vfs_context_current();
++	struct evb10_copy copy = {.p = p, .scratch = scratch, .ctx = ctx};
++	(void) evb10_copy_ensure_dir(&copy, "/private/var/db", 0755, 0, 0);
++	(void) evb10_copy_ensure_dir(&copy, "/private/var/db/com.apple.xpc.launchd", 0755, 0, 0);
++
++	char *in_buf = NULL;
++	size_t in_alloc = 0;
++	size_t in_len = 0;
++	bool existed = false;
++	vnode_t vp = NULLVP;
++	int open_err = vnode_open(plist_path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (open_err == 0) {
++		existed = true;
++		if (vnode_vtype(vp) != VREG) {
++			printf("fydetab: launchd: %s is non-regular (type=%d), skipping\n", plist_path, (int)vnode_vtype(vp));
++			vnode_close(vp, FREAD, ctx);
++			return;
++		}
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_data_size);
++		int attr_err = vnode_getattr(vp, &va, ctx);
++		if (attr_err != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size)) {
++			printf("fydetab: launchd: getattr(%s) failed (%d), skipping\n", plist_path, attr_err);
++			vnode_close(vp, FREAD, ctx);
++			return;
++		}
++		if (va.va_data_size > 65536) {
++			printf("fydetab: launchd: %s too large (%llu B), skipping\n", plist_path, (unsigned long long)va.va_data_size);
++			vnode_close(vp, FREAD, ctx);
++			return;
++		}
++		in_len = (size_t)va.va_data_size;
++		in_alloc = in_len + 1;
++		in_buf = kalloc_data(in_alloc, Z_WAITOK);
++		if (!in_buf) {
++			vnode_close(vp, FREAD, ctx);
++			printf("fydetab: launchd: OOM reading %s\n", plist_path);
++			return;
++		}
++		if (in_len > 0) {
++			int resid = 0;
++			int rerr = vn_rdwr(UIO_READ, vp, (caddr_t)in_buf, (int)in_len, 0, UIO_SYSSPACE, IO_NOAUTH,
++			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			if (rerr != 0 || resid != 0) {
++				printf("fydetab: launchd: read(%s) failed (err=%d resid=%d), skipping\n", plist_path, rerr, resid);
++				kfree_data(in_buf, in_alloc);
++				vnode_close(vp, FREAD, ctx);
++				return;
++			}
++		}
++		in_buf[in_len] = '\0';
++		vnode_close(vp, FREAD, ctx);
++	} else if (open_err != ENOENT) {
++		printf("fydetab: launchd: open(%s) failed (%d), skipping\n", plist_path, open_err);
++		return;
++	}
++
++	size_t out_cap = in_len + 512;
++	char *out_buf = kalloc_data(out_cap, Z_WAITOK);
++	if (!out_buf) {
++		if (in_buf) {
++			kfree_data(in_buf, in_alloc);
++		}
++		printf("fydetab: launchd: OOM allocating output buffer\n");
++		return;
++	}
++
++	size_t out_len = 0;
++	const char *mode = "unknown";
++	int rc = fydetab_plist_ensure_disabled_key(existed ? in_buf : NULL, in_len, out_buf, out_cap, &out_len, &mode);
++	int write_err = 0;
++	if (rc == 1) {
++		if (existed && in_len > 0 && strcmp(mode, "replaced-nonxml") == 0) {
++			printf("fydetab: launchd: existing disabled.plist non-XML (%zu B, head=%02x%02x%02x%02x), rewriting XML\n",
++			    in_len, (unsigned char)in_buf[0],
++			    in_len > 1 ? (unsigned char)in_buf[1] : 0,
++			    in_len > 2 ? (unsigned char)in_buf[2] : 0,
++			    in_len > 3 ? (unsigned char)in_buf[3] : 0);
++		}
++		write_err = evb10_write_bytes(&copy, plist_path, out_buf, out_len, 0644, 0, 0);
++	}
++
++	int mig_err = 0;
++	vnode_t mvp = NULLVP;
++	if (vnode_lookup(migrated_path, VNODE_LOOKUP_NOFOLLOW, &mvp, ctx) != 0) {
++		mig_err = evb10_write_bytes(&copy, migrated_path, "", 0, 0644, 0, 0);
++	} else {
++		vnode_put(mvp);
++	}
++
++	printf("fydetab: launchd: disabled com.apple.fairplayd.A2 (mode=%s, prev=%ld, new=%zu, err=%d, migrated_err=%d)\n",
++	    mode, existed ? (long)in_len : -1L, rc == 1 ? out_len : in_len, write_err, mig_err);
++
++	kfree_data(out_buf, out_cap);
++	if (in_buf) {
++		kfree_data(in_buf, in_alloc);
++	}
++}
++
+ int evb10_userland_prepare(proc_t p, user_addr_t scratch);
+ 
+ int
+@@ -10706,6 +10966,7 @@
+ 		evb10_data_status = evb10_data_mount(p, scratch);
+ 		printf("evb10: Data: stage %d status %d\n", evb10_data_stage, evb10_data_status);
+ 		fydetab_timezone_default(p, scratch);
++		fydetab_launchd_disabled_policy(p, scratch);
+ 	}
+ 	int exec_arg = 0;
+ 	if (PE_parse_boot_argn("evb10-exec", &exec_arg, sizeof(exec_arg)) && exec_arg) {
