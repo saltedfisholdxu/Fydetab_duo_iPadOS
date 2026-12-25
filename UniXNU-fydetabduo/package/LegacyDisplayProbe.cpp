@@ -796,6 +796,7 @@ extern "C" void mali_start(void);
 // UniXNU-rk3588-common: Cortex-A76 / A55 / GPU governors (rk3588-dvfs=6).
 extern "C" void rk3588_dvfs_start(void);
 extern "C" void fydetab_wifi_start(void);
+extern "C" void fydetab_audio_start(void);
 void native_legacy_display_late_probe(void);
 extern void native_keystore_probe(void);
 static void legacy_late_probe_body(void);
@@ -811,6 +812,7 @@ static void legacy_late_probe_body(void) {
     mali_start();
     rk3588_dvfs_start();
     fydetab_wifi_start();
+    fydetab_audio_start();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");

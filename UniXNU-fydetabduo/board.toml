@@ -46,6 +46,7 @@ archives = [
   "build-fydetabduo-display.py",
   "build-rk3588-dvfs.py kits/fydetabduo/Rk3588DvfsBoard.cpp",
   "build-fydetabduo-drivers.py FydetabWifi",
+  "build-fydetabduo-drivers.py FydetabAudio",
 ]
 
 [payload]
@@ -57,7 +58,7 @@ dram_size = "0xF8000000"
 panic_screen = false
 trust_cache_sha256 = [
   "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
-  "1fe657a74f0da26c734e5c783cc9a984cbb5c95667865457939d45524a8b4811",
+  "81c9ee6e13573045dfbf9bdb69979d1bb850dd44af5d6bc767f80075dc2083ef",
 ]
 # Preserve all 4 ipados-17.7.11-21H461 profile text_fixups (profiles.py replaces lists rather than appending),
 # plus 4 UIKitCore keyboard fixups for Fydetab Duo's 16:10 800x1280 pt portrait screen:
@@ -81,7 +82,6 @@ text_fixups = [
   "dyld_shared_cache_arm64.03,348d4cc,ffc301d1f65704a9,00008052c0035fd6",
 ]
 
-
 # Phase 3 default boot arguments (under 1000-byte limit):
 #   console  : -v serial=3 vc_mirror=1 (auto hands screen to UI when NativeLegacyDisplay starts)
 #   storage  : sdmmc=4 persistent 2048 MiB Data window on microSD (internal eMMC disabled in DTS)
@@ -104,7 +104,6 @@ kernel_args = [
   "sdmmc-data-persist=1",
   "smp=1",
   "armcpu-self-ipi=1",
-  "armcpu-mmio-sgi=0",
   "cpumask=31",
   "sched-slowcpus=240",
   "wdt-kick=1800",
@@ -130,6 +129,7 @@ kernel_args = [
   "mali=8",
   "mali-metal=1",
   "evb10-gpu-addon=1",
+  "evb10-audio-hal=1",
   "mali-sched-wait=2",
   "mali-ycbcr-filter=device",
   "mali-aflush=1",

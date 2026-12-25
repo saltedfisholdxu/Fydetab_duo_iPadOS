@@ -12,6 +12,8 @@ TOML = "::/EFI/UniXNU/unixnu.toml"
 
 VARIANTS = (
     ("xnu-gui-log", "iPadOS (GUI + Log)", {"fydetab-vc-keep": "1"}),
+    ("xnu-diag", "iPadOS (Diag Audio)", {"fydetab-vc-keep": "1", "evb10-ps": "15", "evb10-bt": "audiomxd"}),
+    ("xnu-audio-test", "iPadOS (Audio Tone)", {"fydetab-vc-keep": "1", "evb10-audio-selftest": "5"}),
     ("xnu-cpu-fb", "iPadOS (CPU FB)", {"rk3588-vop-direct": "0"}),
     ("xnu-ram", "iPadOS (RAM Data)", {"sdmmc-data-persist": "0", "sdmmc-data-size": "512"}),
     ("xnu-console", "Console + Kbd", {"offline-legacy-register": "0", "fydetab-vc-keep": "1", "fydetab-usb-echo": "1", "evb10-ps": "15"}),

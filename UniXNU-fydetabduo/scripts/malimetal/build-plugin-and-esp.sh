@@ -76,13 +76,43 @@ for name, mode, data in files:
     print(f'{mode:o} {len(data):>10} {name}')
 print(f'wrote {output}: {len(files)} files, {len(blob)} bytes')
 PY
+cp -f "$OUT/NativeMaliMetal.addon" "$OUT/NativeMaliMetal-only.addon"
+
+AUDIO_EXE=/Volumes/UnixnuWork/audio-out/Evb10Audio.driver/Evb10Audio
+AUDIO_ADDON=/Volumes/UnixnuWork/audio-out/audio.addon
+TRUST_INPUTS=("$BUNDLE/NativeMaliMetal" "$BUNDLE/libvulkan_panfrost.dylib")
+if [ -f "$AUDIO_ADDON" ] && [ -f "$AUDIO_EXE" ]; then
+  echo "=== [2b/4] Merging Evb10Audio.driver addon into NativeMaliMetal.addon ==="
+  python3 - "$OUT/NativeMaliMetal.addon" "$OUT/NativeMaliMetal-only.addon" "$AUDIO_ADDON" <<'PY'
+import struct, sys
+from pathlib import Path
+seen, body = set(), b''
+for p in sys.argv[2:]:
+    data = Path(p).read_bytes()
+    assert data[:8] == b'NGPUADD2'
+    count, _, total = struct.unpack_from('<IIQ', data, 8)
+    assert total == len(data)
+    at = 24
+    for _ in range(count):
+        nlen, _, _, packed = struct.unpack_from('<IIQQ', data, at)
+        start = at; at += 24
+        name = data[at:at + nlen - 1].decode()
+        assert name not in seen, f'duplicate {name}'
+        seen.add(name)
+        at += ((nlen + 7) & ~7) + ((packed + 7) & ~7)
+        body += data[start:at]
+Path(sys.argv[1]).write_bytes(b'NGPUADD2' + struct.pack('<IIQ', len(seen), 0, 24 + len(body)) + body)
+print(f'merged {sys.argv[1]}: {len(seen)} files')
+PY
+  TRUST_INPUTS+=("$AUDIO_EXE")
+fi
 
 echo "=== [3/4] Building owner TrustCache bundle ==="
 TRUST_OUT=/Volumes/XW-Data/fydetab-unixnu/artifacts/owner-mali-trust.bundle
 TRUST_LOG="$(python3 "$DEVICE/scripts/make-owner-trust-bundle.py" \
   --original /Volumes/XW-Data/fydetab-unixnu/artifacts/original-static-system.bundle \
   --output "$TRUST_OUT" \
-  "$BUNDLE/NativeMaliMetal" "$BUNDLE/libvulkan_panfrost.dylib")"
+  "${TRUST_INPUTS[@]}")"
 echo "$TRUST_LOG"
 SHA="$(echo "$TRUST_LOG" | sed -n 's/^sha256 \([0-9a-f]\{64\}\)$/\1/p')"
 [ -n "$SHA" ] || { echo "ERROR: failed to read trust bundle sha256" >&2; exit 1; }

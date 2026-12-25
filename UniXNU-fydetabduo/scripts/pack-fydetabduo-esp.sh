@@ -109,6 +109,24 @@ if missing:
     raise SystemExit(f"FATAL [Gate 1]: missing/empty files in ESP ::/EFI/UniXNU/Payloads/: {missing}")
 print("  [PASS Gate 1] FAT32 Payloads:", ", ".join(f"{k}={present[k]}B" for k in required_files))
 
+# Gate 1b: Validate NGPUADD2 structure and ensure Evb10Audio.driver is bundled when evb10-audio-hal=1 is configured
+addon_raw = open(gpu_addon, "rb").read()
+if len(addon_raw) < 24 or addon_raw[:8] != b"NGPUADD2":
+    raise SystemExit("FATAL [Gate 1b]: gpu_addon is not a valid NGPUADD2 archive")
+acount, _, atotal = struct.unpack_from("<IIQ", addon_raw, 8)
+if atotal != len(addon_raw):
+    raise SystemExit(f"FATAL [Gate 1b]: NGPUADD2 length mismatch {atotal} != {len(addon_raw)}")
+addon_names = []
+at = 24
+for _ in range(acount):
+    nlen, _, _, packed = struct.unpack_from("<IIQQ", addon_raw, at)
+    at += 24
+    addon_names.append(addon_raw[at : at + nlen - 1].decode("utf-8", "replace"))
+    at += ((nlen + 7) & ~7) + ((packed + 7) & ~7)
+if "addons/NativeMaliMetal.bundle/NativeMaliMetal" not in addon_names:
+    raise SystemExit(f"FATAL [Gate 1b]: NativeMaliMetal missing from NGPUADD2 ({addon_names})")
+print(f"  [PASS Gate 1b] NGPUADD2 entries ({len(addon_names)}): {', '.join(addon_names)}")
+
 # Gate 2: payload.json must have non-null cryptographic SHA-256 matches for all artifacts
 with open(payload_json, "r") as f:
     meta = json.load(f)
@@ -167,6 +185,10 @@ for b in blocks:
                 raise SystemExit(f"FATAL [Gate 4]: XNU entry '{eid}' missing {must_ref}!")
 if want_default not in ids:
     raise SystemExit(f"FATAL [Gate 4]: default entry '{want_default}' not in {ids}")
+if "evb10-audio-hal=1" in toml_text:
+    for req_audio in ("audio/Evb10Audio.driver/Evb10Audio", "audio/Evb10Audio.driver/Info.plist"):
+        if req_audio not in addon_names:
+            raise SystemExit(f"FATAL [Gate 4]: unixnu.toml enables evb10-audio-hal=1 but {req_audio} is missing from NGPUADD2!")
 print(f"  [PASS Gate 4] unixnu.toml verified: entries={ids}, default={want_default}, max_args={max_len}/999 bytes")
 print(f"  [PAYLOAD SHA256] {sha256(payload_img)}  {payload_img}")
 PY
