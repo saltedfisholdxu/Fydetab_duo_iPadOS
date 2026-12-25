@@ -43,6 +43,8 @@ namespace {
 
 void (*volatile gTouchSink)(void *) = nullptr;
 void *volatile gTouchSinkCtx = nullptr;
+void (*volatile gButtonsSink)(void *, uint32_t) = nullptr;
+void *volatile gButtonsSinkCtx = nullptr;
 
 // ---- RK3588S MMIO addresses (verified against edk2-rk3588 RK3588.h & Soc.h) ----
 constexpr uint64_t kCruBase     = 0xfd7c0000ull;
@@ -52,12 +54,15 @@ constexpr uint64_t kGpio0Base   = 0xfd8a0000ull;
 constexpr uint64_t kGpio1Base   = 0xfec20000ull;
 constexpr uint64_t kSpi2Base    = 0xfeb20000ull;
 constexpr uint64_t kPwm3Base    = 0xfebf0000ull;
+constexpr uint64_t kSaradcBase  = 0xfec10000ull;
 constexpr uint64_t kI2c4Base    = 0xfeac0000ull;
 constexpr uint64_t kI2c5Base    = 0xfead0000ull;
 constexpr uint64_t kI2c6Base    = 0xfec80000ull;
 
-constexpr uint32_t kCruClkSel38   = 0x0398;  // CLK_I2C4_SEL bit 9: 0=100MHz, 1=200MHz
-constexpr uint32_t kCruClkGateCon = 0x0800;
+constexpr uint32_t kCruClkSel38    = 0x0398;  // CLK_I2C4_SEL bit 9: 0=100MHz, 1=200MHz
+constexpr uint32_t kCruClkSel40    = 0x03a0;  // CLK_SARADC_SEL bit 14 (1=24MHz), CLK_SARADC_DIV [13:6]
+constexpr uint32_t kCruClkGateCon  = 0x0800;
+constexpr uint32_t kCruSoftRst11   = 0x0a2c;  // SRST_P_SARADC = 190 -> bit 14
 constexpr uint32_t kBusIocGpio1AL = 0x0020;  // GPIO1_PA2/PA3 = i2c4m3 (func 9)
 constexpr uint32_t kBusIocGpio1BH = 0x002c;  // GPIO1_PB6/PB7 = i2c5m3 (func 9)
 constexpr uint32_t kBusIocGpio4BL = 0x0088;  // GPIO4_PB0/PB1 = i2c6m3 (func 9)
@@ -340,6 +345,7 @@ volatile uint32_t *gGpio0 = nullptr;
 volatile uint32_t *gGpio1 = nullptr;
 volatile uint32_t *gSpi2 = nullptr;
 volatile uint32_t *gPwm3 = nullptr;
+volatile uint32_t *gSaradc = nullptr;
 
 void ungateCruClock(uint32_t gateId) {
   if (!gCru) return;
@@ -1370,12 +1376,112 @@ extern "C" void fydetab_pmic_pwrctrl1_high(void) {
   }
 }
 
+// ---- Hardware Volume Keys via RK3588 SARADC v2 channel 1 (rk3588s-fydetab_duo.dts adc-keys) ----
+// VREF = 1.8 V (12-bit 0..4095): idle ~1800 mV, Vol+ ~20 mV (bit 2 = 0x04, HID 0xE9), Vol- ~500 mV (bit 3 = 0x08, HID 0xEA).
+enum : uint32_t {
+  kSaradcConvCon  = 0x0000,  // BIT5=SINGLE_PD_MODE, BIT4=START_ADC, [3:0]=channel (upper 16 bits = write mask)
+  kSaradcTPdSoc   = 0x0004,
+  kSaradcTDasSoc  = 0x000c,
+  kSaradcEndIntEn = 0x0104,
+  kSaradcEndIntSt = 0x0110,
+  kSaradcDataBase = 0x0120,
+};
+
+static bool saradcReadCh(uint32_t ch, uint32_t *rawOut) {
+  if (!gSaradc || !gCru || ch >= 8u || !rawOut) return false;
+  // Reset SARADC before conversion (matches edk2-rk3588 SaradcLib.c: prevents cross-channel glitches).
+  wr32(gCru, kCruSoftRst11, (1u << (14u + 16u)) | (1u << 14u));
+  IODelay(10);
+  wr32(gCru, kCruSoftRst11, 1u << (14u + 16u));
+
+  wr32(gSaradc, kSaradcTPdSoc, 0x20u);
+  wr32(gSaradc, kSaradcTDasSoc, 0x0cu);
+  wr32(gSaradc, kSaradcEndIntEn, (1u << 16u) | 1u);
+  const uint32_t conv = (1u << 5u) | (1u << 4u) | (ch & 0x7u);
+  wr32(gSaradc, kSaradcConvCon, (conv << 16u) | conv);
+
+  for (unsigned retry = 0; retry < 5000u; ++retry) {
+    if (rd32(gSaradc, kSaradcEndIntSt) & 1u) {
+      wr32(gSaradc, kSaradcEndIntSt, 1u);
+      *rawOut = rd32(gSaradc, kSaradcDataBase + ch * 4u) & 0xfffu;
+      return true;
+    }
+    IODelay(1);
+  }
+  return false;
+}
+
+static uint32_t saradcVolMask(uint32_t raw) {
+  const uint32_t mv = (raw * 1800u) / 4095u;
+  if (mv < 260u) return 0x04u;   // Volume Up   (20 mV nominal, Report 2 bit 2 -> HID Consumer 0xE9)
+  if (mv < 1150u) return 0x08u;  // Volume Down (500 mV nominal, Report 2 bit 3 -> HID Consumer 0xEA)
+  return 0u;                     // Released    (1800 mV nominal)
+}
+
+static void keysThread(void *, wait_result_t) {
+  if (!gCru) gCru = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kCruBase), 0x1000));
+  if (!gSaradc) gSaradc = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kSaradcBase), 0x1000));
+  if (!gCru || !gSaradc) {
+    printf("fydetab-keys: cannot map CRU/SARADC\n");
+    return;
+  }
+  ungateCruClock(190);  // PCLK_SARADC_GATE (CLKGATE_CON11 bit 14)
+  ungateCruClock(191);  // CLK_SARADC_GATE  (CLKGATE_CON11 bit 15)
+  const uint32_t sel40 = rd32(gCru, kCruClkSel40);
+  if (((sel40 >> 6u) & 0xffu) == 0u) {
+    // Configure 24 MHz OSC / 24 = 1 MHz if firmware left divider unset.
+    wr32(gCru, kCruClkSel40, ((0x1ffu << 6u) << 16u) | (1u << 14u) | (23u << 6u));
+  }
+
+  uint32_t raw = 0;
+  if (saradcReadCh(1u, &raw)) {
+    printf("fydetab-keys: SARADC ch1 online (raw=%u, %u mV, sel40=%08x -> %08x)\n",
+           raw, (raw * 1800u) / 4095u, sel40, rd32(gCru, kCruClkSel40));
+  } else {
+    printf("fydetab-keys: SARADC ch1 initial read timed out (sel40=%08x)\n", sel40);
+  }
+
+  uint32_t stableMask = 0, pendingMask = 0;
+  unsigned pendingCount = 0, logged = 0;
+  for (;;) {
+    IOSleep(20);
+    if (!saradcReadCh(1u, &raw)) continue;
+    const uint32_t mask = saradcVolMask(raw);
+    if (mask == stableMask) {
+      pendingMask = mask;
+      pendingCount = 0;
+      continue;
+    }
+    if (mask == pendingMask) {
+      if (++pendingCount >= 2u) {
+        stableMask = mask;
+        pendingCount = 0;
+        if (logged++ < 24u) {
+          printf("fydetab-keys: vol %s (raw=%u, %u mV, mask=0x%x)\n",
+                 mask == 0x04u ? "UP" : mask == 0x08u ? "DOWN" : "RELEASE",
+                 raw, (raw * 1800u) / 4095u, mask);
+        }
+        auto sink = gButtonsSink;
+        if (sink) sink(gButtonsSinkCtx, stableMask);
+      }
+    } else {
+      pendingMask = mask;
+      pendingCount = 1u;
+    }
+  }
+}
+
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *ctx) {
   gTouchSinkCtx = ctx;
   __asm__ volatile("dmb ish" ::: "memory");
   gTouchSink = sink;
 }
 
+extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *ctx) {
+  gButtonsSinkCtx = ctx;
+  __asm__ volatile("dmb ish" ::: "memory");
+  gButtonsSink = sink;
+}
 
 extern "C" void fydetab_rtc_early_init(void) {
   if (gRtcRegistered) return;
@@ -1427,4 +1533,13 @@ extern "C" void fydetab_power_start(void) {
     }
   }
 
+  unsigned keysOn = 1;
+  PE_parse_boot_argn("fydetab-keys", &keysOn, sizeof(keysOn));
+  if (keysOn) {
+    thread_t t = nullptr;
+    if (kernel_thread_start(keysThread, nullptr, &t) == KERN_SUCCESS && t) {
+      thread_set_thread_name(t, "fydetab-keys");
+      thread_deallocate(t);
+    }
+  }
 }

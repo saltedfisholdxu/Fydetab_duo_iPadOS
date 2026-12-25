@@ -18,7 +18,8 @@ extern "C" uint32_t evb10_fb_w,evb10_fb_h;   // the kernel's own frame buffer (0
 extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
-extern "C" void native_touch_set_sink(void (*)(void *), void *);   // package/Evb10Touch
+extern "C" void native_touch_set_sink(void (*)(void *), void *);   // package/FydetabPower
+extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *);   // package/FydetabPower (SARADC Vol+/Vol-)
 extern "C" void fydetab_vop_console_toggle(void) __attribute__((weak_import));
 // The touch digitizer fed by the board touch driver (package/Evb10Touch): finger set published with a seqlock.
 extern "C" {
@@ -269,16 +270,23 @@ class NativeHidInput : public IOHIDDevice {
             }
         }
         if(consumerChanged) {
-            const uint8_t cbits=static_cast<uint8_t>((usbCons&0x0f)|(kbdHomeHeld?1u:0u)|(down?1u:0u)|buttons);
-            if(cbits!=lastConsumer) {
-                lastConsumer=cbits;
-                unsigned char crep[]={2,cbits};
-                IOBufferMemoryDescriptor *cbuf=IOBufferMemoryDescriptor::withBytes(crep,sizeof(crep),kIODirectionNone);
-                IOReturn cres=cbuf?handleReport(cbuf,0,0):kIOReturnNoMemory;
-                OSSafeReleaseNULL(cbuf);
-                native_hid_input_observed(4,cres);
-            }
+            emitConsumerReport(usbCons,false);
         }
+    }
+    IOReturn emitConsumerReport(uint8_t usbCons,bool fromButtons) {
+        const uint8_t cbits=static_cast<uint8_t>((usbCons&0x0f)|(kbdHomeHeld?1u:0u)|(down?1u:0u)|buttons);
+        if(cbits==lastConsumer)return kIOReturnSuccess;
+        lastConsumer=cbits;
+        unsigned char crep[]={2,cbits};
+        IOBufferMemoryDescriptor *cbuf=IOBufferMemoryDescriptor::withBytes(crep,sizeof(crep),kIODirectionNone);
+        IOReturn cres=cbuf?handleReport(cbuf,0,0):kIOReturnNoMemory;
+        OSSafeReleaseNULL(cbuf);
+        native_hid_input_observed(4,cres);
+        if(fromButtons) {
+            static unsigned btnLog=0;
+            if(btnLog++<16)IOLog("fydetab: hid: buttons mask=0x%x cbits=0x%x res=0x%x\n",buttons,cbits,(unsigned)cres);
+        }
+        return cres;
     }
     // The mouse device: report 4 (buttons, dx, dy, wheel) for every report the USB driver published.
     void mouseFlush() {
@@ -634,12 +642,8 @@ class NativeHidInput : public IOHIDDevice {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
         self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0xe);
         if(!self->hasEventDriverCached())return kIOReturnSuccess;
-        unsigned char report[]={2,static_cast<unsigned char>((self->down?1:0)|self->buttons)};
-        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
-        IOReturn result=buffer?self->handleReport(buffer,0,0):kIOReturnNoMemory;
-        OSSafeReleaseNULL(buffer);
-        native_hid_input_observed(4,result);
-        return kIOReturnSuccess;
+        const uint8_t usbCons=(&native_usb_consumer_bits)?static_cast<uint8_t>(native_usb_consumer_bits&0x0f):0u;
+        return self->emitConsumerReport(usbCons,true);
     }
     bool hasEventDriverCached() {
         if(!eventDriverFound) {
@@ -746,12 +750,16 @@ public:
         if(touchOnly||touchEnabled) {
             native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
+        if(!touchOnly && !mouseOnly) {
+            native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
+        }
         setProperty("OfflineInputProbe",true);
         native_hid_input_observed(2,0);
         timer->setTimeoutMS(1000);return true;
     }
     void stop(IOService *provider) override {
         if(touchOnly||touchEnabled)native_touch_set_sink(nullptr,nullptr);
+        if(!touchOnly && !mouseOnly)native_buttons_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
     }

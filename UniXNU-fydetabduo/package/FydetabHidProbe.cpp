@@ -41,11 +41,12 @@ void native_hid_live_checkpoint(IOService *device);
 bool native_hid_input_requested(void);
 void evb10_hid_input_start(IOService *resource);
 }
-// Weak touch controller symbols: overridden by FydetabPower (Himax HX83121 on I2C4) when linked.
+// Weak touch & hardware-button controller symbols: overridden by FydetabPower when linked.
 extern "C" {
 __attribute__((weak)) volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 __attribute__((weak)) volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 __attribute__((weak)) void native_touch_set_sink(void (*)(void *), void *) {}
+__attribute__((weak)) void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
 }
 static unsigned autoConfigured,autoFirst,autoCount,autoInterval,autoSent;
 static uint64_t autoNext,autoFrequency;
