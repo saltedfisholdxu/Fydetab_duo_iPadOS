@@ -177,6 +177,7 @@ def main():
     parsed = tomllib.loads(text)
     cmdline = " ".join(parsed["payload"]["kernel_args"])
     print(f"updated board.toml: trust_cache_sha256={new_sha}, kernel_args={len(cmdline)} bytes")
+    subprocess.run([sys.executable, DEVICE / "scripts/build-bluetooth-bootstrap.py"], check=True)
 
 
 if __name__ == "__main__":

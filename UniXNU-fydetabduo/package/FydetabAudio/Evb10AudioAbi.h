@@ -42,7 +42,34 @@ typedef struct {
     volatile uint32_t out_skipped_frames;
     volatile uint32_t out_peak, in_peak;
     volatile uint32_t wakeups, max_gap_us;
+    /* Optional v1 extension in the zeroed space before diagnostics. A legacy
+     * plug-in never publishes a read time, so cannot start PDM capture. */
+    uint32_t pdm_enabled;
+    volatile uint64_t input_read_host;
+    volatile uint64_t in_valid_from;
 } Evb10AudioControl;
+
+/* Only a real input callback renews demand. Stop and stream deactivation
+ * disarm the timestamp, even when playback holds the device open. */
+#define EVB10_AUDIO_READ_PENDING ((uint64_t)1 << 63)
+#define EVB10_AUDIO_READ_DISABLED (~(uint64_t)0)
+static inline int evb10AudioReadTimeRecent(uint64_t last, uint64_t now, uint64_t timeout) {
+    return last && !(last & EVB10_AUDIO_READ_PENDING) && now >= last && now - last < timeout;
+}
+static inline int evb10AudioReadRecent(const Evb10AudioControl *c, uint64_t now, uint64_t timeout) {
+    return evb10AudioReadTimeRecent(__atomic_load_n(&c->input_read_host, __ATOMIC_ACQUIRE), now, timeout);
+}
+
+/* Optional statistics in the v1 control page, bytes [1920, 2048).
+ * Kernel publishes cap, HAL publishes ready (release/acquire). Counters
+ * are independent relaxed atomics, cumulative for the page lifetime. */
+#define EVB10_PDM_STATS_OFFSET 1920u
+#define EVB10_PDM_STATS_CAP 0x50444331u   /* PDC1 */
+#define EVB10_PDM_STATS_READY 0x50445231u /* PDR1 */
+typedef struct Evb10PdmStats {
+    uint32_t cap, ready;
+    uint64_t before, hit, after, invalid, nonzero;
+} Evb10PdmStats;
 
 #define EVB10_AUDIO_DIAG_OFFSET 2048u
 #define EVB10_AUDIO_DIAG_SLOTS 32u
@@ -77,7 +104,11 @@ typedef struct {
 #else
 #define EVB10_AUDIO_ASSERT _Static_assert
 #endif
-EVB10_AUDIO_ASSERT(sizeof(Evb10AudioControl) <= EVB10_AUDIO_DIAG_OFFSET, "the control block must end before the diagnostics");
+EVB10_AUDIO_ASSERT(sizeof(Evb10AudioControl) <= EVB10_PDM_STATS_OFFSET, "control overlaps PDM statistics");
+EVB10_AUDIO_ASSERT(EVB10_PDM_STATS_OFFSET + 128u == EVB10_AUDIO_DIAG_OFFSET, "reserve 128 bytes before diagnostics");
+EVB10_AUDIO_ASSERT(sizeof(Evb10PdmStats) == 48 && sizeof(Evb10PdmStats) <= 128u, "PDM statistics layout");
+EVB10_AUDIO_ASSERT(EVB10_PDM_STATS_OFFSET % 8 == 0 && __alignof__(Evb10PdmStats) == 8 &&
+                   __builtin_offsetof(Evb10PdmStats, before) == 8, "aligned PDM counters");
 EVB10_AUDIO_ASSERT(EVB10_AUDIO_DIAG_OFFSET + sizeof(Evb10AudioDiag) <= EVB10_AUDIO_TRACE_OFFSET, "the diagnostics must end before the trace");
 EVB10_AUDIO_ASSERT(EVB10_AUDIO_TRACE_OFFSET + sizeof(Evb10AudioTrace) <= 4096, "the control page is one 4 KiB page");
 

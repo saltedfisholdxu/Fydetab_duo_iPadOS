@@ -11,6 +11,7 @@
 //   - Speaker     : LOUT2 / ROUT2, amp enable spk-con-gpio = GPIO4_A5 (bank 4 pin 5, active-high)
 //                   [SAFETY: NEVER touch GPIO4_A2 (EVB10's spk-con) — on Fydetab Duo GPIO4_A2 is main vcc_5v0!]
 //   - Jack detect : hp-det-gpio = GPIO1_C0 (bank 1 pin 16, active-low: 0 = headphones plugged in, 1 = speaker)
+//   - PDM1        : optional digital microphones on GPIO1_B3 (CLK1) and GPIO1_B2 (SDI3), mux 2
 //
 // Derived from UniXNU-evb10 Evb10Audio.cpp & UniXNU-sheng ShengAudioService.cpp (BSD-2-Clause-Patent).
 // Publishes IOService class "Evb10Audio" for CoreAudio HAL plug-in Evb10Audio.driver.
@@ -24,7 +25,10 @@
 //   evb10-audio-vol=N      ES8323 LOUT1/ROUT1/LOUT2/ROUT2 analog volume 0..33 (30 = 0 dB, 1.5 dB/step; default 28)
 //   evb10-audio-linger=N   ms hardware stays powered after last StopIO (default 3000)
 //   evb10-audio-selftest=N with level 4: play a 480 Hz triangle wave through the rings for N seconds (1..120)
+//   fydetab-pdm=0|1        level 4 only: select PDM1 for actual HAL input reads (default 1)
+//   fydetab-mic-gain=1|16  PDM1 only: boost weak inputs, compress strong ones (default 16)
 #include <IOKit/IOLib.h>
+#include <kern/task.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <kern/cpu_number.h>
@@ -39,6 +43,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "Evb10AudioAbi.h"
+#include "FydetabPdm.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
@@ -565,9 +570,24 @@ void ampsSet(const Route &r, bool on) {
   gpioOut(gGpio4, kSpkCon, on && r.speaker);
 }
 
+void ampsMuteBoot() {
+  // Mux GPIO4_A4 (hp-con) & GPIO4_A5 (spk-con) to GPIO and drive both LOW immediately at boot so the
+  // Class-D speaker amp never floats/hums while ES8323 outputs are high-Z before first playback.
+  // SAFETY: only bits [7:0] (A4/A5) of BUS_IOC 0x84 and pins 4/5 of GPIO4; NEVER touch GPIO4_A2 (vcc_5v0).
+  iocSet(0x84, 0x00ff, 0x0000, "GPIO4A_H: A4=GPIO(hp-con) A5=GPIO(spk-con)");
+  if (!gpioOpen()) return;
+  const uint32_t drBefore = rd(gGpio4, 0x00);
+  const uint32_t ddrBefore = rd(gGpio4, 0x08);
+  gpioOut(gGpio4, kHpCon, false);
+  gpioOut(gGpio4, kSpkCon, false);
+  printf("fydetab: audio: amps muted at boot (GPIO4_A4/A5 -> LOW, was dr=%08x ddr=%08x)\n", drBefore, ddrBefore);
+}
+
 // ES8323 playback & capture activation (matches es8323.c bias + CHIPLOPOW clear + Evb10Audio mixer/format sequence)
 void codecActive() {
   const uint8_t c1 = gRegs[0x00];
+  codecWrite(0x19, 0x06);                                         // keep DAC soft-muted during power-up
+  for (uint8_t r = 0x2e; r <= 0x31; ++r) codecWrite(r, 0x00);     // analog outputs off during VMID ramp
   codecWrite(0x00, static_cast<uint8_t>((c1 & ~3u) | 3u | 4u));  // VMID 5k, reference on
   IOSleep(100);
   codecWrite(0x01, 0x50);                                         // overcurrent protection, analog on
@@ -583,7 +603,6 @@ void codecActive() {
   codecWrite(0x17, 0x18);                                         // DAC: I2S 16-bit
   codecWrite(0x18, 0x02);                                         // DAC: MCLK = 256 fs
   codecWrite(0x2b, 0x80);                                         // DAC & ADC share LRCK
-  codecWrite(0x19, 0x02);                                         // DAC unmute
   codecWrite(0x1a, 0x00);                                         // DAC L digital volume 0 dB
   codecWrite(0x1b, 0x00);                                         // DAC R digital volume 0 dB
   // Mixers: LD2LO + RD2RO only (no analog bypass)
@@ -593,6 +612,7 @@ void codecActive() {
   codecWrite(0x29, 0x00);
   codecWrite(0x2a, 0x80);
   for (uint8_t r = 0x2e; r <= 0x31; ++r) codecWrite(r, static_cast<uint8_t>(gOutVolume));
+  codecWrite(0x19, 0x02);                                         // DAC unmute
   // Capture: LINPUT1/2 Main Mic, RINPUT1/2 Headset Mic
   codecWrite(0x09, 0x88);
   codecWrite(0x0a, 0xf8);
@@ -605,11 +625,14 @@ void codecActive() {
 }
 
 void codecIdle() {
-  codecWrite(0x04, gRegs[0x04]);
-  codecWrite(0x03, gRegs[0x03]);
-  codecWrite(0x02, gRegs[0x02]);
-  codecWrite(0x01, gRegs[0x01]);
-  codecWrite(0x00, gRegs[0x00]);
+  // Always explicitly mute and power down ES8323 DAC/ADC/outputs (do not trust warm-reboot gRegs[]).
+  codecWrite(0x19, 0x06);                                         // DAC soft-mute
+  for (uint8_t r = 0x2e; r <= 0x31; ++r) codecWrite(r, 0x00);     // LOUT1/ROUT1/LOUT2/ROUT2 volume 0
+  codecWrite(0x04, 0xc0);                                         // DAC & LOUT1/ROUT1/LOUT2/ROUT2 powered down
+  codecWrite(0x03, 0xfc);                                         // ADC powered down
+  codecWrite(0x02, 0xc3);                                         // digital core/clocks off
+  codecWrite(0x01, 0x5c);
+  codecWrite(0x00, 0x06);
 }
 
 void tone(unsigned ms) {
@@ -685,6 +708,7 @@ void tone(unsigned ms) {
 IOReturn audioRequest(uint32_t selector);
 IOMemoryDescriptor *audioMemory(uint32_t type);
 void audioServe();
+bool gPdmEnabled;  // Immutable after registration. The control page is writable by the HAL.
 
 }  // namespace
 
@@ -713,8 +737,17 @@ OSDefineMetaClassAndStructors(Evb10AudioClient, IOUserClient)
 
 extern "C" void proc_selfname(char *buf, int size);
 
+static bool canAccessAudio(task_t task) {
+  if (!gPdmEnabled) return true;
+  if (!task || task != current_task() || !task_get_platform_binary(task)) return false;
+  char name[17] = {};
+  proc_selfname(name, sizeof name);
+  return !strcmp(name, "audiomxd") || !strcmp(name, "mediaserverd");
+}
+
 IOReturn Evb10Audio::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
   if (!handler) return kIOReturnBadArgument;
+  if (!canAccessAudio(owningTask)) return kIOReturnNotPrivileged;
   Evb10AudioClient *client = OSTypeAlloc(Evb10AudioClient);
   if (!client) return kIOReturnNoMemory;
   bool attached = false;
@@ -744,6 +777,7 @@ IOReturn Evb10AudioClient::clientClose() {
 
 IOReturn Evb10AudioClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
   if (!options || !memory) return kIOReturnBadArgument;
+  if (!canAccessAudio(current_task())) return kIOReturnNotPrivileged;
   IOMemoryDescriptor *m = audioMemory(type);
   if (!m) return kIOReturnBadArgument;
   *options = 0;
@@ -752,11 +786,68 @@ IOReturn Evb10AudioClient::clientMemoryForType(UInt32 type, IOOptionBits *option
 }
 
 IOReturn Evb10AudioClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *, OSObject *, void *) {
+  if (!canAccessAudio(current_task())) return kIOReturnNotPrivileged;
   if (selector > Evb10AudioStopInput || !arguments || arguments->scalarInputCount || arguments->structureInputSize) return kIOReturnBadArgument;
   return audioRequest(selector);
 }
 
 namespace {
+
+// Only the audio worker and StopInput touch PDM1. Both serialize with
+// gE.lock, so a stop cannot race a drain, re-enable the clock or republish
+// old frames after clearing the ring. Mapping does not change any registers.
+struct PdmIo {
+  volatile uint32_t *pdm = nullptr, *pull = nullptr;
+  uint32_t savedMux = 0, savedPull = 0, savedClock = 0, savedGates = 0;
+
+  bool map() {
+    if (pllHz(kGpllCon) != FydetabPdm::kGpll) return false;
+    pull = reinterpret_cast<volatile uint32_t *>(ml_io_map(FydetabPdm::kPullBase, 0x1000));
+    pdm = reinterpret_cast<volatile uint32_t *>(ml_io_map(FydetabPdm::kBase, 0x1000));
+    return pdm && pull;
+  }
+
+  bool enable() {
+    using namespace FydetabPdm;
+    if (!pdm || !pull || pllHz(kGpllCon) != kGpll) return false;
+    savedMux = rd(gIoc, kMux1B);
+    if (!pinsAvailable(savedMux) || (rd(gCru, kReset9) & kGates)) return false;
+    savedPull = rd(pull, kPull1B);
+    savedClock = rd(gCru, kSel36);
+    savedGates = rd(gCru, kGates9);
+    maskWrite(gCru, kGates9, kGates, kGates);
+    maskWrite(gCru, kSel36, kClockMask, (kDiv - 1) << 2);
+    maskWrite(gCru, kGates9, kGates, 0);
+    if ((rd(gCru, kGates9) & kGates) || (rd(gCru, kSel36) & kClockMask) != ((kDiv - 1) << 2)) {
+      disable(true);
+      return false;
+    }
+    return true;
+  }
+
+  bool connect() {
+    using namespace FydetabPdm;
+    maskWrite(pull, kPull1B, kPullMask, 0);
+    maskWrite(gIoc, kMux1B, kMuxMask, kMuxValue);
+    return (rd(gIoc, kMux1B) & kMuxMask) == kMuxValue && !(rd(pull, kPull1B) & kPullMask);
+  }
+
+  void disable(bool restoreGates) {
+    using namespace FydetabPdm;
+    maskWrite(gCru, kGates9, kGates, kGates);
+    maskWrite(gIoc, kMux1B, kMuxMask, savedMux);
+    maskWrite(pull, kPull1B, kPullMask, savedPull);
+    maskWrite(gCru, kSel36, kClockMask, savedClock);
+    if (restoreGates) maskWrite(gCru, kGates9, kGates, savedGates);
+  }
+
+  uint32_t read(uint32_t off) { return rd(pdm, off); }
+  void write(uint32_t off, uint32_t value) {
+    wr(pdm, off, value);
+    dsb();
+  }
+  void delay() { IODelay(1); }
+} gPdmIo;
 
 struct Engine {
   IOBufferMemoryDescriptor *control = nullptr, *outRing = nullptr, *inRing = nullptr;
@@ -767,6 +858,9 @@ struct Engine {
   volatile uint32_t hardware = 0;
   volatile uint32_t serving = 0;
   uint64_t n = 0, nIn = 0;
+  uint64_t inputTimeout = 0;
+  FydetabPdm::Capture pdm;
+  const Evb10PdmStats *pluginStats = nullptr;
   Route route{false, false};
   unsigned lingerMs = 3000;
   uint32_t ticks = 0, underruns = 0, overruns = 0, skippedEvents = 0, level[4] = {0, 0, 0, 0};
@@ -819,6 +913,20 @@ bool setupShared() {
   mach_timebase_info_data_t tb;
   clock_timebase_info(&tb);
   Evb10AudioControl *c = gE.ctl;
+  char pdm[8] = {};
+  gPdmEnabled = !(PE_parse_boot_arg_str("fydetab-pdm", pdm, sizeof pdm) && pdm[0] == '0' && !pdm[1]);
+  if (gPdmEnabled) {
+    char gain[8] = {};
+    gE.pdm.gain16 = !(PE_parse_boot_arg_str("fydetab-mic-gain", gain, sizeof gain) && !strcmp(gain, "1"));
+    gE.pdm.settleMuteFrames = FydetabPdm::kDefaultSettleMuteFrames;
+    gE.pdm.settleRampFrames = FydetabPdm::kDefaultSettleRampFrames;
+    c->pdm_enabled = 1;
+    c->input_read_host = EVB10_AUDIO_READ_DISABLED;
+    gE.inputTimeout = 100000000ull * tb.denom / tb.numer;
+    if (!gPdmIo.map()) printf("fydetab: audio: PDM1 unavailable, input stays silent\n");
+    else printf("fydetab: audio: PDM1 capture enabled (gain=%ux, settle=%u+%u frames)\n",
+                gE.pdm.gain16 ? 16u : 1u, gE.pdm.settleMuteFrames, gE.pdm.settleRampFrames);
+  }
   c->rate = EVB10_AUDIO_RATE;
   c->out_channels = EVB10_AUDIO_OUT_CHANNELS;
   c->in_channels = EVB10_AUDIO_IN_CHANNELS;
@@ -833,6 +941,7 @@ bool setupShared() {
          static_cast<unsigned long long>(c->ticks_per_frame_q32 >> 32),
          static_cast<unsigned long long>(((c->ticks_per_frame_q32 & 0xffffffffULL) * 1000) >> 32),
          EVB10_AUDIO_RING_FRAMES, outBytes, inBytes);
+  gE.pluginStats = FydetabPdm::publishStats(c, gE.control->getLength(), gPdmEnabled);
   __atomic_store_n(&c->magic, EVB10_AUDIO_MAGIC, __ATOMIC_RELEASE);
   return true;
 }
@@ -852,24 +961,30 @@ void resetStats() {
 }
 
 bool hardwareStart() {
+  IOLockLock(gE.lock);
   resetStats();
+  IOLockUnlock(gE.lock);
+  // Keep both amps off while ES8323 VMID/DAC stabilizes so no click/hum reaches the speakers.
+  gpioOut(gGpio4, kHpCon, false);
+  gpioOut(gGpio4, kSpkCon, false);
   codecActive();
   IOLockLock(gE.lock);
   gE.route = computeRoute(true);
   const Route route = gE.route;
   IOLockUnlock(gE.lock);
   IOSleep(30);
-  ampsSet(route, true);
-  printf("fydetab: audio: hardware on: hp(GPIO4_A4)=%s spk(GPIO4_A5)=%s vol=%u\n",
-         route.headphone ? "on" : "off", route.speaker ? "on" : "off", gOutVolume);
   i2sSetup();
   memset(gE.in, 0, static_cast<size_t>(EVB10_AUDIO_RING_FRAMES) * EVB10_AUDIO_IN_CHANNELS * 2);
   for (unsigned i = 0; i < 24; ++i) wr(gI2s, kIsTxdr, 0);
   const uint64_t t0 = mach_absolute_time();
-  wr(gI2s, kIsXfer, 3);
+  wr(gI2s, kIsXfer, gPdmEnabled ? 1u : 3u);  // TX only when PDM1 owns capture
   dsb();
+  // Enable amp only once I2S0 clocks and zero PCM frames are already streaming.
+  ampsSet(route, true);
+  printf("fydetab: audio: hardware on: hp(GPIO4_A4)=%s spk(GPIO4_A5)=%s vol=%u\n",
+         route.headphone ? "on" : "off", route.speaker ? "on" : "off", gOutVolume);
   gE.n = framesAt(t0) + 24;
-  gE.nIn = framesAt(t0);
+  gE.nIn = gPdmEnabled ? 0 : framesAt(t0);
   gE.ctl->out_frames = gE.n;
   gE.ctl->in_frames = gE.nIn;
   __atomic_store_n(&gE.ctl->in_written, gE.nIn, __ATOMIC_RELEASE);
@@ -878,21 +993,63 @@ bool hardwareStart() {
 
 void reportRun(const char *what) {
   Evb10AudioControl *c = gE.ctl;
+  FydetabPdm::Counters pdm;
+  FydetabPdm::Activity intervals[FydetabPdm::Capture::kTails + 1];
+  unsigned count = 0, dropped = 0;
+  bool active = false;
+  // StopInput may run on a client thread. Snapshot the boot totals and
+  // this run's RX figures together, releasing the lock before logging.
+  if (gPdmEnabled) {
+    IOLockLock(gE.lock);
+    pdm = gE.pdm.totals;
+    while (count <= FydetabPdm::Capture::kTails && gE.pdm.take(intervals[count])) ++count;
+    dropped = gE.pdm.dropped;
+    active = gE.pdm.active;
+  }
+  const uint64_t drained = gE.drained;
+  const uint32_t overruns = gE.overruns;
+  if (gPdmEnabled) IOLockUnlock(gE.lock);
   printf("fydetab: audio: %s: %u ticks, max gap %u us, gaps <300/<600/<1k/<2k/<5k/>5k us: %u %u %u %u %u %u\n",
          what, gE.ticks, c->max_gap_us, gE.gapBucket[0], gE.gapBucket[1], gE.gapBucket[2], gE.gapBucket[3], gE.gapBucket[4], gE.gapBucket[5]);
   printf("fydetab: audio: %s: tx %llu rx %llu frames; underrun %u overrun %u dry %u (skip %u); fifo %u..%u; peak out %u in %u\n",
-         what, static_cast<unsigned long long>(gE.pushed), static_cast<unsigned long long>(gE.drained), gE.underruns, gE.overruns,
+         what, static_cast<unsigned long long>(gE.pushed), static_cast<unsigned long long>(drained), gE.underruns, overruns,
          gE.skippedEvents, c->out_skipped_frames, gE.level[0], gE.level[1], c->out_peak, c->in_peak);
+  if (gPdmEnabled) {
+    printf("fydetab: audio: PDM1 %s: reads_seen=%llu starts=%llu stops=%llu frames=%llu failures=%llu active=%u\n",
+           what, static_cast<unsigned long long>(pdm.readsSeen), static_cast<unsigned long long>(pdm.starts),
+           static_cast<unsigned long long>(pdm.stops), static_cast<unsigned long long>(pdm.frames),
+           static_cast<unsigned long long>(pdm.failures), active ? 1u : 0u);
+    for (unsigned i = 0; i < count; ++i) {
+      const auto &a = intervals[i];
+      printf("fydetab: audio: PDM1 activity: session=%llu tail=%u frames=%llu comparisons=%llu nonzero=%u "
+             "changes=%llu/%llu/%llu mean_abs_delta_bin=%u/%u/%u dropped=%u\n",
+             static_cast<unsigned long long>(a.session), a.tail ? 1u : 0u,
+             static_cast<unsigned long long>(a.frames), static_cast<unsigned long long>(a.comparisons),
+             a.nonzero, static_cast<unsigned long long>(a.changes[0]), static_cast<unsigned long long>(a.changes[1]),
+             static_cast<unsigned long long>(a.changes[2]), a.bin(0), a.bin(1), a.bin(2), dropped);
+      if (a.frames >= FydetabPdm::Activity::kBlock) {
+        printf("fydetab: audio: PDM1 level: session=%llu tail=%u gain=%u rms_s16=%u/%u/%u/%u "
+               "blocks128=%llu above005=%llu/%llu limited=%llu\n",
+               static_cast<unsigned long long>(a.session), a.tail ? 1u : 0u, gE.pdm.gain16 ? 16u : 1u,
+               a.rms(0), a.rms(1), a.rms(2), a.rms(3), static_cast<unsigned long long>(a.blocks),
+               static_cast<unsigned long long>(a.rawAbove), static_cast<unsigned long long>(a.outAbove),
+               static_cast<unsigned long long>(a.limited));
+      }
+    }
+  }
 }
 
 void hardwareStop() {
   IOLockLock(gE.lock);
+  if (gPdmEnabled) gE.pdm.stop(gPdmIo, gE.ctl, gE.in);
   const Route route = gE.route;
   IOLockUnlock(gE.lock);
   ampsSet(route, false);
   // Ensure both amplifier GPIOs are off on stop regardless of any hot-plug transition
   gpioOut(gGpio4, kHpCon, false);
   gpioOut(gGpio4, kSpkCon, false);
+  codecWrite(0x19, 0x06);
+  for (uint8_t r = 0x2e; r <= 0x31; ++r) codecWrite(r, 0x00);
   IOSleep(40);
   wr(gI2s, kIsXfer, 0);
   dsb();
@@ -983,7 +1140,7 @@ void tick(uint64_t &last) {
     c->out_late = c->out_late + 1;
     wr(gI2s, kIsIntcr, 1u << 2);
   }
-  if (sr & (1u << 17)) {
+  if (!gPdmEnabled && (sr & (1u << 17))) {
     ++gE.overruns;
     c->in_late = c->in_late + 1;
     wr(gI2s, kIsIntcr, 1u << 18);
@@ -1022,6 +1179,18 @@ void tick(uint64_t &last) {
   }
   if (peak > c->out_peak) c->out_peak = peak;
   c->out_frames = gE.n;
+
+  if (gPdmEnabled) {
+    IOLockLock(gE.lock);
+    // Read the timestamp before sampling the clock: a concurrent HAL
+    // callback can be newer than 'now' at the beginning of this tick.
+    const uint64_t readAt = __atomic_load_n(&c->input_read_host, __ATOMIC_ACQUIRE);
+    const uint64_t demand = FydetabPdm::requestedRead(gE.want, readAt, mach_absolute_time(), gE.inputTimeout);
+    gE.drained += gE.pdm.poll(gPdmIo, c, gE.in, demand, wire);
+    gE.overruns = c->in_late;
+    IOLockUnlock(gE.lock);
+    return;
+  }
 
   uint32_t inPeak = 0;
   for (uint32_t r = rd(gI2s, kIsRxFifo) & 0x3f; r; --r) {
@@ -1084,6 +1253,7 @@ void reportPlugin() {
 }
 
 void reporterMain(void *, wait_result_t) {
+  FydetabPdm::PluginTotals totals{};
   uint64_t lastReport = nowMs();
   for (;;) {
     IOSleep(200);
@@ -1094,6 +1264,12 @@ void reporterMain(void *, wait_result_t) {
       lastReport = ms;
       if (__atomic_load_n(&gE.hardware, __ATOMIC_ACQUIRE)) reportRun("running");
       reportPlugin();
+      if (totals.update(gE.pluginStats)) {
+        printf("fydetab: audio: PDM1 HAL totals: before=%llu hit=%llu after=%llu invalid=%llu nonzero=%llu\n",
+               static_cast<unsigned long long>(totals.before), static_cast<unsigned long long>(totals.hit),
+               static_cast<unsigned long long>(totals.after), static_cast<unsigned long long>(totals.invalid),
+               static_cast<unsigned long long>(totals.nonzero));
+      }
     }
   }
 }
@@ -1114,7 +1290,13 @@ IOReturn audioRequest(uint32_t selector) {
     case Evb10AudioStartOutput: gE.want |= Evb10AudioOutputRunning; break;
     case Evb10AudioStopOutput: gE.want &= ~static_cast<uint32_t>(Evb10AudioOutputRunning); break;
     case Evb10AudioStartInput: gE.want |= Evb10AudioInputRunning; break;
-    case Evb10AudioStopInput: gE.want &= ~static_cast<uint32_t>(Evb10AudioInputRunning); break;
+    case Evb10AudioStopInput:
+      gE.want &= ~static_cast<uint32_t>(Evb10AudioInputRunning);
+      if (gPdmEnabled) {
+        __atomic_store_n(&gE.ctl->input_read_host, EVB10_AUDIO_READ_DISABLED, __ATOMIC_RELEASE);
+        gE.pdm.stop(gPdmIo, gE.ctl, gE.in);
+      }
+      break;
     default: IOLockUnlock(gE.lock); return kIOReturnBadArgument;
   }
   const uint32_t want = gE.want;
@@ -1123,8 +1305,11 @@ IOReturn audioRequest(uint32_t selector) {
   IOLockUnlock(gE.lock);
   static unsigned logged;
   if (logged++ < 64) {
-    printf("fydetab: audio: request %u (%s), want=%#x\n", selector,
-           selector == 0 ? "start out" : selector == 1 ? "stop out" : selector == 2 ? "start in" : "stop in", want);
+    const char *label = selector == 0 ? "start out"
+                      : selector == 1 ? "stop out"
+                      : selector == 2 ? (gPdmEnabled ? "start in (pdm armed)" : "start in")
+                      : "stop in";
+    printf("fydetab: audio: request %u (%s), want=%#x\n", selector, label, want);
   }
   if (selector == Evb10AudioStartOutput || selector == Evb10AudioStartInput) {
     for (unsigned i = 0; i < 400 && !__atomic_load_n(&gE.hardware, __ATOMIC_ACQUIRE); ++i) IOSleep(5);
@@ -1145,7 +1330,7 @@ void selftestMain(void *, wait_result_t) {
     thread_terminate(current_thread());
     return;
   }
-  audioRequest(Evb10AudioStartInput);
+  if (!gPdmEnabled) audioRequest(Evb10AudioStartInput);
   uint64_t w = framesAt(mach_absolute_time()) + 2400;
   const uint64_t end = nowMs() + static_cast<uint64_t>(secs) * 1000;
   while (nowMs() < end) {
@@ -1164,7 +1349,7 @@ void selftestMain(void *, wait_result_t) {
     IOSleep(10);
   }
   audioRequest(Evb10AudioStopOutput);
-  audioRequest(Evb10AudioStopInput);
+  if (!gPdmEnabled) audioRequest(Evb10AudioStopInput);
   printf("fydetab: audio: self-test done: %llu frames written\n", static_cast<unsigned long long>(w));
   thread_terminate(current_thread());
 }
@@ -1189,7 +1374,7 @@ void audioServe() {
     return;
   }
   char grant[128] = "audiomxd,mediaserverd";
-  PE_parse_boot_argn("evb10-audio-grant", grant, sizeof grant);
+  if (!gPdmEnabled) PE_parse_boot_argn("evb10-audio-grant", grant, sizeof grant);
   gE.service->setProperty("NativeSandboxGrantProcess", grant);
   __atomic_store_n(&gE.serving, 1u, __ATOMIC_RELEASE);
   gE.service->registerService();
@@ -1215,6 +1400,8 @@ void run(unsigned level) {
     printf("fydetab: audio: cannot map I2C7/IOC/CRU\n");
     return;
   }
+  // Silence speaker & headphone amplifiers immediately on boot before probing I2C/MCLK.
+  ampsMuteBoot();
   unsigned addr = 0;
   if (PE_parse_boot_argn("evb10-audio-addr", &addr, sizeof addr) && addr >= 0x08 && addr < 0x78) gAddr = static_cast<uint8_t>(addr);
   const uint32_t version = (rd(gI2c, kCon) >> 16) & 0x1ff;
@@ -1247,6 +1434,7 @@ void run(unsigned level) {
   printf("fydetab: audio: ES8323 @ 0x%02x online\n", gAddr);
   dumpRegisters();
   writeCheck();
+  codecIdle();
   if (level < 2) return;
 
   gPmu = reinterpret_cast<volatile uint32_t *>(ml_io_map(kPmuPhys, 0x400));

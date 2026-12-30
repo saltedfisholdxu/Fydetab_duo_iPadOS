@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The EVB10 audio device for the iOS audio server: one device with a stereo output stream (ES8388 line/headphone/speaker out) and a mono
-// input stream (the codec's ADC). Samples move through rings shared with the kernel service Evb10Audio (package/Evb10Audio/Evb10AudioAbi.h);
+// Fydetab uses one device with stereo ES8323 playback and mono input (codec ADC or opt-in PDM1).
+// Samples move through rings shared with the kernel service Evb10Audio (package/FydetabAudio/Evb10AudioAbi.h).
 // the service's thread keeps the I2S0 transmit FIFO filled and drains the receive FIFO. Objects: the plug-in (1), the device (2), the output
 // stream (3), the input stream (4), the output volume (5).
 //
@@ -24,7 +24,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <os/log.h>
-#include "Evb10AudioAbi.h"
+#include "Evb10Input.h"
 
 // The main element (0): kAudioObjectPropertyElementMain in newer SDKs, ...ElementMaster in the macOS 11.3 headers the build fetches.
 #define kMainElement ((AudioObjectPropertyElement)0)
@@ -48,15 +48,29 @@ static io_connect_t gConnect;
 static Evb10AudioControl *gControl;
 static int16_t *gOut, *gIn;
 static UInt32 gIoUsers;
+static atomic_uint gInputActive = 1;
+static atomic_uint_fast64_t gInputFirst;
+static atomic_uint_fast64_t gInputSession;
+static int gInputReady;
+static Evb10PdmStats *gInputStats;
+static Evb10PdmStats *inputStats(Evb10AudioControl *c, uint64_t size) {
+    if (size < 4096 || !c->pdm_enabled) return NULL;
+    Evb10PdmStats *stats = (Evb10PdmStats *)((uint8_t *)c + EVB10_PDM_STATS_OFFSET);
+    if (__atomic_load_n(&stats->cap, __ATOMIC_ACQUIRE) != EVB10_PDM_STATS_CAP) return NULL;
+    __atomic_store_n(&stats->ready, EVB10_PDM_STATS_READY, __ATOMIC_RELEASE);
+    return stats;
+}
+_Static_assert(__atomic_always_lock_free(8, 0), "ReadInput counters must be lock-free");
 static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position)
 static Float64 gHostTicksPerFrame;
 static void noteHostClock(void);
 
 // ---- Kernel service ------------------------------------------------------------------------------------------------------------
-static int mapType(uint32_t type, void **out) {
+static int mapType(uint32_t type, void **out, mach_vm_size_t *length) {
     mach_vm_address_t address = 0;
     mach_vm_size_t size = 0;
     if (IOConnectMapMemory64(gConnect, type, mach_task_self(), &address, &size, kIOMapAnywhere) != kIOReturnSuccess) return -1;
+    if (length) *length = size;
     *out = (void *)(uintptr_t)address;
     return 0;
 }
@@ -68,17 +82,35 @@ static int connectService(void) {
     IOObjectRelease(service);
     if (kr != KERN_SUCCESS) return -1;
     void *control = NULL, *out = NULL, *in = NULL;
-    if (mapType(Evb10AudioMemoryControl, &control) || mapType(Evb10AudioMemoryOutput, &out) || mapType(Evb10AudioMemoryInput, &in)) {
+    mach_vm_size_t controlSize = 0;
+    if (mapType(Evb10AudioMemoryControl, &control, &controlSize) ||
+        mapType(Evb10AudioMemoryOutput, &out, NULL) || mapType(Evb10AudioMemoryInput, &in, NULL)) {
         IOServiceClose(gConnect); gConnect = 0; return -1;
     }
     Evb10AudioControl *c = control;
     if (c->magic != EVB10_AUDIO_MAGIC || c->version != EVB10_AUDIO_VERSION) {IOServiceClose(gConnect); gConnect = 0; return -1;}
+    gInputStats = inputStats(c, controlSize);
+    if (c->pdm_enabled) evb10InputArm(c, 0);
     gOut = out; gIn = in; gControl = c;
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     noteHostClock();
     return 0;
 }
 static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
+
+// gLock serializes stream changes against the first StartIO and final StopIO.
+// The output clock continues to be the timestamp source for both streams.
+static void armInput(int enable) {
+    atomic_store(&gInputSession, 0);
+    const uint64_t host = enable ? mach_absolute_time() : 0;
+    if (enable) {
+        const uint64_t anchor = gControl->anchor_host;
+        const uint64_t frame = host > anchor ? (uint64_t)((host - anchor) / gHostTicksPerFrame) : 0;
+        atomic_store(&gInputFirst, frame);
+    }
+    evb10InputArm(gControl, host);
+    if (enable) atomic_store(&gInputSession, host);
+}
 
 // CoreAudio takes its host clock frequency as 24 MHz (Apple's timer). This board's generic timer is 24 MHz as well, so nothing is changed;
 // the value the audio server reports is recorded so the kernel log shows the two agree (host_clock_result -1: the symbol was not found).
@@ -185,8 +217,17 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
     }
     if (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate)
         return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
-    // The audio server turns streams it does not use off and on (i530); both streams stay running, so this only acknowledges it.
-    if ((o == kOutStream || o == kInStream) && a->mSelector == kAudioStreamPropertyIsActive) return size >= sizeof(UInt32) ? 0 : kAudioHardwareBadPropertySizeError;
+    if ((o == kOutStream || o == kInStream) && a->mSelector == kAudioStreamPropertyIsActive) {
+        if (!data || size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+        if (o == kInStream) {
+            const UInt32 active = *(const UInt32 *)data != 0;
+            pthread_mutex_lock(&gLock);
+            if (atomic_exchange(&gInputActive, active) != active && gInputReady)
+                armInput(active);
+            pthread_mutex_unlock(&gLock);
+        }
+        return 0;
+    }
     return kAudioHardwareUnknownPropertyError;
 }
 
@@ -332,7 +373,8 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
         case kAudioObjectPropertyName: if (o == kOutStream) REPLY_STR("Speaker"); REPLY_STR("Microphone");
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
-        case kAudioStreamPropertyIsActive: REPLY(UInt32, 1);
+        case kAudioStreamPropertyIsActive:
+            REPLY(UInt32, o == kInStream && gControl && gControl->pdm_enabled ? atomic_load(&gInputActive) : 1u);
         case kAudioStreamPropertyDirection: REPLY(UInt32, o == kInStream);
         case kAudioStreamPropertyTerminalType: REPLY(UInt32, o == kOutStream ? kAudioStreamTerminalTypeSpeaker : kAudioStreamTerminalTypeMicrophone);
         case kAudioStreamPropertyStartingChannel: REPLY(UInt32, 1);
@@ -511,7 +553,7 @@ __attribute__((unused)) static void imageAdded(const struct mach_header *h, intp
     rebind((const struct mach_header_64 *)h, slide);
 }
 // arm64e (iPadOS 27's server): the symbol pointers are authenticated with their slot address, so a plain rebind faults; the trace is off.
-#if !__has_feature(ptrauth_calls)
+#if !__has_feature(ptrauth_calls) && !defined(FYDETAB_HAL_HOST_TEST)
 __attribute__((constructor)) static void watchAudioServer(void) {_dyld_register_func_for_add_image(imageAdded);}
 #endif
 
@@ -527,7 +569,11 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
         else {
             if (call(Evb10AudioStartOutput) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
             else {
-                call(Evb10AudioStartInput);
+                // StartInput arms the service. In PDM mode it also requires
+                // recent ReadInput callbacks before touching the microphone.
+                const kern_return_t input = call(Evb10AudioStartInput);
+                gInputReady = gControl->pdm_enabled && input == KERN_SUCCESS;
+                if (gControl->pdm_enabled) armInput(gInputReady && atomic_load(&gInputActive));
                 const uint64_t host = mach_absolute_time(), anchor = gControl->anchor_host;
                 gZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
                 gZeroSeed++;
@@ -542,7 +588,12 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     (void)d; (void)client;
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
-    if (gIoUsers && --gIoUsers == 0) {call(Evb10AudioStopOutput); call(Evb10AudioStopInput);}
+    if (gIoUsers && --gIoUsers == 0) {
+        if (gControl->pdm_enabled) armInput(0);
+        gInputReady = 0;
+        call(Evb10AudioStopInput);
+        call(Evb10AudioStopOutput);
+    }
     pthread_mutex_unlock(&gLock);
     return 0;
 }
@@ -643,6 +694,29 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         if (t > gControl->out_written) gControl->out_written = t;
         gControl->out_written_host = host;
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream) {
+        if (gControl->pdm_enabled) {
+            if (!main || !frames) return 0;
+            const uint64_t session = atomic_load(&gInputSession);
+            if (!session || host < session || !info || !isfinite(info->mInputTime.mSampleTime) ||
+                !atomic_load(&gInputActive) || !evb10InputDemand(gControl, host)) {
+                memset(main, 0, (size_t)frames * sizeof(Float32));
+                if (gInputStats) __atomic_fetch_add(&gInputStats->invalid, frames, __ATOMIC_RELAXED);
+                return 0;
+            }
+            Evb10InputCounts counts = evb10InputCopy(gControl, gIn, atomic_load(&gInputFirst), info->mInputTime.mSampleTime, frames, main);
+            if (session != atomic_load(&gInputSession)) {
+                memset(main, 0, (size_t)frames * sizeof(Float32));
+                counts = (Evb10InputCounts){.invalid = frames};
+            }
+            if (gInputStats) {
+                if (counts.before) __atomic_fetch_add(&gInputStats->before, counts.before, __ATOMIC_RELAXED);
+                if (counts.hit) __atomic_fetch_add(&gInputStats->hit, counts.hit, __ATOMIC_RELAXED);
+                if (counts.after) __atomic_fetch_add(&gInputStats->after, counts.after, __ATOMIC_RELAXED);
+                if (counts.invalid) __atomic_fetch_add(&gInputStats->invalid, counts.invalid, __ATOMIC_RELAXED);
+                if (counts.nonzero) __atomic_fetch_add(&gInputStats->nonzero, counts.nonzero, __ATOMIC_RELAXED);
+            }
+            return 0;
+        }
         // Frames the service has not captured yet read as silence, not as what the ring held one turn earlier; such reads are counted.
         const int32_t behind = (int32_t)(nowFrames - (int64_t)info->mInputTime.mSampleTime);
         if (!diag->behind_max || behind < diag->behind_min) diag->behind_min = behind;
