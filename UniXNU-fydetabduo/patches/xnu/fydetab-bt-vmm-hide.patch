@@ -1,0 +1,130 @@
+Hide kern.hv_vmm_present from bluetoothd when fydetab-bt=2 (or via vmm-hide).
+
+AMFI, Sandbox.kext, IOAESAccelerator and watchdogd rely on /defaults/vmm-present = 1
+when running without a hardware watchdog/PMGR. However, 21H461 /usr/sbin/bluetoothd
+queries sysctlbyname("kern.hv_vmm_present") in 4 places and locks itself into
+CBStackControllerVMStack / powerState=3, skipping BlueTool and UART.SK completely.
+
+Auto-hiding kern.hv_vmm_present for bluetoothd when fydetab-bt=2 costs 0 bytes of
+boot-args (staying safely under the 1000-byte DarwinBoot limit) while keeping Entry 1
+(BT Off) and every other daemon (watchdogd, backboardd, audiomxd) unchanged. An
+optional vmm-hide=<comma-list> boot-arg is also supported for explicit overrides.
+
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -26,9 +26,11 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <sys/proc.h>
+ #include <sys/sysctl.h>
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
++#include <pexpert/pexpert.h>
+ #include <stdbool.h>
+ 
+ /* Translate hypercall error code to syscall error code */
+@@ -132,6 +134,55 @@
+ 	return SYSCTL_OUT(req, &uuid, sizeof(uuid));
+ }
+ 
++volatile uint32_t fydetab_vmm_hide_hits = 0;
++
++static bool
++fydetab_vmm_present_hidden_in_list(const char *list, const char *pname)
++{
++	if (list == NULL || pname == NULL || pname[0] == '\0' ||
++	    list[0] == '\0' || strcmp(list, "0") == 0 || strcmp(list, "none") == 0) {
++		return false;
++	}
++	size_t plen = strlen(pname);
++	for (const char *item = list; *item != '\0';) {
++		const char *comma = strchr(item, ',');
++		size_t len = comma != NULL ? (size_t)(comma - item) : strlen(item);
++		if (len == plen && strncmp(item, pname, len) == 0) {
++			return true;
++		}
++		if (comma == NULL) {
++			break;
++		}
++		item = comma + 1;
++	}
++	return false;
++}
++
++static bool
++fydetab_bt_resident_enabled(void)
++{
++	static int state; /* 0 unread, 1 reading, 2 off, 3 resident */
++	int cur = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
++	if (cur < 2) {
++		int expected = 0;
++		if (__atomic_compare_exchange_n(&state, &expected, 1, false,
++		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			char arg[8] = {};
++			bool on = PE_parse_boot_arg_str("fydetab-bt", arg, sizeof(arg)) &&
++			    arg[0] == '2' && arg[1] == '\0';
++			cur = on ? 3 : 2;
++			__atomic_store_n(&state, cur, __ATOMIC_RELEASE);
++		} else if (expected < 2) {
++			char arg[8] = {};
++			return PE_parse_boot_arg_str("fydetab-bt", arg, sizeof(arg)) &&
++			    arg[0] == '2' && arg[1] == '\0';
++		} else {
++			cur = expected;
++		}
++	}
++	return cur == 3;
++}
++
+ static int
+ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+     __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -147,5 +196,47 @@
+ #endif
+ 
+ 	vmm_present = !!vmm_present;
++	if (vmm_present != 0 && req != NULL && req->p != NULL) {
++		const char *pname = proc_best_name(req->p);
++		bool hide = fydetab_bt_resident_enabled() &&
++		    pname != NULL && strcmp(pname, "bluetoothd") == 0;
++		if (!hide) {
++			static char vmm_hide[256];
++			static int vmm_hide_state; /* 0 unread, 1 reading, 2 absent, 3 present */
++			int state = __atomic_load_n(&vmm_hide_state, __ATOMIC_ACQUIRE);
++			const char *active_list = NULL;
++			char fallback[256];
++			if (state < 2) {
++				int expected = 0;
++				if (__atomic_compare_exchange_n(&vmm_hide_state, &expected, 1, false,
++				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++					bool has_arg = PE_parse_boot_arg_str("vmm-hide", vmm_hide, sizeof(vmm_hide));
++					vmm_hide[sizeof(vmm_hide) - 1] = '\0';
++					state = has_arg ? 3 : 2;
++					__atomic_store_n(&vmm_hide_state, state, __ATOMIC_RELEASE);
++				} else if (expected < 2) {
++					if (PE_parse_boot_arg_str("vmm-hide", fallback, sizeof(fallback))) {
++						fallback[sizeof(fallback) - 1] = '\0';
++						active_list = fallback;
++					}
++				} else {
++					state = expected;
++				}
++			}
++			if (state == 3) {
++				active_list = vmm_hide;
++			}
++			hide = active_list != NULL &&
++			    fydetab_vmm_present_hidden_in_list(active_list, pname);
++		}
++		if (hide) {
++			vmm_present = 0;
++			uint32_t hits = __atomic_add_fetch(&fydetab_vmm_hide_hits, 1, __ATOMIC_RELAXED);
++			if (hits <= 4) {
++				printf("fydetab-bt: vmm-present hidden for %s pid=%d hits=%u\n",
++				    pname, proc_pid(req->p), hits);
++			}
++		}
++	}
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }

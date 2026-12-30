@@ -1,0 +1,105 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9461,6 +9461,7 @@
+ }
+ 
+ /* Called from exit_with_reason() (evb10-exit-trace.patch) just before the process is torn down. */
++static int fyde_bt_enabled(void);
+ void evb10_exit_trace(proc_t p, int rv);
+ 
+ void
+@@ -9474,6 +9475,11 @@
+ 	 * including exit reason description and user crash site on fatal signals
+ 	 * (SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGTRAP) without a full process table dump. */
+ 	if (evb10_trace_exits == 2) {
++		if ((!strcmp(p->p_name, "bluetoothd") || !strcmp(p->p_name, "BlueTool")) && fyde_bt_enabled()) {
++			printf("fydetab-bt: exit %s pid=%d signal=%d code=%d\n", p->p_name, proc_getpid(p),
++			    WTERMSIG(rv), WEXITSTATUS(rv));
++			return;
++		}
+ 		if (strcmp(p->p_name, "backboardd") == 0 || strcmp(p->p_name, "SpringBoard") == 0 ||
+ 		    strcmp(p->p_name, "replayd") == 0 || strcmp(p->p_name, "audiomxd") == 0 ||
+ 		    strcmp(p->p_name, "mediaserverd") == 0 || strcmp(p->p_name, "VTEncoderXPCService") == 0 ||
+@@ -10126,6 +10132,33 @@
+ volatile int evb10_addon_stage = 0;
+ volatile int evb10_addon_status = -1;
+ static volatile int evb10_addon_ready;
++#define FYDE_BT_DIR EVB10_NGPU_DIR "/bluetooth"
++static int fyde_bt_bootstrap;
++static int fyde_bt_enabled(void)
++{
++	char arg[8] = {};
++	return PE_parse_boot_arg_str("fydetab-bt", arg, sizeof(arg)) && arg[0] == '2' && !arg[1];
++}
++
++/* The board supplies only the UART firmware bootstrap. No other name may
++ * shadow a system entry in this read-only union. Do not mount stale files. */
++static int
++fyde_bt_directory(vfs_context_t ctx)
++{
++	vnode_t dir = NULLVP;
++	struct vnode_attr a;
++	int ok = 0;
++	if (!vnode_open(FYDE_BT_DIR, FREAD | O_NOFOLLOW | O_DIRECTORY, 0, 0, &dir, ctx)) {
++		VATTR_INIT(&a);
++		VATTR_WANTED(&a, va_uid);
++		VATTR_WANTED(&a, va_mode);
++		VATTR_WANTED(&a, va_nchildren);
++		ok = !vnode_getattr(dir, &a, ctx) && VATTR_IS_SUPPORTED(&a, va_nchildren) &&
++		    a.va_nchildren == 1 && !a.va_uid && !(a.va_mode & 0022);
++		vnode_close(dir, FREAD, ctx);
++	}
++	return ok;
++}
+ 
+ static int
+ evb10_file_equal(vfs_context_t ctx, const char *path, const uint8_t *data, uint64_t size, uint32_t mode)
+@@ -10229,6 +10262,11 @@
+ 		const char *name = (const char *)(addon + at);
+ 
+ 		at += (name_bytes + 7) & ~7ULL;
++		int bt = !strcmp(name, "bluetooth/BlueTool");
++		if (bt && !fyde_bt_enabled()) {
++			at += (packed + 7) & ~7ULL;
++			continue;
++		}
+ 		snprintf(path, sizeof(path), EVB10_NGPU_DIR "/%s", name);
+ 		/* the directories below /private/var/ngpu */
+ 		for (size_t k = sizeof(EVB10_NGPU_DIR); path[k] && !error; ++k) {
+@@ -10256,6 +10294,9 @@
+ 		} else {
+ 			printf("evb10: addon: %s: %s (%d)\n", path, data ? "inflate failed" : "no memory", result);
+ 			evb10_addon_failed++;
++		}
++		if (bt && !result && mode == 0755 && size > 0 && evb10_file_equal(copy->ctx, path, data, size, mode)) {
++			fyde_bt_bootstrap++;
+ 		}
+ 		if (data) {
+ 			kfree_data(data, size ? size : 1);
+@@ -10435,6 +10476,26 @@
+ 		printf("evb10: audio hal: mounted over " EVB10_AUDIO_POINT ": stage %d status %d (5 = Evb10Audio.driver visible next to the sealed plug-ins)\n",
+ 		    evb10_audio_stage, evb10_audio_status);
+ 		evb10_audio_ready = evb10_audio_stage >= 3;
++	}
++	if (fyde_bt_enabled()) {
++		extern int fydetab_sk_prelaunch(void) __attribute__((weak_import));
++		volatile int stage = 0;
++		int ready = fydetab_sk_prelaunch ? fydetab_sk_prelaunch() : ENXIO;
++		int status = ready ? ready : EINVAL;
++		if ((!ready || ready == ETIMEDOUT) && !error && !evb10_addon_failed &&
++		    fyde_bt_bootstrap == 1 && fyde_bt_directory(copy.ctx)) {
++			status = evb10_ngpu_mount(p, scratch, FYDE_BT_DIR, sizeof(FYDE_BT_DIR),
++			    "/usr/sbin", sizeof("/usr/sbin"), "/usr/sbin/bluetoothd", "/usr/sbin/BlueTool", &stage);
++			if (!status) {
++				vnode_t daemon = NULLVP;
++				status = vnode_lookup("/usr/sbin/bluetoothd", 0, &daemon, copy.ctx);
++				if (!status) {
++					vnode_put(daemon);
++				}
++			}
++		}
++		printf("fydetab-bt: bootstrap overlay verified=%d stage=%d status=%d controller=%d\n",
++		    fyde_bt_bootstrap, stage, status, ready);
+ 	}
+ }
+ 
