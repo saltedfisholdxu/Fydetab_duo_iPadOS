@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Add Fydetab Duo Phase 2 boot variants to ::/EFI/UniXNU/unixnu.toml inside payload.img."""
+import json
 import os
 import re
 import shutil
@@ -15,7 +16,19 @@ TOML = "::/EFI/UniXNU/unixnu.toml"
 # FydetabAudio; xnu-gui-log carries the combined hardware verification args
 # (capture-exit tracing via fydetab-pdm=1 + resident H4 via fydetab-bt=2 + RKVENC0),
 # while xnu-diag keeps isolated fallback/comparison profiles.
+MIC_CHOICES = {
+    "Both off": "fydetab-bt=0 fydetab-venc=0",
+    "BT only": "fydetab-bt=2 fydetab-venc=0",
+    "VENC only": "fydetab-bt=0 fydetab-venc=1",
+}
+MIC_CONFIRM = {
+    "confirm": "Select a microphone routing test",
+    "confirm_titles": list(MIC_CHOICES),
+    "confirm_args": list(MIC_CHOICES.values()),
+}
 DIAGNOSTICS = {
+    "mic": ("iPadOS (Mic A/B)", {"mali-timeline": "1", "fydetab-pdm": "1",
+                               "outside-bs": "0", "outside-splash-tail": "0"}),
     "pdm": ("iPadOS (PDM Raw 1x)", {"fydetab-pdm": "1", "fydetab-mic-gain": "1"}),
     "uart9": ("iPadOS (BT UART Test)", {"fydetab-bt": "1"}),
     "audio": ("iPadOS (Diag Audio)", {"evb10-ps": "15", "evb10-bt": "audiomxd"}),
@@ -42,8 +55,9 @@ def check_diagnostics(config):
     # Check the menu read from FAT, including duplicate arguments and stale
     # variants left in a reused template. Never run a diagnostic fallback by timeout.
     entries = config["entry"]
-    if sum(entry["id"] == "xnu-diag" for entry in entries) != 1:
-        raise ValueError("expected exactly one diagnostic entry")
+    if any(sum(e["id"] == name for e in entries) != 1 for name in ("xnu-diag", "xnu-gui-log")):
+        raise ValueError("expected exactly one diagnostic and one GUI log entry")
+    gui = next(e for e in entries if e["id"] == "xnu-gui-log")
     if config["boot"]["default"] == "xnu-diag" and profile != "audio":
         raise ValueError("diagnostic fallback entries require explicit selection at boot")
     keys = {"fydetab-pdm", "fydetab-mic-gain", "fydetab-bt", "fydetab-venc",
@@ -53,6 +67,18 @@ def check_diagnostics(config):
     for entry in entries:
         tokens = entry.get("args", "").split()
         trial = [t for t in tokens if t.split("=", 1)[0] in keys]
+        choices = {k: entry[k] for k in MIC_CONFIRM if k in entry}
+        if profile == "mic" and entry["id"] == "xnu-diag":
+            # Only the two switches may differ from GUI + Log. This also
+            # preserves the two DMA restrictions when the encoder is off.
+            controls = [t for t in gui["args"].split() if not t.startswith(("fydetab-bt=", "fydetab-venc="))]
+            if choices != MIC_CONFIRM or tokens != controls:
+                raise ValueError("incorrect microphone controls or confirmation menu")
+            for extra in choices["confirm_args"]:
+                if len((entry["args"] + " " + extra).encode("ascii")) >= 1000:
+                    raise ValueError("confirmed mic command line too long")
+        elif choices and entry["id"] in ("xnu-diag", "xnu-gui-log", "xnu"):
+            raise ValueError("unexpected confirmation options")
         if entry["id"] == "xnu-diag":
             expected = [f"{k}={v}" for k, v in diag_args.items() if k in keys]
             if trial != expected or entry.get("title") != diag_title:
@@ -96,6 +122,9 @@ def add_variants(text):
         block = re.sub(r'(?m)^title\s*=.*$', 'title = "%s"' % title, block, count=1)
         args = re.search(r'(?m)^args\s*=\s*"([^"]*)"', block).group(1)
         block = re.sub(r'(?m)^args\s*=.*$', lambda m: 'args = "%s"' % set_args(args, changes), block, count=1)
+        if variant_id == "xnu-diag" and profile == "mic":
+            block = block.rstrip() + "\n" + "".join(
+                f"{k} = {json.dumps(v)}\n" for k, v in MIC_CONFIRM.items()) + "\n"
         added.append(block)
     at = ids.index("xnu") + 1
     return head + "".join(blocks[:at] + added + blocks[at:]), len(added)

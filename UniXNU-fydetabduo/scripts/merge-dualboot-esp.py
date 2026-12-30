@@ -170,6 +170,21 @@ def merge_unixnu_toml(existing: str, snippet: str) -> str:
     return cleaned.rstrip() + "\n\n" + snippet_clean
 
 
+def max_cmdline_bytes(entry: dict) -> int:
+    """UniXNULib appends the selected choice with one separating space."""
+    base = entry.get("args", "")
+    titles, extras = entry.get("confirm_titles", []), entry.get("confirm_args", [])
+    choices = "confirm_args" in entry or "confirm_titles" in entry
+    if (not isinstance(base, str) or not isinstance(titles, list) or not isinstance(extras, list)
+            or len(titles) != len(extras) or not all(isinstance(s, str) for s in titles + extras)
+            or (choices and (not extras or not isinstance(entry.get("confirm"), str)))):
+        raise ValueError(f"invalid args or choices in {entry.get('id')!r}")
+    longest = len(base.encode("ascii")) + max((1 + len(s.encode("ascii")) for s in extras), default=0)
+    if longest >= 1000:
+        raise ValueError(f"entry {entry.get('id')!r} effective args length {longest} >= 1000")
+    return longest
+
+
 def verify_dualboot_esp(img: Path, ipados_esp: Path, macos_dir: Path) -> dict:
     # Gate A: FAT32 boot sector
     with open(img, "rb") as f:
@@ -228,12 +243,10 @@ def verify_dualboot_esp(img: Path, ipados_esp: Path, macos_dir: Path) -> dict:
             raise SystemExit(f"FATAL [DualBoot Gate D]: missing required boot entry {req_id!r} (got {ids})")
     max_args = 0
     for e in entries:
-        args = e.get("args")
-        if args is not None:
-            n = len(args.encode("ascii"))
-            max_args = max(max_args, n)
-            if n >= 1000:
-                raise SystemExit(f"FATAL [DualBoot Gate D]: entry {e.get('id')!r} args length {n} >= 1000")
+        try:
+            max_args = max(max_args, max_cmdline_bytes(e))
+        except ValueError as error:
+            raise SystemExit(f"FATAL [DualBoot Gate D]: {error}")
         if e.get("type") == "xnu":
             for field in ("path", "initrd"):
                 rel = e.get(field)
@@ -306,6 +319,8 @@ def merge_dualboot(ipados_esp: Path, macos_dir: Path, output: Path, if_needed: b
             tmp_toml.unlink(missing_ok=True)
 
         verified = verify_dualboot_esp(tmp_img, ipados_esp, macos_dir)
+        if source_fingerprint(ipados_esp, macos_dir) != fp:
+            raise SystemExit("FATAL: ESP sources changed during merge; rebuild with stable inputs")
         os.replace(tmp_img, output)
         stamp = {
             "output": str(output),

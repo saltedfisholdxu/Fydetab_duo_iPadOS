@@ -354,6 +354,11 @@ static void pluginStats() {
   assert(!s->cap);
   assert(publishStats(page, sizeof(page), true) == s);
   assert(__atomic_load_n(&s->cap, __ATOMIC_ACQUIRE) == EVB10_PDM_STATS_CAP);
+  // A diagnostic zero is evidence only after acknowledgement by the HAL.
+  assert(!seen.update(nullptr, true) && !seen.update(s, true));
+  s->ready = EVB10_PDM_STATS_READY;
+  assert(!seen.update(s) && seen.update(s, true) && seen.hit == 0);
+  s->ready = 0;
   s->hit = 128;
   assert(!seen.update(s));  // Old HAL never publishes ready.
   s->ready = EVB10_PDM_STATS_READY ^ 1u;

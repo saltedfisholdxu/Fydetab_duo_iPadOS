@@ -18,9 +18,23 @@ For the combined run, check brightness, lock/wake, lid events, charging LEDs, Wi
 
 ## Open Entry-2 Safari routing regression (`boot-65` – `boot-73`)
 
-While PDM1 hardware capture works end-to-end on Entry 1 (`boot-56` / `boot-64`, `bt=0 venc=0`), Safari's `Web dictaphone` page on Entry 2 (`fydetab-bt=2 fydetab-venc=1`) shows a flat waveform, never triggers `audiomxd` `StartIO` (`reads_seen=0`), and fails with an error when pressing Stop.
+On `boot-64`, the plug-in reported 507,334 hits and 484,944 nonzero frames (line 4417). On `boot-73`, PDM1 stopped with zero reads at line 6988. Safari opened a GPU connection later at line 7453. From there to shutdown at line 8345 there was no new audio request or HAL report. The two groups of WebKit matching failures refer to `IOPlatformExpertDevice`. This does not identify why the page failed to record. A playback session can also arm input without requesting samples.
 
-`boot-73` added zero-boot-arg `ipc_kobject` matching-token and media-daemon `kobj deny` / `capture-exit` probes, ruling out PDM1 hardware, `Evb10Audio` initialization, `WebKit` `msgid=2880` (`match=IOProviderClass,IOPlatformExpertDevice`, harmless MobileGestalt fallback), and any `kobj deny` or abnormal exit in `mediaserverd`, `audiomxd`, `tccd`, `mediaplaybackd`, or `replayd`. Next step is an Entry 1 vs Entry 2 A/B comparison to isolate `fydetab-bt=2` (`/usr/sbin` union / `BTAudioHALPlugin` stub vs `PlayAndRecord_WithBluetooth`) from `fydetab-venc=1`.
+### Matched controls on one ESP
+
+Package with `FYDETAB_DIAG=mic` to put **iPadOS (Mic A/B)** at #9. The full menu still has 15 entries. Enter the submenu, wait half a second and move down from Cancel. Keep the same page, microphone permission, headset state, test duration and surroundings across boots. Run the microphone test **before** any screen recording or Bluetooth pairing.
+
+| Selection | BT | VENC | Purpose |
+| --- | --- | --- | --- |
+| #1 BT Off | 0 | 0 | Normal startup without extra tracing |
+| #2 GUI + Log | 2 | 1 | Reproduce the combined case |
+| #9 → Both off | 0 | 0 | Check the effects of the other GUI + Log settings |
+| #9 → BT only | 2 | 0 | Compare with #2 at fixed BT |
+| #9 → VENC only | 0 | 1 | Compare with #2 at fixed VENC |
+
+All three #9 choices keep the GUI + Log timeline, PDM trace, default 16× gain and EFI memory restrictions. Start with #2 and #9 → VENC only to isolate BT while retaining the same encoder settings. If both fail, compare Both off with BT only. If the two single-feature cases work and #2 fails, investigate their interaction. Check the kernel profile in each log before comparing results.
+
+With explicit `fydetab-pdm=1`, the existing 5 s reporter repeats unchanged totals after three ticks once the HAL acknowledges the statistics page. An unchanged zero proves only that the counters on that page have not advanced. It cannot prove that the audio service is still running or that Safari asked for input. The analyzer retains the latest HAL snapshot before a Safari GPU connection and the final one. The diagnostics collect no samples.
 
 ## Boot 64 evidence
 
@@ -104,7 +118,7 @@ If both channels respond but raw mono barely changes, check phase and channel se
 
 ### HAL read window
 
-The optional extension reserves 128 bytes at control-page offset 1920 without changing the base ABI. On a mapping of at least 4096 bytes the PDM kernel publishes `cap` and a compatible HAL acknowledges with `ready`. Older peers skip reporting. **PDM1 HAL totals** accumulate per shared page across stops and reconnects. The kernel checks for changes about every five seconds independently of writes and hardware state. Missing lines may mean unchanged totals or unavailable reporting. Never substitute zeros for missing data.
+The optional extension reserves 128 bytes at control-page offset 1920 without changing the base ABI. On a mapping of at least 4096 bytes the PDM kernel publishes `cap` and a compatible HAL acknowledges with `ready`. Older peers skip reporting. **PDM1 HAL totals** accumulate per shared page across stops and reconnects. The kernel checks for changes about every five seconds independently of writes and hardware state. Explicit PDM tracing also repeats unchanged totals about every 15 seconds. Missing lines may mean unchanged totals or unavailable reporting. Never substitute zeros for missing data.
 
 Subtract consecutive totals. Independent atomic reads can straddle callbacks, so allow a later report to settle. The first four counters partition counted input frames. Only `hit` copies from the ring.
 
@@ -130,7 +144,7 @@ Both the combined GUI log entry and the raw comparison entry pass `fydetab-pdm=1
 
 ## Build and test
 
-The dual-boot menu has 15 entries. One diagnostic slot is shared by the microphone (`FYDETAB_DIAG=pdm`, the packaging default), the [Bluetooth UART probe](BLUETOOTH_BRINGUP.md) (`uart9`) and the original audio diagnostic (`audio`). This setting only changes the manual diagnostic entry.
+The dual-boot menu has 15 entries. One diagnostic slot is shared by the microphone matrix (`FYDETAB_DIAG=mic`), raw gain (`pdm`, the packaging default), the [Bluetooth UART probe](BLUETOOTH_BRINGUP.md) (`uart9`) and the original audio diagnostic (`audio`). This setting only changes the manual diagnostic entry.
 
 Run from the repository root on the build host.
 
@@ -143,5 +157,5 @@ python3 -m unittest -v UniXNU-fydetabduo/tests/test-peripheral-modes.py
 After rebuilding the kernel and the audio HAL with the matching trust cache, use the four-gate packager.
 
 ```sh
-FYDETAB_DIAG=pdm UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh
+FYDETAB_DIAG=mic UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh
 ```

@@ -861,6 +861,7 @@ struct Engine {
   uint64_t inputTimeout = 0;
   FydetabPdm::Capture pdm;
   const Evb10PdmStats *pluginStats = nullptr;
+  bool tracePdm = false;
   Route route{false, false};
   unsigned lingerMs = 3000;
   uint32_t ticks = 0, underruns = 0, overruns = 0, skippedEvents = 0, level[4] = {0, 0, 0, 0};
@@ -915,6 +916,7 @@ bool setupShared() {
   Evb10AudioControl *c = gE.ctl;
   char pdm[8] = {};
   gPdmEnabled = !(PE_parse_boot_arg_str("fydetab-pdm", pdm, sizeof pdm) && pdm[0] == '0' && !pdm[1]);
+  gE.tracePdm = pdm[0] == '1' && !pdm[1];
   if (gPdmEnabled) {
     char gain[8] = {};
     gE.pdm.gain16 = !(PE_parse_boot_arg_str("fydetab-mic-gain", gain, sizeof gain) && !strcmp(gain, "1"));
@@ -1254,6 +1256,7 @@ void reportPlugin() {
 
 void reporterMain(void *, wait_result_t) {
   FydetabPdm::PluginTotals totals{};
+  unsigned idleReports = 0;
   uint64_t lastReport = nowMs();
   for (;;) {
     IOSleep(200);
@@ -1264,7 +1267,10 @@ void reporterMain(void *, wait_result_t) {
       lastReport = ms;
       if (__atomic_load_n(&gE.hardware, __ATOMIC_ACQUIRE)) reportRun("running");
       reportPlugin();
-      if (totals.update(gE.pluginStats)) {
+      // Distinguish a ready but idle HAL from missing diagnostics, including
+      // intervals when playback and the PDM clock are both off.
+      if (totals.update(gE.pluginStats, gE.tracePdm && ++idleReports >= 3)) {
+        idleReports = 0;
         printf("fydetab: audio: PDM1 HAL totals: before=%llu hit=%llu after=%llu invalid=%llu nonzero=%llu\n",
                static_cast<unsigned long long>(totals.before), static_cast<unsigned long long>(totals.hit),
                static_cast<unsigned long long>(totals.after), static_cast<unsigned long long>(totals.invalid),

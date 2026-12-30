@@ -84,7 +84,7 @@ inline Evb10PdmStats *publishStats(void *page, uint64_t bytes, bool enabled) {
 struct PluginTotals {
   uint64_t before = 0, hit = 0, after = 0, invalid = 0, nonzero = 0;
 
-  bool update(const Evb10PdmStats *stats) {
+  bool update(const Evb10PdmStats *stats, bool heartbeat = false) {
     if (!stats || __atomic_load_n(&stats->ready, __ATOMIC_ACQUIRE) != EVB10_PDM_STATS_READY) return false;
     // Independent counters can settle on different ticks, including after StopInput.
     const PluginTotals current{
@@ -94,7 +94,7 @@ struct PluginTotals {
       __atomic_load_n(&stats->invalid, __ATOMIC_RELAXED),
       __atomic_load_n(&stats->nonzero, __ATOMIC_RELAXED)
     };
-    if (before == current.before && hit == current.hit && after == current.after &&
+    if (!heartbeat && before == current.before && hit == current.hit && after == current.after &&
         invalid == current.invalid && nonzero == current.nonzero) return false;
     *this = current;
     return true;

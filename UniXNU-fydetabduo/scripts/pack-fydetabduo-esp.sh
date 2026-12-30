@@ -160,7 +160,8 @@ with tempfile.TemporaryDirectory() as tmp:
 kernel = Path(kernel_macho).read_bytes()
 if any(marker not in kernel for marker in (b"fydetab-bt: UART9 H4 ready", b"com.apple.uart.sk.bluetooth",
                                           b"fydetab-bt: bootstrap overlay", b"fydetab_bt_boot",
-                                          b"fydetab-bt: vmm-present hidden",
+                                          b"fydetab-bt: vmm-present hidden", b"fydetab-bt: inquiry session=",
+                                          b"txLost=%u upMs=%llu",
                                           b"live_msr=%d", b"off_ms=%u", b"fydetab-bt: link session=")):
     raise SystemExit("FATAL [Gate 1b]: stale Bluetooth kernel")
 print("  [PASS Gate 1b] UART9 + bootstrap + vmm-hide, 4 owner entries verified")
@@ -168,6 +169,7 @@ if any(marker not in kernel for marker in (b"fydetab-venc: AVE2 ready", b"AppleA
                                           b"videocodecd,mediaserverd,replayd",
                                           b"fydetab-venc: frame=", b"fydetab-venc: job failed",
                                           b"fydetab: capture-exit ", b"fydetab: capture-stack ",
+                                          b"fydetab: photo proc=", b"op=exec kind=none", b"op=%s kind=%s err=%d",
                                           b"fydetab: profile bt=%u trace=%u venc=%u")):
     raise SystemExit("FATAL [Gate 1b]: missing RKVENC0, AVE2 service/grant or capture diagnostics")
 if any(marker in kernel for marker in (b"rk3588-venc: ave2:   fake frame", b"rk3588-venc: core self-test")):
@@ -293,8 +295,10 @@ if "evb10-audio-hal=1" in toml_text:
             raise SystemExit(f"FATAL [Gate 4]: unixnu.toml enables evb10-audio-hal=1 but {req_audio} is missing from NGPUADD2!")
 parsed_toml = tomllib.loads(toml_text)
 checker = runpy.run_path(os.path.join(os.path.dirname(board_path), "scripts", "patch-fydetab-toml.py"))
+cmdline_bytes = runpy.run_path(os.path.join(os.path.dirname(board_path), "scripts", "merge-dualboot-esp.py"))["max_cmdline_bytes"]
 try:
     checker["check_diagnostics"](parsed_toml)
+    max_len = max(cmdline_bytes(e) for e in parsed_toml["entry"])
 except ValueError as error:
     raise SystemExit(f"FATAL [Gate 4]: {error}")
 ui_cfg = parsed_toml.get("ui") or {}

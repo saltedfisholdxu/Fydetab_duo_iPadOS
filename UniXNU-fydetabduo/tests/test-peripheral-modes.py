@@ -14,6 +14,49 @@ PATCHER = DEVICE / "scripts/patch-fydetab-toml.py"
 
 
 class DiagnosticMenu(unittest.TestCase):
+    def test_mic_matrix_uses_the_gui_log_controls(self):
+        args = " ".join(tomllib.loads((DEVICE / "board.toml").read_text())["payload"]["kernel_args"])
+        base = f'[boot]\ndefault = "xnu-gui-log"\n[[entry]]\nid = "xnu"\ntitle = "GUI"\nargs = "{args}"\n'
+        with patch.dict(os.environ, FYDETAB_DIAG="mic"):
+            api = runpy.run_path(str(PATCHER))
+        text, count = api["add_variants"](base)
+        self.assertEqual(count, 6)
+        self.assertEqual(api["add_variants"](text), (text, 0))
+        config = tomllib.loads(text)
+        normal, combined, diag = config["entry"][:3]
+        self.assertEqual(normal["args"], args)
+        self.assertEqual(diag["id"], "xnu-diag")
+        self.assertEqual(diag["confirm_titles"], ["Both off", "BT only", "VENC only"])
+        self.assertTrue(diag["confirm"])
+        api["check_diagnostics"](config)
+        for extra, (bt, venc) in zip(diag["confirm_args"], [(0, 0), (2, 0), (0, 1)], strict=True):
+            effective = diag["args"] + " " + extra
+            self.assertLess(len(effective.encode("ascii")), 1000)
+            self.assertCountEqual(effective.split(), combined["args"].replace(
+                "fydetab-bt=2", f"fydetab-bt={bt}").replace(
+                "fydetab-venc=1", f"fydetab-venc={venc}").split())
+        for key, value in (("confirm_args", ["fydetab-venc=1"] * 3),
+                           ("confirm_titles", diag["confirm_titles"][::-1]),
+                           ("args", diag["args"].replace("mali-timeline=1", "")),
+                           ("args", diag["args"] + " " + "z" * 13)):
+            with self.subTest(key=key), patch.dict(diag, {key: value}), self.assertRaises(ValueError):
+                api["check_diagnostics"](config)
+        with patch.dict(config["boot"], default="xnu-diag"), self.assertRaises(ValueError):
+            api["check_diagnostics"](config)
+
+    def test_merged_length_checks_include_confirmed_args(self):
+        check = runpy.run_path(str(DEVICE / "scripts/merge-dualboot-esp.py"))["max_cmdline_bytes"]
+        entry = dict(id="macos-bound-log", args="a" * 980, confirm="Choose",
+                     confirm_args=["x", "y" * 18], confirm_titles=["A", "B"])
+        self.assertEqual(check(entry), 999)
+        for extra in (["x", "y" * 19], ["x"], "wrong", ["x", 1]):
+            with patch.dict(entry, confirm_args=extra), self.assertRaises(ValueError):
+                check(entry)
+        for changes in (dict(args="a" * 999, confirm_titles=["A"], confirm_args=[""]),
+                        dict(confirm=True), dict(confirm_args=[], confirm_titles=[])):
+            with patch.dict(entry, changes), self.assertRaises(ValueError):
+                check(entry)
+
     def test_trials_are_mutually_exclusive(self):
         payload = tomllib.loads((DEVICE / "board.toml").read_text())["payload"]
         args = " ".join(payload["kernel_args"])
