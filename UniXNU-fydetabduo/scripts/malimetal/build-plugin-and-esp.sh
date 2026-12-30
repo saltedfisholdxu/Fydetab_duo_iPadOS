@@ -253,12 +253,13 @@ new_mem = '''        char text[150];
             char st[256];
             native_bridge_metal_status(st, sizeof st);
             mlog("status: %.180s", st);
-            uint64_t work[8] = {};
+            // Keep all ten bridge counters, including wait time and cache writes.
+            uint64_t work[10] = {};
             if (native_bridge_metal_work_stats(work))
                 mlog("status: vkpipe n=%llu failed=%llu total=%llums max=%llums, msg info %llu warn %llu, hit %llu miss %llu",
-                     (unsigned long long)work[0], (unsigned long long)work[1], (unsigned long long)(work[2] / 1000),
-                     (unsigned long long)(work[3] / 1000), (unsigned long long)work[4], (unsigned long long)work[5],
-                     (unsigned long long)work[6], (unsigned long long)work[7]);
+                     (unsigned long long)work[0], (unsigned long long)work[4], (unsigned long long)(work[1] / 1000),
+                     (unsigned long long)(work[2] / 1000), (unsigned long long)work[5], (unsigned long long)work[6],
+                     (unsigned long long)work[7], (unsigned long long)work[8]);
         }
         sleep(1);'''
 assert old_mem in src, 'memoryThread anchor not found in NativeMaliMetalPlugin.mm'
