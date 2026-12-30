@@ -9,7 +9,7 @@
    - `boot-72` failed saving with *"Asset Writer failed to save"* because 21H461 runs `AVAssetWriter`/`VTCompressionSession` in `/usr/libexec/mediaplaybackd` (`LC_UUID 4C276E36-FF87-3A11-AF4B-ABFAE6B2B948`), which was rejected 16× by `codecHost()`.
    - Added `mediaplaybackd` and `avconferenced` (`E7F3A2F2-...`) to [`FydetabAve2.cpp`](../UniXNU-fydetabduo/package/FydetabVenc/FydetabAve2.cpp) (`codecHost()` + `NativeSandboxGrantProcess`).
 3. **`boot-73` verified hardware evidence**:
-   - The second AVC session on PID 335 encoded **43 frames at 1200×1920**. The first three took 4468, 4462 and 4433 µs. The encoder stopped cleanly at line 6941. There was no reported save error. These counters describe samples delivered to the video client. File persistence and Photos ingestion remain open.
+   - The second AVC session on PID 335 encoded **43 frames at 1200×1920**. The first three took 4468, 4462 and 4433 µs. The encoder stopped cleanly at line 6941. There was no reported save error. These counters describe samples delivered to the video client. That boot did not confirm persistence or visibility in Photos.
    - Photos opened a GPU connection at line 7047. Shutdown began at 8345, before the exits of `mediaplaybackd` and `replayd` at 8364 and 8368. The old filter did not cover the library services.
 
 ## Boot 76 on 21H461
@@ -27,16 +27,37 @@ The `tl sync` uptime samples bracket the stop at 243.600–245.692 seconds (4167
 
 The 21H461 J120, J121, J207 and J208 Jetsam profiles all set a 25 MiB inactive hard limit and a 2500 MiB active soft limit for `mediaplaybackd`. Exit reason `1/0x7` means Jetsam's per-process memory limit. This later kill could affect post-processing. It cannot explain the earlier delay. On boot 73 the writer exited normally after shutdown started.
 
+## Boot 78 on 21H461
+
+**Device report, 2026-12-30.** The recording appeared in Photos after about two minutes. Opening it left a spinner on screen. The tester recorded the screen before trying Web Dictaphone in Safari. The WebRTC meter was untested. The time of the playback attempt relative to the Safari test is unknown.
+
+| Local boot-78.log lines | Observation with Bluetooth off and VENC on |
+| --- | --- |
+| 5179–5183, 5214–5218, 5230–5233 | `mediaplaybackd` opened a movie for writing. The second AVC session produced 1200×1920 samples. The first was an IDR frame. |
+| 5509–5511, 5538 | The encoder stopped after 66 frames. Stop and Close returned success. The writer opened a movie again. |
+| 5813, 6529–6531, 7494–7495 | Safari opened a GPU connection. Photos later opened database files. The GPU connection cannot date the recording attempt in Safari. |
+| 7556, 7582–7583, 7608, 7677–7681 | The writer unlinked a movie. `assetsd` opened movies twice, renamed a movie and opened movies five more times. All these operations returned 0. |
+| 8496, 8590–8591, 8599 | Photos and the writer exited with signal and code 0 near shutdown. The log shows no repeat of the writer's boot 76 Jetsam termination. |
+
+The `tl sync` samples at lines 5443 and 5512 bracket the encoder stop. Lines 7555 and 7615 bracket the first observed `assetsd` movie rename. The gap was **123.687–127.830 seconds**, close to the boot 76 interval. The probe cannot tie the unlink, opens and rename to one file. The clip's appearance confirms visibility in Photos. The cause of the delay, the saved bitstream and the first decoded frame remain unverified.
+
+The Photos-specific `vkpipe` report at line 6844 predates the rename. Its `failed=46700` field contains total pipeline creation time in microseconds. The boot 78 logger read slot 1 as failures and provided eight words for ten bridge counters. The [plug-in build script](../UniXNU-fydetabduo/scripts/malimetal/build-plugin-and-esp.sh) now reserves ten words and reads failures from slot 4. A [host test](../UniXNU-fydetabduo/tests/test-photos-metal-stats.py) checks the generated report. This corrects the telemetry for future builds. The cause of the spinner remains open.
+
+In that old format, `msg info` printed slot 4. It was zero in all eight samples (lines 6685–6991), all before the rename. After Photos creates its Metal device, the worker samples every fifth iteration of a 40-iteration loop with a one-second sleep. It gives no pipeline result for later playback. For the next test, keep Photos closed until ready to play the existing clip.
+
 ## Trace the import on the next hardware boot
 
-On the diagnostic ESP with Wi-Fi event 39, select **#9 · iPadOS (Mic A/B) → VENC only**. Avoid **#6 Reset Data**. First check whether the previous clip appeared after reboot and try playing it. Then repeat the [Safari test](PDM_MICROPHONE.md) on the same site and compare the [WebRTC meter](https://webrtc.github.io/samples/src/content/getusermedia/volume/) in a separate tab. Close each microphone tab after use. Allow 15 seconds after the last tab for HAL statistics. Repeat on entry 2 of the same image in the same order before drawing conclusions about Bluetooth.
+Use the ESP with the corrected Photos counters. Keep the existing clip and skip screen recording. Choose **#9 · iPadOS (Mic A/B) → VENC only**. Avoid **#6 Reset Data**.
 
-Take a screenshot of a non-sensitive screen and check that it appears in Photos. Record ten seconds of scrolling with the recording microphone off. After stopping, keep the screen awake for **three minutes** before checking Recents and Screen Recordings. Note when the new clip appears and whether it plays. Return the boot log and observations only.
+1. Keep Photos closed. Follow the [Safari test](PDM_MICROPHONE.md#record-and-play-back-in-safari) with the WebRTC meter first, then Web Dictaphone. Close each test tab and wait 15 seconds before the next step.
+2. Open Photos and look for the same recording after reboot. Note whether it has a thumbnail and duration. Tap Play once as soon as the clip appears. Note whether the timer advances, a frame appears, a spinner persists or an error appears. Record the approximate wait. Keep the clip private and return only the boot log and observations.
+3. If playback stalls, try known-good, silent H.264 MP4 samples in Safari. Check a small 640×360 Constrained Baseline clip and a 1200×1920 High profile clip. Note timer movement and moving frames separately. These checks use different players, profiles and inputs. Success in Safari alone cannot validate the recording or the Photos playback path.
 
 The [photo diagnostic](../UniXNU-fydetabduo/patches/xnu/fydetab-photo-import.patch) runs only with filtered exit tracing. It labels `replayd` as `replay`, `mediaplaybackd` as `writer`, `assetsd` as `assets`, `photolibraryd` as `library` and `MobileSlideShow` as `viewer`. It logs process start/exit and selected write opens, renames, links, clones and unlinks. Only roles, PIDs, operation, file class and numeric results appear. Each role/operation/class has separate limits of eight successes and eight failures.
 
 - Look for `kind=movie` (.mov, .mp4, .m4v), then a library handoff or error. A temporary file can be deleted after a successful transfer.
-- `kind=db` covers Photos.sqlite and its WAL and SHM companions. An open does not establish a transaction commit. Only a visible, playable clip confirms the final result.
+- `kind=db` covers Photos.sqlite and its WAL and SHM companions. An open does not establish a transaction commit. Record visibility and playback separately.
+- The open probe requires a write, create or truncate flag. It skips read-only opens and does not trace reads, decoder selection or frame presentation. A missing viewer movie open leaves playback unresolved.
 - Missing rows are inconclusive. Files with other names, already open descriptors, other processes and events after a quota fills can be missed. On a failed lookup, a bounded user-path sample can race a rename. Treat that classification as a hint. The probes do not alter access decisions or stored data.
 
 ## Boot 49 on 21H461
@@ -132,11 +153,13 @@ synthetic fallback frames, user-memory dumps and stack painting.
 
 ### Hardware test
 
+For the immediate [boot 78 follow-up](#trace-the-import-on-the-next-hardware-boot), use the existing clip. The following procedure applies when testing a new capture.
+
 1. For the combined baseline select **2 · iPadOS (GUI + Log)**. The early log should read
    `fydetab: profile bt=2 trace=1 venc=1`. This confirms the selected
    arguments only. Entry 1 is labeled **iPadOS (BT Off)** and leaves
-   the experimental encoder off. For the [boot 76 comparison](#trace-the-import-on-the-next-hardware-boot)
-   use #9 → VENC only instead and verify that BT is off with VENC on.
+   the experimental encoder off. For a Bluetooth-off comparison
+   use #9 → VENC only and verify that BT is off with VENC on.
 2. Disconnect headsets and run the [audio-only test](PDM_MICROPHONE.md)
    first. Close the recording tab, wait for the microphone indicator to
    disappear and allow another 15 seconds for a HAL snapshot.
