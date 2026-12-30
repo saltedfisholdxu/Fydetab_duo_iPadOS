@@ -14,9 +14,9 @@ Porting **iPadOS 17.7.11 (21H461, `arm64`, XNU 10063.141.1)** onto the **Fyde In
 
 ---
 
-## Current Status (Real Hardware Verified — `boot-23`)
+## Current Status and Test Coverage
 
-| Subsystem | Driver / Component | Status | Real-Hardware Observation |
+| Subsystem | Driver / Component | Status | Observations and limitations |
 | --- | --- | --- | --- |
 | **UEFI & 2.5K Display** | `uefi-fydetabduo` (`CsotDsiPanel`, `DwMipiDsi2Lib` & `Vop2Dxe` overrides) | ✅ Verified | EL1 handoff, 1600×2560 linear BGRX8888 GOP (`0xE6C20000`), exact integer `275.000 MHz` `V0PLL` (`1100 MHz / 4`), 40 kHz PWM14 backlight, 4096 MiB contiguous RAM above 4 GiB, folio keyboard works in DarwinBoot menu |
 | **XNU Kernel, SMP & System Fixes** | `xnu-10063.141.1` + `ArmCpu` (`smp=1`, `cpumask=31`) + board XNU patches | ✅ Verified (`boot-18..21`) | 4× Cortex-A76 + boot Cortex-A55 active (`evb10: smp running 4 conduit 1`), 0-panic slide-to-power-off (`RB_HALT` -> lock-free RK806 SPI2 `DEV_OFF`), default `Asia/Shanghai` timezone, `com.apple.fairplayd.A2` disabled (fixes Settings → Name `Done` freeze), 4 UIKitCore portrait keyboard alignment `text_fixups` |
@@ -26,7 +26,11 @@ Porting **iPadOS 17.7.11 (21H461, `arm64`, XNU 10063.141.1)** onto the **Fyde In
 | **Display & Mali-G610 Metal GPU** | `FydetabDisplay`, `FydetabVopDirect`, `Mali`, `NativeMaliMetal.addon` | ✅ Verified | **Boots to iPadOS 17.7.11 Home Screen & Settings** at 60 Hz VOP2 zero-copy direct scanout with Mesa 26.1 PanVK + fat-LTO `metal2vulkan` (8 MiB compiler stack isolation) |
 | **Audio (Speakers & 3.5 mm Jack)** | `FydetabAudio` (`ES8323` `I2C7 0x11` + `I2S0`) + `hal/Evb10AudioPlugIn.c` | ✅ Verified (`boot-22..23`) | Stereo speakers (`GPIO4_A5`) and 3.5 mm headphones (`GPIO4_A4`) with 200 ms debounced `GPIO1_C0` hot-plug switching, 12.288 MHz MCLK, CoreAudio HAL plug-in bundled in `NativeMaliMetal.addon`, 0 underruns (`boot-23`: 501k frames) |
 | **Hardware Volume Keys, Power, RTC & DVFS** | `FydetabPower` (`SARADC` ch1, `I2C5`/`I2C6`, `SPI2` RK806) + `FydetabHid` + `Rk3588DvfsBoard` | ✅ Verified (`boot-18..23`) | Hardware Vol+/Vol- via RK3588 SARADC v2 ch1 (`16..18 mV` / `415 mV` -> HID Consumer `0xE9`/`0xEA` -> live CoreAudio volume), SBS battery (`0x0b`), SC8886 charger status (`0x6b`), HYM8563 RTC (`0x51`), lock-free RK806 `DEV_OFF` shutdown, and `rk3588-dvfs=6` (A55 + dual-A76 + GPU) |
-| **Wi-Fi / BT & Remaining Peripherals** | `FydetabWifi` (`AP6275P` PCIe), `UART9` BT, `PDM1` DMIC, `LIS2DW12` | 🚧 In Progress (Stage 3C) | `FydetabWifi` verifies AP6275P PCIe Gen1 x1 `L0` link (`14e4:449d`, `chipid 0x1042aae8`); Wi-Fi firmware load & NIC driver next (hardware map in [docs/hw-index/](docs/hw-index/)) |
+| **Wi-Fi** | `FydetabWifi` · AP6275P PCIe Gen1 x1 (`WifiLqm.h` ioctl 386/57/18) | ✅ Verified (`boot-47`, `boot-72`) | Firmware boots in 104 ms, bidirectional TCP/IP verified, full 3-bar status-bar RSSI/LQM icon via 5536B `APPLE80211_IOC_LQM_SUMMARY` |
+| **Rotation, Lid & Backlight** | `LIS2DW12` · Hall `GPIO0_D3` · `PWM14` | ✅ Verified (`boot-47`, `boot-62`) | Native 10 Hz accel-only auto-rotation, full portrait & landscape on-screen keyboards, lid blanking/wake, non-latching zero-brightness guard & charging LED on/off indicator |
+| **Built-in Microphones** | [PDM1 and CoreAudio](docs/PDM_MICROPHONE.md) | ⚠️ Entry 1 verified (`boot-56`, `boot-64`) | 16× gain + 200 ms/20 ms startup ramp verified (`5.89M` frames, `+14.6 dB` speech); Entry 2 (`bt=2 venc=1`) Safari routing regression under investigation (`boot-73` ruled out hardware/`kobj deny`) |
+| **Screen Recording** | [RKVENC0 + AppleAVE2Driver + QuartzCore GPU clone](docs/SCREEN_RECORDING.md) | ⚠️ Hardware encode & save verified (`boot-73`) | 4 QuartzCore `rgb_to_420f` GPU-clone fixups + `mediaplaybackd` AVE2 allowlist encode 43 frames `1200×1920` H.264 @ 4.4 ms/frame with zero errors/crashes; Photos app library visibility (`assetsd`) pending |
+| **Bluetooth** | [AP6275P UART9 + BCM4362A2 + UART.SK](docs/BLUETOOTH_BRINGUP.md) | ✅ Pairing verified (`boot-73`) | `fydetab-bt-vmm-hide.patch` + `FCR=0x87` 32B FIFO trigger + `H4Pump::drain()` burst pump: 1.39 s PatchRAM, 508 KB RX (`rx_dropped=0`, `lostSync=0`), phone paired & encrypted (`links=1 auth=1 ssp=1 encrypted=1`); dense-BLE Classic inquiry latency & BT audio pending |
 
 ---
 
@@ -52,6 +56,8 @@ Fydetab_duo_iPadOS/
 │   │   ├── FydetabUsb/          # OHCI + GL852G Hub + 1c4f:007c magnetic folio HID driver
 │   │   ├── FydetabPower/        # Himax HX83121A 400 kHz touch + SARADC Vol+/Vol- + SBS/SC8886 + HYM8563 + RK806 power-off
 │   │   ├── FydetabAudio/        # Everest ES8323 (I2C7 0x11) + I2S0 audio driver with debounced jack hot-plug
+│   │   ├── FydetabBluetooth/    # AP6275P UART9, BCM4362A2 RAM patch and UART.SK transport
+│   │   ├── FydetabVenc/         # RKVENC0 and the 21H461 AVE2 interface for VideoToolbox
 │   │   ├── FydetabDisplay/      # NativeLegacyDisplay (1600x2560 @2x)
 │   │   ├── FydetabVopDirect/    # Auto-detecting VOP2 IOMMU zero-copy scanout (32 MiB slots)
 │   │   ├── FydetabHid/          # NativeHidInput (10-finger touch + keyboard + touchpad + Consumer Vol+/Vol- keys)
@@ -142,6 +148,10 @@ cd uefi-fydetabduo && ./build.sh
 
 ### Step 2: Build XNU Kernel (Two-Pass: Console Pass A → Display + HID + Mali Pass B)
 
+Place the required Bluetooth HCD in `.cache/firmware/BCM4362A2.hcd` at the repository root. The kernel build checks its size, SHA-256 and record layout. See the [firmware source and AP6398 label caveat](docs/BLUETOOTH_BRINGUP.md#required-firmware) before testing on AP6275P.
+
+The encoder uses the Rockchip MPP revision in the common SoC package’s `core/mpp.lock`. The builder checks the source hash and can fetch the pinned source on first build. For offline builds set `MPP` to an existing source checkout. See [encoder prerequisites](docs/SCREEN_RECORDING.md#encoder-build).
+
 ```bash
 cp UniXNU-fydetabduo/local.toml.example UniXNU-fydetabduo/local.toml
 export PATH="/opt/unixnu-linux/bin:/opt/unixnu-linux/llvm/bin:/opt/unixnu-linux/XcodeDefault.xctoolchain/usr/bin:$PATH"
@@ -162,19 +172,18 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
    cd refs/UniXNU
    ./unixnu build userdata -D ../../UniXNU-fydetabduo --out "$UNIXNU_OUT" --ipsw "$UNIXNU_IPSW"
    ```
-2. **Build `Evb10Audio.driver` HAL plug-in & prepare 3-binary Owner TrustCache + Data seed**:
-   - Without GPU/audio addons: use `original-static-system.bundle` (SHA-256 `7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7`).
-   - With Stage 3B/3C `NativeMaliMetal.addon` + `Evb10Audio.driver`: build and merge the audio HAL plug-in + 3-binary owner TrustCache (`NativeMaliMetal`, `libvulkan_panfrost.dylib`, `Evb10Audio`, 4 KiB `page_shift=12` checked) via:
+2. **Build the audio HAL, Bluetooth bootstrap and owner TrustCache, then prepare the Data seed**
+   - Start with `original-static-system.bundle` (SHA-256 `7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7`) and the Stage 3B GPU build. From the repository root on macOS, run
      ```bash
      python3 UniXNU-fydetabduo/scripts/build-fydetabduo-audio-hal.py
      ```
-     (which stages macOS CoreAudio headers on the host before invoking `clang-20` inside Linux, merges `audio.addon` into `NativeMaliMetal.addon`, and updates `trust_cache_sha256` in `UniXNU-fydetabduo/board.toml`).
+     The script stages CoreAudio headers, builds the HAL in Linux, merges the GPU/audio base and invokes `build-bluetooth-bootstrap.py`. The [bootstrap step](docs/BLUETOOTH_BRINGUP.md#build-and-package) adds the board's `BlueTool` alongside `NativeMaliMetal`, `libvulkan_panfrost.dylib` and `Evb10Audio`. It updates `board.toml` and stages `board.addon` and the matching four-binary `owner.bundle` for the packager.
    - Create a trimmed 2048 MiB raw APFS Data seed (`owner-data-2048.trim.img`, volume UUID `3E8C2B1A-5D47-4F90-A6C3-9B1D7E0F2A48`, verified with `fsck_apfs -n` on macOS).
 3. **Package the 256 MiB ESP via the 4-Gate packager** (never call bare `./unixnu build payload` directly):
    ```bash
    UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh --publish
    ```
-   This enforces FAT32 payload completeness (Gate 1), `NGPUADD2` GPU + `Evb10Audio.driver` bundle validation (Gate 1b), cryptographic `payload.json` SHA-256 matches (Gate 2), ADT `fyde,fydetab-duo` / `home-button-type=2` checks (Gate 3), and `unixnu.toml` menu variants `< 1000` bytes (Gate 4).
+   This enforces FAT32 payload completeness (Gate 1), `NGPUADD2` GPU, audio and Bluetooth entries with matching owner hashes (Gate 1b), `payload.json` SHA-256 matches (Gate 2), ADT board, Home button and Bluetooth transport checks (Gate 3), and `unixnu.toml` menu variants under 1000 bytes (Gate 4).
 
 ---
 
@@ -188,6 +197,35 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
 | Part 1 `uboot` | `2048 .. 18431` | 8 MiB | `unixnu-fydetabduo_EFI.itb` + UEFI NV store @ LBA `15872` |
 | Part 2 `ESP` | `20480 .. 544767` | 256 MiB | FAT32 UniXNU payload (`kernel.macho`, `.gpuaddon`, `.trustcache`, ADT, `unixnu.toml`) |
 | Part 3 `userdata` | `544768 .. 134762495` | 64 GiB | `userdata-root.img` (`SHNGROOT`: `OS` + `SystemOS`) + persistent 2 GiB APFS Data window at end |
+
+### Testing an existing dual-boot microSD
+
+For an existing iPadOS and macOS installation, skip the first-install steps
+below. Use the trusted LAN host running
+[`serve-lan-flash.py --esp-only`](UniXNU-fydetabduo/scripts/serve-lan-flash.py).
+Replace `<HOST_IP>` with its address and run the following in FydeOS. This
+updates the 256 MiB microSD ESP and preserves both Data volumes. Wait for
+the write and readback checks to pass before rebooting.
+
+```bash
+curl -fsS http://<HOST_IP>:18765/esp | sudo bash
+```
+
+1. Press **2** for **iPadOS (GUI + Log)**. Entry 1 leaves Bluetooth and the experimental encoder off. Avoid the data initialization entry.
+2. In Settings, test [Bluetooth discovery, pairing, input and reconnection](docs/BLUETOOTH_BRINGUP.md#on-device-pairing-test) with your keyboard or mouse.
+3. Disconnect headsets. In Safari, [record and play a short test phrase](docs/PDM_MICROPHONE.md#record-and-play-back-in-safari) using [MDN Web Dictaphone](https://mdn.github.io/dom-examples/media/web-dictaphone/). Close the tab and wait for the microphone indicator to disappear.
+4. With the microphone off, [record 10 seconds](docs/SCREEN_RECORDING.md#hardware-test) while scrolling. Check that Photos saves and plays a moving image. End the test if the system restarts.
+
+Return to FydeOS and upload the latest log. Use `/logs` for the last two
+boots if macOS booted once in between. The receipt
+`BT=resident capture-trace=on VENC=on` confirms the boot flags only.
+Report pairing, listening and playback results. Keep codes and media private.
+
+```bash
+curl -fsS http://<HOST_IP>:18765/log | sudo bash
+```
+
+From the project root, run `python3 -B UniXNU-fydetabduo/scripts/analyze-peripheral-log.py .cache/hw-logs/latest.log` for a summary. Use the corresponding iPadOS log file if macOS booted last.
 
 ### Option A: Direct microSD Flash via USB Card Reader (macOS / Linux)
 

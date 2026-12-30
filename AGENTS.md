@@ -28,7 +28,10 @@ This file gives coding agents and LLMs exact guardrails, hardware facts, build s
   - CPU/GPU DVFS: `rk3588-dvfs=6` (`rk3588-dvfs-boost-ms=600`, `rk3588-gpu-min=400`) governing A55 (`RK806 DCDC2`), dual A76 (`RK8602`/`RK8603` @ `I2C0 0x42/0x43`), and Mali-G610 (`RK806 DCDC1`) (working)
   - Audio Codec & HAL: Everest `ES8323` on `I2C7` @ `0x11` + `I2S0` (`0xfe470000`, 12.288 MHz MCLK) in `FydetabAudio` (`hp-con=GPIO4_A4`, `spk-con=GPIO4_A5`, `hp-det=GPIO1_C0` — **NEVER** EVB10's `GPIO4_A2`, which is Fydetab's main `vcc_5v0` rail) + `hal/Evb10AudioPlugIn.c` bundled into `NativeMaliMetal.addon` (working, verified `boot-22..23`)
   - Hardware Volume Keys: RK3588 SARADC v2 ch1 (`0xfec10000`, 1.8 V ref, Vol+ `<260 mV`, Vol- `260..1150 mV`, 20 ms poll / 40 ms debounce) in `FydetabPower` `keysThread` -> `native_buttons_set_sink` -> `NativeHidInput` Report 2 Consumer `0xE9`/`0xEA` (working, verified `boot-23`)
-  - Wi-Fi/BT: `AP6275P` (`BCM43752A2`, PCIe `pcie2x1l2` segment 4; Gen1 x1 `L0` link + `14e4:449d` / `chipid 0x1042aae8` verified by `FydetabWifi`; firmware load & NIC driver next); BT on `UART9` (planned)
+  - Wi-Fi/BT: `AP6275P` (`BCM43752A2`, PCIe `pcie2x1l2` segment 4; 104 ms FW boot, bidirectional TCP/IP, 5536B `ioctl 386` LQM full bars verified `boot-47/72`); BT on `UART9` M2 (`BCM4362A2` 508-record PatchRAM in 1.39 s, `FCR=0x87` 32B FIFO trigger, `H4Pump::drain()`, `fydetab-bt-vmm-hide.patch`, phone pairing/SSP/encryption verified `boot-73`)
+  - Screen Recording & VENC: `RKVENC0` (`0xfdbd0000`, 48 MiB EFI DMA window `0x6a000000`) + `AppleAVE2Driver` (`mediaplaybackd`/`avconferenced` allowlisted) + 4 `QuartzCore` `rgb_to_420f` GPU-clone `text_fixups` + `NativeLegacyDisplay` slots 206/207 (43-frame `1200×1920` H.264 @ 4.4 ms/frame verified `boot-73`)
+  - Sensors & Backlight: `LIS2DW12` (`I2C3 0x19` + 2 CoreMotion accel-only `text_fixups`), Hall lid sensor (`GPIO0_D3`), non-latching `PWM14` backlight (`1..1024`) + charging LED on/off indicator (`boot-47/62`)
+  - Built-in Mic: `PDM1` (`0xfe4c0000`, `GPIO1_B2`/`B3`, 16× gain + 200 ms/20 ms ramp, `ReadInput`-gated) verified on Entry 1 (`boot-56`/`64`); Entry 2 Safari routing regression open (`boot-73`)
 - **Peripheral index**: Before writing a driver, read `docs/hw-index/README.md`. Bus addresses and GPIOs in `docs/hw-index/devices.md` override guesses from the SoC default pinctrl. UART2 on this board is M0, not the `rk3588s.dtsi` M1 default. The Linux-for-Fydetab `g18p0/mali_csffw.bin` is not the firmware pinned by `Ken-u/Mali`.
 
 ## Quick Build & Verification Workflow for Agents
@@ -52,7 +55,13 @@ This file gives coding agents and LLMs exact guardrails, hardware facts, build s
    - **Portrait Keyboard, Timezone & Settings Freeze (`boot-19..21`)**: Added 4 UIKitCore `text_fixups` (classic `UIKBKeyplaneView`, no right-edge clipping), default `Asia/Shanghai` timezone (`fydetab-default-timezone.patch`), and `com.apple.fairplayd.A2` launchd disable (`fydetab-disable-fairplayd.patch` + ASan/UBSan test) fixing Settings → About → Name `Done` deadlock.
    - **ES8323/I2S0 Audio & CoreAudio HAL (`boot-22`)**: Stereo speakers (`GPIO4_A5`) and 3.5 mm headphones (`GPIO4_A4`) with 200 ms debounced `GPIO1_C0` hot-plug switching, `Evb10Audio.driver` merged into `NativeMaliMetal.addon` + Gate 1b/4 checks, 0 underruns.
    - **Hardware Volume Keys (`boot-23`)**: RK3588 SARADC v2 ch1 (`0xfec10000`) `keysThread` -> `native_buttons_set_sink` -> `NativeHidInput` Report 2 Consumer `0xE9`/`0xEA`, driving live CoreAudio volume (`105..258/1000`).
-3. **Stage 3C Open Items (Next)**:
-   - **AP6275P Wi-Fi firmware download & NIC driver** (highest priority: PCIe Gen1 x1 `L0` link `14e4:449d` / `chipid 0x1042aae8` is already verified by `FydetabWifi`).
-   - **Bluetooth (`UART9`), PDM1 built-in digital mic, and remaining sensors** (`LIS2DW12` accelerometer `I2C3 0x19`, Hall lid sensor `GPIO0_D3`, fingerprint `SPI3`).
-   - **eMMC migration**: Only after a full raw backup of `/dev/mmcblk0` to external storage.
+3. **Stage 3D Verified on Real Hardware (`boot-43` through `boot-73`)**:
+   - **Wi-Fi, Rotation, Lid & Backlight (`boot-43..72`)**: `AP6275P` PCIe Wi-Fi 104 ms boot & `ioctl 386` LQM full signal bars (`WifiLqm.h`), `LIS2DW12` native 10 Hz accel-only rotation + landscape keyboard alignment, Hall lid blank/wake, PWM14 non-latching backlight (`boot-62`).
+   - **Bluetooth Pairing (`boot-73`)**: `UART9` `FCR=0x87` (32B RX trigger fixing 300× Auto-RTS throttle) + `H4Pump::drain()` + `fydetab-bt-vmm-hide.patch` + `BlueTool` bootstrap overlay -> 1.39 s PatchRAM, 508 KB RX (`rx_dropped=0`, `lostSync=0`), phone pairing/auth/SSP/encryption verified (`links=1 auth=1 ssp=1 encrypted=1`).
+   - **Hardware Screen Recording (`boot-73`)**: 4 `QuartzCore` `rgb_to_420f` GPU-clone `text_fixups` + `NativeLegacyDisplay` slots 206/207 + `AppleAVE2Driver` `mediaplaybackd` allowlist -> 43 frames `1200×1920` H.264 @ 4.4 ms/frame, zero errors/crashes.
+   - **Built-in PDM1 Mic (`boot-56`, `boot-64`)**: 16× gain + 200 ms/20 ms startup ramp + `ReadInput` demand gating verified on Entry 1 (`5.89M` frames, `+14.6 dB` speech).
+4. **Open Items (Next)**:
+   - **Safari mic Entry-2 routing regression**: Isolate Entry 1 (`bt=0 venc=0`) vs Entry 2 (`bt=2 venc=1`) after `boot-73` eliminated hardware/`kobj deny`.
+   - **Screen recording Photos visibility**: Trace `replayd` → `assetsd`/`photolibraryd` library ingestion.
+   - **Bluetooth discovery latency & BT audio**: Tune dense-BLE Classic inquiry scheduling and evaluate `BTAudioHALPlugin` for BT audio routing.
+   - **Fingerprint (`SPI3`) & eMMC migration**: Only after a full raw backup of `/dev/mmcblk0` to external storage.

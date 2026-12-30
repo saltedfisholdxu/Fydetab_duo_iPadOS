@@ -14,9 +14,9 @@
 
 ---
 
-## 当前进展（实机验证 — `boot-23`）
+## 当前进展与验证范围
 
-| 子系统 | 驱动 / 组件 | 状态 | 实机验证现象 |
+| 子系统 | 驱动 / 组件 | 状态 | 验证结果与限制 |
 | --- | --- | --- | --- |
 | **UEFI 与 2.5K 屏幕** | `uefi-fydetabduo`（`CsotDsiPanel`、`DwMipiDsi2Lib` 与 `Vop2Dxe` 覆盖） | ✅ 已验证 | EL1 交接正常，1600×2560 线性 BGRX8888 GOP（`0xE6C20000`），纯整数 `275.000 MHz` `V0PLL`（`1100 MHz / 4`），40 kHz PWM14 背光，4 GiB 以上连续 4096 MiB 内存，DarwinBoot 菜单支持磁吸键盘选择 |
 | **XNU 内核、SMP 与系统修复** | `xnu-10063.141.1` + `ArmCpu`（`smp=1`、`cpumask=31`）+ 板级补丁 | ✅ 已验证（`boot-18..21`） | 4× Cortex-A76 + 启动 Cortex-A55 全部上线（`evb10: smp running 4 conduit 1`），滑动关机零 panic（`RB_HALT` → 无锁 RK806 SPI2 `DEV_OFF`），默认北京时间 `Asia/Shanghai`，禁用 `com.apple.fairplayd.A2` 修复「设置 → 名称」点完成卡死，4 条 UIKitCore 竖屏软键盘对齐 `text_fixups` |
@@ -26,7 +26,11 @@
 | **显示与 Mali-G610 Metal GPU** | `FydetabDisplay`、`FydetabVopDirect`、`Mali`、`NativeMaliMetal.addon` | ✅ 已验证 | **稳定进入 iPadOS 17.7.11 主屏幕与设置**，60 Hz VOP2 零拷贝直扫 + Mesa 26.1 PanVK + fat-LTO `metal2vulkan`（8 MiB 独立编译线程栈隔离） |
 | **音频（扬声器与 3.5 mm 耳机）** | `FydetabAudio`（`ES8323` `I2C7 0x11` + `I2S0`）+ `hal/Evb10AudioPlugIn.c` | ✅ 已验证（`boot-22..23`） | 立体声扬声器（`GPIO4_A5`）与 3.5 mm 耳机（`GPIO4_A4`）支持 `GPIO1_C0` 200 ms 去抖热插拔切换，12.288 MHz MCLK，CoreAudio HAL 插件合入 `NativeMaliMetal.addon`，实机零欠载（`boot-23` 50.1 万帧） |
 | **实体音量键、电源、RTC 与 DVFS** | `FydetabPower`（`SARADC` ch1、`I2C5`/`I2C6`、`SPI2` RK806）+ `FydetabHid` + `Rk3588DvfsBoard` | ✅ 已验证（`boot-18..23`） | RK3588 SARADC v2 ch1 实体音量加/减（`16..18 mV` / `415 mV` → HID Consumer `0xE9`/`0xEA` → CoreAudio 实时调音），SBS 电池（`0x0b`）、SC8886 充电状态（`0x6b`）、HYM8563 RTC（`0x51`）、无锁 RK806 `DEV_OFF` 断电、`rk3588-dvfs=6`（A55 + 双 A76 + GPU） |
-| **Wi-Fi / 蓝牙与其余外设** | `FydetabWifi`（`AP6275P` PCIe）、`UART9` 蓝牙、`PDM1` 数字麦、`LIS2DW12` | 🚧 进行中（Stage 3C） | `FydetabWifi` 已验证 AP6275P PCIe Gen1 x1 `L0` 链路（`14e4:449d`，`chipid 0x1042aae8`）；下一步为 Wi-Fi 固件下载与网卡驱动（硬件总线索引见 [docs/hw-index/](docs/hw-index/)） |
+| **Wi-Fi** | `FydetabWifi` · AP6275P PCIe Gen1 x1（`WifiLqm.h` ioctl 386/57/18） | ✅ 已验证（`boot-47`、`boot-72`） | 固件 104 ms 启动，双向收发稳定；实现 5536B `APPLE80211_IOC_LQM_SUMMARY` 后状态栏信号格恢复满格 |
+| **自动旋转、合盖与背光** | `LIS2DW12` · 霍尔 `GPIO0_D3` · `PWM14` | ✅ 已验证（`boot-47`、`boot-62`） | 原生 10 Hz 纯加速度计旋屏、横竖屏软键盘完整显示、合盖熄屏/唤醒、防 `512→0` 熄屏锁死与充电亮灭灯 |
+| **内置数字麦克风** | [PDM1 与 CoreAudio](docs/PDM_MICROPHONE.md) | ⚠️ Entry 1 已验证（`boot-56`、`boot-64`） | 16× 增益 + 200 ms/20 ms 启停渐入实机通过（589 万帧、人声 +14.6 dB）；Entry 2（`bt=2 venc=1`）Safari 路由回归排查中（`boot-73` 已排除硬件与 `kobj deny`） |
+| **系统录屏** | [RKVENC0 + AppleAVE2Driver + QuartzCore GPU 克隆](docs/SCREEN_RECORDING.md) | ⚠️ 硬件编码与无报错保存已验证（`boot-73`） | 4 条 QuartzCore `rgb_to_420f` GPU 克隆补丁 + `mediaplaybackd` AVE2 白名单实现 43 帧 `1200×1920` H.264 硬件编码（4.4 ms/帧，零崩溃）；「照片」App 入库可见性待查 |
+| **蓝牙** | [AP6275P UART9 + BCM4362A2 + UART.SK](docs/BLUETOOTH_BRINGUP.md) | ✅ 手机配对已验证（`boot-73`） | `fydetab-bt-vmm-hide.patch` + `FCR=0x87` 32B 触发 + `H4Pump::drain()` 突发排空：PatchRAM 1.39 s，508 KB 零丢包零失步，实机完成手机配对、认证、SSP 与加密建链（`links=1 auth=1 ssp=1 encrypted=1`）；高密度 BLE 扫描速度与蓝牙音频待优化 |
 
 ---
 
@@ -52,6 +56,8 @@ Fydetab_duo_iPadOS/
 │   │   ├── FydetabUsb/          # OHCI + GL852G Hub + 1c4f:007c 磁吸键鼠 HID 驱动
 │   │   ├── FydetabPower/        # Himax HX83121A 400 kHz 触控 + SARADC 音量键 + SBS/SC8886 + HYM8563 + RK806 关机
 │   │   ├── FydetabAudio/        # 顺芯 ES8323（I2C7 0x11）+ I2S0 音频驱动与耳机热插拔切换
+│   │   ├── FydetabBluetooth/    # AP6275P UART9、BCM4362A2 RAM 补丁与 UART.SK 传输
+│   │   ├── FydetabVenc/         # RKVENC0 与 21H461 VideoToolbox 的 AVE2 接口
 │   │   ├── FydetabDisplay/      # NativeLegacyDisplay（1600×2560 @2x）
 │   │   ├── FydetabVopDirect/    # 自动探测 VOP2 IOMMU 零拷贝直扫（32 MiB 槽位）
 │   │   ├── FydetabHid/          # NativeHidInput（10 指触控 + 键盘 + 触控板 + Consumer 音量键）
@@ -142,6 +148,10 @@ cd uefi-fydetabduo && ./build.sh
 
 ### 第二步：编译 XNU 内核（两阶段：Pass A 控制台 → Pass B 显示 + HID + Mali）
 
+编译前将必需的蓝牙固件放到仓库根目录下的 `.cache/firmware/BCM4362A2.hcd`。构建脚本检查大小、SHA-256 和命令格式。固件内部标有 AP6398，和板载 AP6275P 的型号不同，实测前请先看[固件来源与兼容性说明](docs/BLUETOOTH_BRINGUP.md#required-firmware)。
+
+编码驱动依赖 SoC 公共仓库 `core/mpp.lock` 锁定的 Rockchip MPP 源码。构建器首次运行时可下载并核对源码哈希。离线构建请将 `MPP` 指向已有源码目录，详见[编码器构建说明](docs/SCREEN_RECORDING.md#encoder-build)。
+
 ```bash
 cp UniXNU-fydetabduo/local.toml.example UniXNU-fydetabduo/local.toml
 export PATH="/opt/unixnu-linux/bin:/opt/unixnu-linux/llvm/bin:/opt/unixnu-linux/XcodeDefault.xctoolchain/usr/bin:$PATH"
@@ -162,18 +172,18 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
    cd refs/UniXNU
    ./unixnu build userdata -D ../../UniXNU-fydetabduo --out "$UNIXNU_OUT" --ipsw "$UNIXNU_IPSW"
    ```
-2. **构建 `Evb10Audio.driver` HAL 插件、三二进制 Owner TrustCache 与 Data 种子**：
-   - 不含 GPU/音频插件：直接使用 `original-static-system.bundle`（SHA-256 `7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7`）。
-   - 含 Stage 3B/3C `NativeMaliMetal.addon` + `Evb10Audio.driver`：运行宿主机脚本交叉编译音频 HAL、合入 `NativeMaliMetal.addon` 并刷新 3 二进制 Owner TrustCache（`NativeMaliMetal`、`libvulkan_panfrost.dylib`、`Evb10Audio`，校验 4 KiB `page_shift=12`）与 `board.toml` 中的 `trust_cache_sha256`：
+2. **构建音频 HAL、蓝牙启动程序和 Owner TrustCache，准备 Data 种子**
+   - 准备 `original-static-system.bundle`（SHA-256 `7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7`）和 Stage 3B GPU 产物，在 macOS 宿主机的仓库根目录运行
      ```bash
      python3 UniXNU-fydetabduo/scripts/build-fydetabduo-audio-hal.py
      ```
+     脚本交叉编译音频 HAL，合并 GPU 与音频插件后自动调用 `build-bluetooth-bootstrap.py`。[蓝牙构建步骤](docs/BLUETOOTH_BRINGUP.md#build-and-package)会在 `NativeMaliMetal`、`libvulkan_panfrost.dylib`、`Evb10Audio` 基础上加入板级 `BlueTool`，更新 `board.toml`，并生成打包所需的 `board.addon` 和包含四个可执行文件哈希的 `owner.bundle`。
    - 在 macOS 上准备裁剪后的 2048 MiB APFS Data 种子镜像（`owner-data-2048.trim.img`，卷 UUID `3E8C2B1A-5D47-4F90-A6C3-9B1D7E0F2A48`，并通过 `fsck_apfs -n` 校验）。
 3. **通过四重门禁脚本打包 256 MiB ESP**（严禁裸跑 `./unixnu build payload`）：
    ```bash
    UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh --publish
    ```
-   脚本会强制检查 FAT32 五大非空载荷（Gate 1）、`NGPUADD2` 中 GPU 与 `Evb10Audio.driver` 完整性（Gate 1b）、`payload.json` 四项 SHA-256（Gate 2）、ADT `fyde,fydetab-duo` / `home-button-type=2`（Gate 3）以及全部启动菜单项 `args < 1000` 字节（Gate 4）。
+   脚本会强制检查 FAT32 五大非空载荷（Gate 1）、`NGPUADD2` 中 GPU、音频、蓝牙条目及对应的 Owner 哈希（Gate 1b）、`payload.json` 四项 SHA-256（Gate 2）、ADT 板型、Home 键和蓝牙传输参数（Gate 3）以及全部启动菜单项 `args < 1000` 字节（Gate 4）。
 
 ---
 
@@ -187,6 +197,30 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
 | 分区 1 `uboot` | `2048 .. 18431` | 8 MiB | `unixnu-fydetabduo_EFI.itb` + UEFI NV 变量区（LBA `15872`） |
 | 分区 2 `ESP` | `20480 .. 544767` | 256 MiB | FAT32 UniXNU 载荷（`kernel.macho`、`.gpuaddon`、`.trustcache`、ADT、`unixnu.toml`） |
 | 分区 3 `userdata` | `544768 .. 134762495` | 64 GiB | `userdata-root.img`（`SHNGROOT`：`OS` + `SystemOS`）+ 末尾 2 GiB 持久化 APFS Data 窗口 |
+
+### 已装双系统的 microSD 联测
+
+已安装 iPadOS 和 macOS 时，跳过下方首次刷写步骤。在可信局域网中，使用
+[`serve-lan-flash.py --esp-only`](UniXNU-fydetabduo/scripts/serve-lan-flash.py)
+提供的 `/esp`，只更新 microSD 的 256 MiB ESP，保留两套系统的 Data。
+将 `<HOST_IP>` 替换为构建机的地址。等脚本确认写入和回读校验通过后再重启。
+
+```bash
+curl -fsS http://<HOST_IP>:18765/esp | sudo bash
+```
+
+1. 重启按 **2** 进入 **iPadOS (GUI + Log)**。第 1 项关闭蓝牙和实验编码器。避开初始化数据的菜单项。
+2. 在「设置 → 蓝牙」测试自己的键盘或鼠标能否被发现、配对、输入和重连。详见[蓝牙测试](docs/BLUETOOTH_BRINGUP.md#on-device-pairing-test)。
+3. 断开耳机，用 Safari 打开 [MDN 录音页](https://mdn.github.io/dom-examples/media/web-dictaphone/)，点 **Record** 说 5 秒测试词，再点 **Stop**，确认名称后播放。关闭标签页，等麦克风指示熄灭。详见[麦克风回听](docs/PDM_MICROPHONE.md#record-and-play-back-in-safari)。
+4. 关麦[录屏](docs/SCREEN_RECORDING.md#hardware-test) 10 秒，滑动桌面，停止后检查「照片」是否保存了能播放的动态画面。遇到重启就结束本次测试。
+
+回到 FydeOS 后执行下列命令。若中途启动过一次 macOS，将 `/log` 改为 `/logs` 回传最近两次启动。回执中的 `BT=resident capture-trace=on VENC=on` 只确认本次的启动参数。反馈实际配对、回听和播放结果即可，请勿发送配对码或音视频。
+
+```bash
+curl -fsS http://<HOST_IP>:18765/log | sudo bash
+```
+
+在构建机的项目根目录运行 `python3 -B UniXNU-fydetabduo/scripts/analyze-peripheral-log.py .cache/hw-logs/latest.log` 查看摘要。若最近一次启动的是 macOS，将文件名换成对应的 iPadOS 日志。
 
 ### 方式 A：通过 USB 读卡器直刷 microSD（macOS / Linux）
 

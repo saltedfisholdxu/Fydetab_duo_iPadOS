@@ -105,7 +105,8 @@ Same codec and I2S bus as RK3588 EVB10, but **different board GPIOs** (WARNING: 
 
 - `ES8388` / `ES8323` (`0x11` on `I2C7`), `MCLK = mclkout_i2s0` (`12.288 MHz`, `mclk-fs = 256`), CPU DAI `i2s0_8ch` (`i2s@fe470000`), `PD_AUDIO` power domain enabled on demand, ES8323 `CHIPLOPOW1/2 (0x05/0x06)` cleared on init.
 - Speaker amp enable: `GPIO4_A5` (active-high); headphone enable: `GPIO4_A4` (active-high); headphone detect: `GPIO1_C0` (active-low, 200 ms debounced live hot-plug); inline mic button: SARADC channel 3.
-- Outputs: headphone `LOUT1`/`ROUT1`, speaker `LOUT2`/`ROUT2`. Digital mic on `pdm1` (`pdm1m1_clk1` + `pdm1m1_sdi3`, planned).
+- Outputs: headphone `LOUT1`/`ROUT1`, speaker `LOUT2`/`ROUT2`.
+- The [PDM1 microphone test](../PDM_MICROPHONE.md) uses `pdm1m1_clk1` on `GPIO1_B3` and `pdm1m1_sdi3` on `GPIO1_B2`. Both pins use function 2.
 - **In this repo**: `UniXNU-fydetabduo/package/FydetabAudio/FydetabAudio.cpp`, `UniXNU-fydetabduo/hal/Evb10AudioPlugIn.c`, and `UniXNU-fydetabduo/scripts/build-fydetabduo-audio-hal.py` (merged into `NativeMaliMetal.addon` + verified by `pack-fydetabduo-esp.sh` Gate 1b & Gate 4).
 
 ## Wi-Fi & Bluetooth (`AP6275P` / `BCM43752A2`)
@@ -114,8 +115,9 @@ Wi-Fi is connected over **PCIe** (`pcie2x1l2`), **not SDIO** (`mmc@fe2d0000` is 
 
 - **PCIe**: `pcie@fe190000` (`pcie2x1l2`, segment 4 in `edk2-rk3588`), SPI 253/252/251/250/249, `PERST#` `GPIO3_D1` (active-high), `combphy0_ps` enabled.
 - **Wi-Fi control**: power enable `GPIO0_C7` (active-high), host wake `GPIO0_A0` (active-high, pull-down).
-- **In this repo**: `UniXNU-fydetabduo/package/FydetabWifi/FydetabWifi.cpp` verifies Gen1 x1 `L0` link (`14e4:449d`, `chipid 0x1042aae8`); firmware download and NIC driver are next.
-- **Bluetooth**: `UART9` (`uart9m2_xfer` + `uart9m2_ctsn`: RX `GPIO3_D4`, TX `GPIO3_D5`, CTS `GPIO3_D3`, RTS `GPIO3_D2`), power `GPIO0_D4`, wake device `GPIO0_C6`, wake host `GPIO0_C5`, 32.768 kHz clock from `HYM8563`.
+- [FydetabWifi](../../UniXNU-fydetabduo/package/FydetabWifi/) uses PCIe Gen1 x1 (`14e4:449d`, chip `0x1042aae8`). Firmware boot took 104 ms on `boot-47`, with link up and traffic in both directions.
+- **Bluetooth** uses UART9 M2 at `0xfebc0000` with RX `GPIO3_D4`, TX `GPIO3_D5`, CTSn `GPIO3_D3` and RTSn `GPIO3_D2`. Power is `GPIO0_D4`, device wake is `GPIO0_C6` and host wake is `GPIO0_C5`. Both UART modes enable the shared 32.768 kHz HYM8563 clock output if disabled and preserve an active rate. D4 has a pull-up, so the driver holds it low when relinquishing a claimed UART.
+- **Experimental native pairing** uses `fydetab-bt=2` in #2, `iPadOS (GUI + Log)`. The worker checks the BCM4362A2 ROM at 115,200 baud, loads a volatile patch and serves H4 over UART.SK at 1.5 Mbaud. Mode 1 runs only the ROM diagnostic. See the [firmware label caveat and on-device checks](../BLUETOOTH_BRINGUP.md) before testing. Pairing and low-power behavior remain unverified on the board.
 
 ## USB & Magnetic Folio Keyboard
 
@@ -159,4 +161,5 @@ Wi-Fi is connected over **PCIe** (`pcie2x1l2`), **not SDIO** (`mmc@fe2d0000` is 
 | Folio OHCI + Hub USB | `UniXNU-fydetabduo/package/FydetabUsb/NativeUsb.cpp` |
 | CPU / GPU DVFS rails | `UniXNU-fydetabduo/package/Rk3588DvfsBoard.cpp` |
 | AP6275P PCIe probe | `UniXNU-fydetabduo/package/FydetabWifi/FydetabWifi.cpp` |
+| AP6275P Bluetooth UART9, UART.SK and BlueTool bootstrap | `UniXNU-fydetabduo/package/FydetabBluetooth/`, `UniXNU-fydetabduo/hal/FydetabBluetoothBootstrap.c` |
 | Mali-G610 CSF kernel driver | `UniXNU-fydetabduo/package/Mali/` (cloned from `Ken-u/Mali`) |
