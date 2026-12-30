@@ -107,6 +107,8 @@ required even when preparing the optional ROM diagnostic.
    ```
 
    The builder uses Clang 20 and the iPhoneOS 16.5 SDK under `MESA_BUILD`.
+   On macOS it runs Clang through `orb`. Inside the Linux build VM the
+   plug-in build already has the toolchain and invokes Clang directly.
    It verifies the three base executables, builds the board's `BlueTool` for
    arm64 iOS 17, writes `board.addon`, `owner.bundle` and `BlueTool` to
    `FYDETAB_BT_OUT` (default `/Volumes/UnixnuWork/bluetooth-out`), and

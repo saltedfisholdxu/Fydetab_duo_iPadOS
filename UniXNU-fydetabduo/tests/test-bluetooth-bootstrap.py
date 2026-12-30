@@ -1,12 +1,32 @@
-"""Test 21H461 replies with Darwin XPC dictionaries, no listener or device."""
+"""Test bootstrap compiler routing and 21H461 replies without a device."""
 from pathlib import Path
 import platform
+import runpy
+import shlex
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 HAL = Path(__file__).resolve().parents[1] / "hal"
+BUILDER = HAL.parent / "scripts/build-bluetooth-bootstrap.py"
+
+
+class BootstrapCompiler(unittest.TestCase):
+    args = [Path("tools dir/clang-20"), "-o", Path("test's output/BlueTool")]
+
+    def test_linux_runs_cross_compiler_directly(self):
+        command = runpy.run_path(str(BUILDER))["compiler_command"]
+        with patch("sys.platform", "linux"):
+            self.assertEqual(command(self.args), self.args)
+
+    def test_darwin_quotes_paths_for_build_vm(self):
+        command = runpy.run_path(str(BUILDER))["compiler_command"]
+        with patch("sys.platform", "darwin"):
+            *prefix, script = command(self.args)
+        self.assertEqual(prefix, ["orb", "-m", "unixnu-build", "bash", "-lc"])
+        self.assertEqual(shlex.split(script), list(map(str, self.args)))
 
 
 @unittest.skipUnless(platform.system() == "Darwin", "requires Darwin libxpc")

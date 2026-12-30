@@ -46,6 +46,13 @@ def build_trust(out, binaries):
                     *binaries], check=True, stdout=subprocess.DEVNULL)
 
 
+def compiler_command(args):
+    # The plugin builder already runs inside the Linux VM with a toolchain-only PATH.
+    if sys.platform == "linux":
+        return args
+    return ["orb", "-m", "unixnu-build", "bash", "-lc", shlex.join(map(str, args))]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-addon", type=Path, default=BASE)
@@ -70,8 +77,7 @@ def main():
                MESA / "sdks/iPhoneOS16.5.sdk", "-fblocks", "-O2", "-g0", "-Wall", "-Wextra",
                "-Werror", "-fstack-protector-strong", "-fuse-ld=lld", f"-B{tools}",
                "-Wl,-adhoc_codesign", HAL, "-o", exe]
-        subprocess.run(["orb", "-m", "unixnu-build", "bash", "-lc",
-                        shlex.join(list(map(str, cmd)))], check=True)
+        subprocess.run(compiler_command(cmd), check=True)
         build_trust(trust, [*binaries, exe])
         extra = d / "bootstrap.addon"
         extra.write_bytes(AUDIO["pack_ngpuadd2"]([(BOOT, 0o755, exe.read_bytes())]))
