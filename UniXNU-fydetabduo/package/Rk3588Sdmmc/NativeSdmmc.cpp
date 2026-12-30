@@ -48,6 +48,7 @@
 #include <pexpert/pexpert.h>
 
 #include "Gpt.h"
+#include "PackedSeed.h"
 #include "RootManifest.h"
 #include "SdmmcHost.h"
 
@@ -300,7 +301,8 @@ class NativeSdmmc : public IOService {
   bool probeUserdata();
   bool findRoot();
   bool persistentData();
-  bool formatData(uint64_t windowFirst, uint64_t dataBlocks, const uint8_t *seed, uint64_t seedBytes, uint32_t seedCrc, uint32_t generation);
+  bool formatData(uint64_t windowFirst, uint64_t dataBlocks, const uint8_t *seed, uint64_t seedBytes,
+                  const sdmmc::SeedInfo &seedInfo, uint32_t seedCrc, uint32_t generation);
   static void dataPublisher(void *self, wait_result_t);
   static void klogFlusher(void *self, wait_result_t);
   void runKlogFlusher();
@@ -808,14 +810,20 @@ static NativeSdmmcBlock *publishRamDisk(IOService *provider, const char *label, 
   return device;
 }
 
-static uint8_t *dataDiskRange(uint64_t &bytes) {
+static uint8_t *dataDiskRange(uint64_t &bytes, bool &packed) {
   bytes = 0;
+  packed = false;
   IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
   if (!map) {
     IOLog("NativeSdmmc: data-ram: no /chosen/memory-map\n");
     return nullptr;
   }
-  OSData *range = OSDynamicCast(OSData, map->getProperty("RAMDisk"));
+  OSData *range = OSDynamicCast(OSData, map->getProperty("PackedRAMDisk"));
+  if (range) {
+    packed = true;
+  } else {
+    range = OSDynamicCast(OSData, map->getProperty("RAMDisk"));
+  }
   uint64_t physical = 0, size = 0;
   if (range && range->getLength() == 16) {
     memcpy(&physical, range->getBytesNoCopy(), 8);
@@ -823,20 +831,28 @@ static uint8_t *dataDiskRange(uint64_t &bytes) {
   }
   map->release();
   if (!size) {
-    IOLog("NativeSdmmc: data-ram: no RAMDisk in payload\n");
+    IOLog("NativeSdmmc: data-ram: no RAMDisk/PackedRAMDisk in payload\n");
     return nullptr;
   }
-  if (size > 0x80000000ull || (physical & 4095) || (size & 4095) || physical < gPhysBase || size > gPhysSize ||
+  const bool badSize = packed ? (size < 32 || size > sdmmc::kSeedMaxPackedInput) : (size > 0x80000000ull || (size & 4095));
+  if (badSize || (physical & 4095) || physical < gPhysBase || size > gPhysSize ||
       physical - gPhysBase > gPhysSize - size) {
-    IOLog("NativeSdmmc: data-ram: RAMDisk %#llx + %#llx outside kernel RAM (%#lx + %#lx)\n",
-          ull(physical), ull(size), gPhysBase, gPhysSize);
+    IOLog("NativeSdmmc: data-ram: %s %#llx + %#llx outside kernel RAM (%#lx + %#lx)\n",
+          packed ? "PackedRAMDisk" : "RAMDisk", ull(physical), ull(size), gPhysBase, gPhysSize);
     return nullptr;
   }
   uint8_t *memory = reinterpret_cast<uint8_t *>(ml_static_ptovirt(static_cast<vm_offset_t>(physical)));
   if (!memory) return nullptr;
   bytes = size;
-  IOLog("NativeSdmmc: data-ram: RAMDisk phys %#llx (%llu MiB) NXSB=%02x%02x%02x%02x\n",
-        ull(physical), ull(size >> 20), memory[32], memory[33], memory[34], memory[35]);
+  if (packed || sdmmc::isPackedSeed(memory, size)) {
+    packed = true;
+    IOLog("NativeSdmmc: data-ram: PackedRAMDisk phys %#llx (%llu B, %llu KiB) magic=%c%c%c%c%c%c%c%c\n",
+          ull(physical), ull(size), ull(size >> 10),
+          memory[0], memory[1], memory[2], memory[3], memory[4], memory[5], memory[6], memory[7]);
+  } else {
+    IOLog("NativeSdmmc: data-ram: RAMDisk phys %#llx (%llu MiB) NXSB=%02x%02x%02x%02x\n",
+          ull(physical), ull(size >> 20), memory[32], memory[33], memory[34], memory[35]);
+  }
   return memory;
 }
 
@@ -859,8 +875,13 @@ static uint8_t *growDataDisk(uint8_t *seed, uint64_t &bytes) {
 
 static void dataDiskPublisher(void *, wait_result_t) {
   uint64_t bytes = 0;
-  uint8_t *memory = dataDiskRange(bytes);
+  bool packed = false;
+  uint8_t *memory = dataDiskRange(bytes, packed);
   if (!memory) return;
+  if (packed) {
+    IOLog("NativeSdmmc: data-ram: packed DBRDISK1 seed requires sdmmc-data-persist=1; RAM disk skipped\n");
+    return;
+  }
   memory = growDataDisk(memory, bytes);
   IOService *platform = IOService::getPlatform();
   if (!platform) return;
@@ -875,8 +896,7 @@ namespace {
 
 constexpr uint32_t kDataHeaderBlocks = 2048;
 constexpr uint64_t kDataMarginBlocks = 131072;
-constexpr uint64_t kDataZeroBlocks = 131072;
-constexpr uint64_t kDataMaxBytes = 8ull << 30;
+constexpr uint64_t kDataMaxBytes = 64ull << 30;
 constexpr uint32_t kDataVersion = 1;
 constexpr uint32_t kDataFormatting = 1, kDataReady = 2;
 constexpr char kDataMagic[8] = {'F', 'Y', 'D', 'E', 'D', 'A', 'T', '1'};
@@ -917,7 +937,7 @@ bool decodeDataHeader(const uint8_t (&block)[sdmmc::kBlockBytes], DataHeader &he
 }  // namespace
 
 bool NativeSdmmc::formatData(uint64_t windowFirst, uint64_t dataBlocks, const uint8_t *seed, uint64_t seedBytes,
-                             uint32_t seedCrc, uint32_t generation) {
+                             const sdmmc::SeedInfo &seedInfo, uint32_t seedCrc, uint32_t generation) {
   const uint64_t begin = nowUs();
   const uint64_t dataFirst = windowFirst + kDataHeaderBlocks;
   alignas(8) uint8_t block[sdmmc::kBlockBytes];
@@ -934,30 +954,49 @@ bool NativeSdmmc::formatData(uint64_t windowFirst, uint64_t dataBlocks, const ui
   encodeDataHeader(block, header);
   if (writeBlocks(windowFirst, 1, block) != kIOReturnSuccess || flush() != kIOReturnSuccess) ok = false;
 
-  const uint64_t zeroBlocks = dataBlocks < kDataZeroBlocks ? dataBlocks : kDataZeroBlocks;
+  const uint64_t zeroBlocks = seedInfo.zeroEndBytes / sdmmc::kBlockBytes;
   bzero(buffer, kChunkBytes);
   for (uint64_t at = 0; ok && at < zeroBlocks; at += kChunkBlocks) {
     const uint32_t count = static_cast<uint32_t>(zeroBlocks - at < kChunkBlocks ? zeroBlocks - at : kChunkBlocks);
     if (writeBlocks(dataFirst + at, count, buffer) != kIOReturnSuccess) ok = false;
   }
-  for (uint64_t at = 0; ok && at < seedBytes; at += kChunkBytes) {
-    const uint64_t bytes = seedBytes - at < kChunkBytes ? seedBytes - at : kChunkBytes;
-    memcpy(buffer, seed + at, static_cast<size_t>(bytes));
-    if (writeBlocks(dataFirst + at / sdmmc::kBlockBytes, static_cast<uint32_t>(bytes / sdmmc::kBlockBytes), buffer) != kIOReturnSuccess)
-      ok = false;
+  const uint64_t zeroed = nowUs();
+
+  uint32_t expectedPayloadCrc = 0;
+  uint64_t writtenPayloadBytes = 0;
+  if (ok) {
+    ok = sdmmc::forEachSeedExtent(seed, seedInfo, [&](uint64_t off, const uint8_t *data, uint64_t len) -> bool {
+      for (uint64_t at = 0; at < len; at += kChunkBytes) {
+        const uint64_t bytes = (len - at < kChunkBytes) ? (len - at) : kChunkBytes;
+        memcpy(buffer, data + at, static_cast<size_t>(bytes));
+        if (writeBlocks(dataFirst + (off + at) / sdmmc::kBlockBytes,
+                        static_cast<uint32_t>(bytes / sdmmc::kBlockBytes), buffer) != kIOReturnSuccess) {
+          return false;
+        }
+        expectedPayloadCrc = sdmmc::crc32(buffer, static_cast<size_t>(bytes), expectedPayloadCrc);
+        writtenPayloadBytes += bytes;
+      }
+      return true;
+    });
   }
   if (ok && flush() != kIOReturnSuccess) ok = false;
   if (ok) {
-    uint32_t crc = 0;
-    for (uint64_t at = 0; ok && at < seedBytes; at += kChunkBytes) {
-      const uint64_t bytes = seedBytes - at < kChunkBytes ? seedBytes - at : kChunkBytes;
-      if (readBlocks(dataFirst + at / sdmmc::kBlockBytes, static_cast<uint32_t>(bytes / sdmmc::kBlockBytes), buffer) != kIOReturnSuccess) {
-        ok = false;
-        break;
+    uint32_t readbackCrc = 0;
+    ok = sdmmc::forEachSeedExtent(seed, seedInfo, [&](uint64_t off, const uint8_t *, uint64_t len) -> bool {
+      for (uint64_t at = 0; at < len; at += kChunkBytes) {
+        const uint64_t bytes = (len - at < kChunkBytes) ? (len - at) : kChunkBytes;
+        if (readBlocks(dataFirst + (off + at) / sdmmc::kBlockBytes,
+                       static_cast<uint32_t>(bytes / sdmmc::kBlockBytes), buffer) != kIOReturnSuccess) {
+          return false;
+        }
+        readbackCrc = sdmmc::crc32(buffer, static_cast<size_t>(bytes), readbackCrc);
       }
-      crc = sdmmc::crc32(buffer, static_cast<size_t>(bytes), crc);
+      return true;
+    });
+    if (ok && readbackCrc != expectedPayloadCrc) {
+      IOLog("NativeSdmmc: data: readback crc mismatch 0x%08x != 0x%08x\n", readbackCrc, expectedPayloadCrc);
+      ok = false;
     }
-    if (ok && crc != seedCrc) ok = false;
   }
   if (ok) {
     header.state = kDataReady;
@@ -965,33 +1004,42 @@ bool NativeSdmmc::formatData(uint64_t windowFirst, uint64_t dataBlocks, const ui
     if (writeBlocks(windowFirst, 1, block) != kIOReturnSuccess || flush() != kIOReturnSuccess) ok = false;
   }
   IOFreeData(buffer, kChunkBytes);
-  IOLog("NativeSdmmc: data: format at lba %llu (%llu ms): %s\n", ull(windowFirst), ull((nowUs() - begin) / 1000), ok ? "ready" : "FAILED");
+  IOLog("NativeSdmmc: data: format at lba %llu (zero %llu MiB in %llu ms, %s %llu ext / %llu KiB, total %llu ms): %s\n",
+        ull(windowFirst), ull(zeroBlocks >> 11), ull((zeroed - begin) / 1000),
+        seedInfo.packed ? "DBRDISK1" : "raw", ull(seedInfo.extentCount), ull(writtenPayloadBytes >> 10),
+        ull((nowUs() - begin) / 1000), ok ? "ready" : "FAILED");
   return ok;
 }
 
 bool NativeSdmmc::persistentData() {
   uint64_t seedBytes = 0;
-  uint8_t *seed = dataDiskRange(seedBytes);
+  bool packed = false;
+  uint8_t *seed = dataDiskRange(seedBytes, packed);
   if (!seed || !rootReady || !userdataLast) return false;
 
-  uint32_t apfsBlock = 0;
-  uint64_t apfsCount = 0;
-  if (seedBytes >= 4096 && !memcmp(seed + 32, "NXSB", 4)) {
-    memcpy(&apfsBlock, seed + 36, 4);
-    memcpy(&apfsCount, seed + 40, 8);
-  }
-  if (apfsBlock < 4096 || apfsBlock > 65536 || (apfsBlock & (apfsBlock - 1)) || !apfsCount || apfsCount > kDataMaxBytes / apfsBlock)
+  sdmmc::SeedInfo seedInfo;
+  if (!sdmmc::parseSeed(seed, seedBytes, kDataMaxBytes, seedInfo)) {
+    IOLog("NativeSdmmc: data: invalid %s seed (%llu B, max container %llu MiB)\n",
+          packed ? "DBRDISK1" : "raw", ull(seedBytes), ull(kDataMaxBytes >> 20));
     return false;
-  const uint64_t containerBytes = static_cast<uint64_t>(apfsBlock) * apfsCount;
-  if ((containerBytes & 0xfffff) || containerBytes < seedBytes || containerBytes < (64ull << 20)) return false;
-
+  }
+  const uint64_t containerBytes = seedInfo.containerBytes;
   const uint64_t dataBlocks = containerBytes / sdmmc::kBlockBytes;
   const uint64_t total = kDataHeaderBlocks + dataBlocks;
   const uint64_t userdataBlocks = userdataLast - userdataFirst + 1;
-  if (total > userdataBlocks) return false;
+  if (total > userdataBlocks) {
+    IOLog("NativeSdmmc: data: %llu MiB exceeds userdata (%llu MiB)\n", ull(total >> 11), ull(userdataBlocks >> 11));
+    return false;
+  }
   const uint64_t windowFirst = userdataLast + 1 - total;
   const uint64_t rootEnd = rootLba + (root.imageBytes + sdmmc::kBlockBytes - 1) / sdmmc::kBlockBytes;
-  if (windowFirst < rootEnd + kDataMarginBlocks) return false;
+  if (windowFirst < rootEnd + kDataMarginBlocks) {
+    IOLog("NativeSdmmc: data: windowFirst %llu too close to rootEnd %llu\n", ull(windowFirst), ull(rootEnd));
+    return false;
+  }
+  IOLog("NativeSdmmc: data: window lba %llu..%llu (%llu MiB: 1 MiB hdr + %llu MiB %s APFS, zero %llu MiB), rootEnd %llu\n",
+        ull(windowFirst), ull(userdataLast), ull(total >> 11), ull(containerBytes >> 20),
+        seedInfo.packed ? "DBRDISK1" : "raw", ull(seedInfo.zeroEndBytes >> 20), ull(rootEnd));
 
   const uint32_t seedCrc = sdmmc::crc32(seed, static_cast<size_t>(seedBytes));
   alignas(8) uint8_t block[sdmmc::kBlockBytes];
@@ -1004,7 +1052,7 @@ bool NativeSdmmc::persistentData() {
   if (!enableWrites(windowFirst, writeUpper)) return false;
   if (keep) {
     native_emmc_data_seeded = 1;
-  } else if (!formatData(windowFirst, dataBlocks, seed, seedBytes, seedCrc, haveHeader ? header.generation + 1 : 1)) {
+  } else if (!formatData(windowFirst, dataBlocks, seed, seedBytes, seedInfo, seedCrc, haveHeader ? header.generation + 1 : 1)) {
     if (logLast > logFirst) (void)enableWrites(logFirst, logLast);
     else disableWrites();
     return false;
@@ -1031,6 +1079,9 @@ void NativeSdmmc::dataPublisher(void *self, wait_result_t) {
     IOLog("NativeSdmmc: persistent Data unavailable, falling back to RAM disk\n");
     if (bootArg("sdmmc-data-ram", 1)) dataDiskPublisher(nullptr, 0);
   }
+  // Publish SystemOS and OS after persistent Data settles on disk0 so MobileGestalt
+  // TotalDiskCapacity (BSD Unit 0) reflects the full persistent Data volume instead of SystemOS.
+  controller->publishRoot();
   controller->release();
 }
 
@@ -1156,7 +1207,7 @@ extern "C" int native_emmc_cache_trusted(int32_t dev) {
 
 extern "C" int native_emmc_data_device(const char *uuid, int32_t *dev, char *path, size_t pathSize) {
   if (!uuid || !dev || !path || pathSize < 16) return 0;
-  const uint32_t seconds = bootArg("sdmmc-data-wait", 30);
+  const uint32_t seconds = bootArg("sdmmc-data-wait", 60);
   uint32_t major = 0, minor = 0;
   char name[32] = {};
   bool writable = false, found = false;
@@ -1601,19 +1652,20 @@ bool NativeSdmmc::start(IOService *provider) {
   } else if (mode == 3) {
     published = userdataLast ? publishWindow("userdata", userdataFirst, userdataLast - userdataFirst + 1) != nullptr : false;
   } else if (mode == 4 && rootReady) {
-    thread_t thread = nullptr;
-    retain();
-    if (kernel_thread_start(rootPublisher, this, &thread) == KERN_SUCCESS) {
-      thread_deallocate(thread);
-    } else {
-      release();
-    }
     if (persist) {
       thread_t dataThread = nullptr;
       retain();
       if (kernel_thread_start(dataPublisher, this, &dataThread) == KERN_SUCCESS) {
         thread_deallocate(dataThread);
         dataFallback.armed = false;
+      } else {
+        release();
+      }
+    } else {
+      thread_t thread = nullptr;
+      retain();
+      if (kernel_thread_start(rootPublisher, this, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
       } else {
         release();
       }

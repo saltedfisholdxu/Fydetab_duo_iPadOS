@@ -13,16 +13,38 @@ BRIDGE_RS=$MALIMETAL_ROOT/metal-plugin/bridge/NativeMetalBridge.rs
 
 # 1. Apply upstream AdrenoMetal d6ca655 patches + MaliMetal 8 MiB pool + YCbCr patches + Fydetab Duo board patches
 echo "=== Applying metal2vulkan patches ==="
-UNIXNU="$UNIXNU" M2V="$M2V" bash "$MALIMETAL_ROOT/metal-plugin/m2v-patches/apply.sh" "$M2V"
 FYDETAB_M2V_PATCH_DIR=/Users/sftian/work/project/fydetab_duo_macOS/UniXNU-fydetabduo/patches/malimetal
-for name in \
-  0003-disable-tile-reach-capture-on-panvk.patch \
-  0004-apple-8mb-compiler-thread-stack.patch; do
+if [ "${1:-}" = "--prepared" ]; then
+  # Reuse the existing board build without resetting the external source tree.
+  test "$(git -C "$M2V" rev-parse --short=8 HEAD)" = 720ef1ce
+  git -C "$M2V" apply --reverse --check \
+    "$FYDETAB_M2V_PATCH_DIR/0003-disable-tile-reach-capture-on-panvk.patch" \
+    "$FYDETAB_M2V_PATCH_DIR/0004-apple-8mb-compiler-thread-stack.patch"
+elif [ "$#" = 0 ]; then
+  UNIXNU="$UNIXNU" M2V="$M2V" bash "$MALIMETAL_ROOT/metal-plugin/m2v-patches/apply.sh" "$M2V"
+else
+  echo "usage: $0 [--prepared]" >&2
+  exit 2
+fi
+patches=(
+  0003-disable-tile-reach-capture-on-panvk.patch
+  0004-apple-8mb-compiler-thread-stack.patch
+  0008-tile-rotated-bgra-copies.patch
+  0009-coalesce-packed-staging-writeback.patch
+)
+# AdrenoMetal 0022 adds a precision warning. Full test checkouts validate its
+# catalogue entry. Sparse device builds omit the entire docs directory.
+if [ -f "$M2V/docs/API.md" ]; then
+  patches+=(0010-document-mipmap-precision-fallback.patch)
+fi
+for name in "${patches[@]}"; do
   patch="$FYDETAB_M2V_PATCH_DIR/$name"
-  if [ -f "$patch" ]; then
-    git -C "$M2V" apply "$patch"
-    echo "Applied Fydetab Duo m2v patch: $name"
+  if [ "${1:-}" = "--prepared" ] && git -C "$M2V" apply --reverse --check "$patch" 2>/dev/null; then
+    echo "Verified Fydetab Duo m2v patch: $name"
+    continue
   fi
+  git -C "$M2V" apply "$patch"
+  echo "Applied Fydetab Duo m2v patch: $name"
 done
 
 # 2. Assemble AIR fixtures with LLVM 23 llvm-as

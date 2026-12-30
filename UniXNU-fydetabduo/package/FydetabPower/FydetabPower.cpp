@@ -1,22 +1,34 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// FydetabPower: RK3588S I2C4/5/6 peripheral drivers for Fyde Innovations Fydetab Duo:
+// FydetabPower: RK3588S I2C3/4/5/6 peripheral drivers for Fyde Innovations Fydetab Duo:
 //   - I2C6 (0xFEC80000, i2c6m3_xfer) @ 0x51: Haoyu HYM8563 RTC -> armdt_platform_clock_register + clock_set_calendar_microtime
 //   - I2C5 (0xFEAD0000, i2c5m3_xfer) @ 0x0b: SBS-1.1 Smart Battery -> IOPMPowerSource (real %, mV, mA, charging)
 //   - I2C4 (0xFEAC0000, i2c4m3_xfer) @ 0x48: Himax HX83121 TDDI Touch (GPIO1_PB5 IRQ, GPIO1_PB4 RST, 1600x2560)
 //                                            -> native_touch_* seqlock + NativeHidInput digitizer sink
+//   - I2C3 (0xFEAB0000, i2c3m1_xfer) @ 0x19: ST LIS2DW12 3-axis Accelerometer (25 Hz ODR HP 14-bit, +/-2g, polled at 20 Hz, 400 kHz)
+//                                            -> native_accel_* seqlock + NativeHidInput sensor sink
 //
 // Boot-args:
-//   fydetab-power=0|1   enable RTC + SBS battery (default 1)
-//   fydetab-touch=0|1   enable Himax I2C4 touchscreen (default 1)
+//   fydetab-power=0|1      enable RTC + SBS battery (default 1)
+//   fydetab-touch=0|1      enable Himax I2C4 touchscreen (default 1)
+//   fydetab-accel=0|1      enable LIS2DW12 I2C3 accelerometer & auto-rotation (default 1)
+//   fydetab-accel-map=0..7 override chip->Apple axis mapping (default 0)
+#include "FydetabAccelMath.h"
+#include "Hym8563Clkout.h"
+#include "BacklightCurve.h"
+#include "BacklightPad.h"
+#include "PanelState.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
 #include <kern/cpu_number.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
@@ -29,7 +41,7 @@ extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continua
 extern "C" void thread_set_thread_name(thread_t thread, const char *name);
 extern "C" void armdt_platform_clock_register(int (*read)(uint64_t *seconds), void (*set)(uint64_t seconds)) __attribute__((weak_import));
 
-// Strong touch-screen seqlock symbols consumed by NativeHidInput (overriding weak stubs in FydetabHidProbe.cpp).
+// Strong touch-screen & accelerometer seqlock symbols consumed by NativeHidInput (overriding weak stubs in FydetabHidProbe.cpp).
 extern "C" {
 volatile uint32_t native_touch_seq = 0;
 volatile uint32_t native_touch_count = 0;
@@ -37,6 +49,14 @@ volatile uint32_t native_touch_hid_reports = 0;
 volatile int native_touch_xs[12] = {};
 volatile int native_touch_ys[12] = {};
 volatile int native_touch_ids[12] = {};
+volatile uint32_t native_accel_seq = 0;
+volatile int16_t native_accel_x = 0;
+volatile int16_t native_accel_y = 0;
+volatile int16_t native_accel_z = 0;
+volatile uint32_t native_accel_hid_reports = 0;
+volatile uint32_t native_lid_closed = 0;
+extern volatile uint32_t native_display_blanked __attribute__((weak_import));
+volatile uint32_t native_rotation_activity = 0;
 }
 
 namespace {
@@ -45,36 +65,48 @@ void (*volatile gTouchSink)(void *) = nullptr;
 void *volatile gTouchSinkCtx = nullptr;
 void (*volatile gButtonsSink)(void *, uint32_t) = nullptr;
 void *volatile gButtonsSinkCtx = nullptr;
+void (*volatile gAccelSink)(void *) = nullptr;
+void *volatile gAccelSinkCtx = nullptr;
 
 // ---- RK3588S MMIO addresses (verified against edk2-rk3588 RK3588.h & Soc.h) ----
 constexpr uint64_t kCruBase     = 0xfd7c0000ull;
 constexpr uint64_t kPmu1IocBase = 0xfd5f0000ull;
+constexpr uint64_t kPmu2IocBase = 0xfd5f4000ull;
 constexpr uint64_t kBusIocBase  = 0xfd5f8000ull;
 constexpr uint64_t kGpio0Base   = 0xfd8a0000ull;
 constexpr uint64_t kGpio1Base   = 0xfec20000ull;
 constexpr uint64_t kSpi2Base    = 0xfeb20000ull;
 constexpr uint64_t kPwm3Base    = 0xfebf0000ull;
 constexpr uint64_t kSaradcBase  = 0xfec10000ull;
+constexpr uint64_t kI2c3Base    = 0xfeab0000ull;
 constexpr uint64_t kI2c4Base    = 0xfeac0000ull;
 constexpr uint64_t kI2c5Base    = 0xfead0000ull;
 constexpr uint64_t kI2c6Base    = 0xfec80000ull;
+constexpr uint64_t kVccIo6IocBase = fydetab_backlight::kVccIo6IocBase;
+constexpr uint64_t kGpio4Base   = fydetab_backlight::kGpio4Base;
 
-constexpr uint32_t kCruClkSel38    = 0x0398;  // CLK_I2C4_SEL bit 9: 0=100MHz, 1=200MHz
+constexpr uint32_t kCruClkSel38    = 0x0398;  // bit 8 = CLK_I2C3_SEL, bit 9 = CLK_I2C4_SEL (0=100MHz, 1=200MHz)
 constexpr uint32_t kCruClkSel40    = 0x03a0;  // CLK_SARADC_SEL bit 14 (1=24MHz), CLK_SARADC_DIV [13:6]
 constexpr uint32_t kCruClkGateCon  = 0x0800;
 constexpr uint32_t kCruSoftRst11   = 0x0a2c;  // SRST_P_SARADC = 190 -> bit 14
-constexpr uint32_t kBusIocGpio1AL = 0x0020;  // GPIO1_PA2/PA3 = i2c4m3 (func 9)
-constexpr uint32_t kBusIocGpio1BH = 0x002c;  // GPIO1_PB6/PB7 = i2c5m3 (func 9)
-constexpr uint32_t kBusIocGpio4BL = 0x0088;  // GPIO4_PB0/PB1 = i2c6m3 (func 9)
+constexpr uint32_t kBusIocGpio1AL  = 0x0020;  // GPIO1_PA2/PA3 = i2c4m3 (func 9)
+constexpr uint32_t kBusIocGpio1BH  = 0x002c;  // GPIO1_PB6/PB7 = i2c5m3 (func 9)
+constexpr uint32_t kBusIocGpio3BH  = 0x006c;  // GPIO3_PB7 = i2c3m1_scl (func 9, bits [15:12])
+constexpr uint32_t kBusIocGpio3CL  = 0x0070;  // GPIO3_PC0 = i2c3m1_sda (func 9, bits [3:0])
+constexpr uint32_t kBusIocGpio4BL  = 0x0088;  // GPIO4_PB0/PB1 = i2c6m3 (func 9); GPIO4_PB2 [11:8] = PWM14_M1 (func 0xB)
 
 constexpr uint32_t kGpioSwportDrL  = 0x0000;
 constexpr uint32_t kGpioSwportDdrL = 0x0008;
+constexpr uint32_t kGpioSwportDdrH = 0x000c;
 constexpr uint32_t kGpioExtPort    = 0x0070;
+constexpr uint32_t kPmu2IocGpio0DL = 0x000c;  // GPIO0D_IOMUX_SEL_L[15:12] = GPIO0_D3 (func 0 = GPIO)
+constexpr uint32_t kPmu2IocGpio0DP = 0x0030;  // GPIO0D_P[7:6] = GPIO0_D3 pull (1V8-only: 0b11 = PULL_UP)
 
-constexpr uint8_t kAddrHimax  = 0x48;
-constexpr uint8_t kAddrSbs    = 0x0b;
-constexpr uint8_t kAddrRtc    = 0x51;
-constexpr uint8_t kAddrSc8886 = 0x6b;
+constexpr uint8_t kAddrLis2dw12 = 0x19;
+constexpr uint8_t kAddrHimax    = 0x48;
+constexpr uint8_t kAddrSbs      = 0x0b;
+constexpr uint8_t kAddrRtc      = 0x51;
+constexpr uint8_t kAddrSc8886   = 0x6b;
 
 inline uint32_t rd32(volatile uint32_t *base, uint32_t off) { return base[off / 4]; }
 inline void wr32(volatile uint32_t *base, uint32_t off, uint32_t v) {
@@ -337,15 +369,53 @@ struct RkI2c {
   }
 };
 
-RkI2c gI2c4, gI2c5, gI2c6;
+RkI2c gI2c3, gI2c4, gI2c5, gI2c6;
 volatile uint32_t *gCru = nullptr;
 volatile uint32_t *gPmu1Ioc = nullptr;
+volatile uint32_t *gPmu2Ioc = nullptr;
 volatile uint32_t *gBusIoc = nullptr;
 volatile uint32_t *gGpio0 = nullptr;
 volatile uint32_t *gGpio1 = nullptr;
+volatile uint32_t *gGpio3 = nullptr;
 volatile uint32_t *gSpi2 = nullptr;
 volatile uint32_t *gPwm3 = nullptr;
 volatile uint32_t *gSaradc = nullptr;
+volatile uint32_t *gVccIo6Ioc = nullptr;
+volatile uint32_t *gGpio4 = nullptr;
+fydetab_backlight::PanelState gPanelState;
+IOLock *gBacklightLock = nullptr;
+uint32_t gSavedPwmPeriod = fydetab_backlight::kDefaultPeriod;
+uint32_t gSavedPwmDuty = fydetab_backlight::kDefaultDuty;
+uint32_t gSavedPwmCtrl = 0x0bu;
+uint32_t gBacklightLevel = fydetab_backlight::dutyToLevel(fydetab_backlight::kDefaultDuty, fydetab_backlight::kDefaultPeriod);
+volatile uint32_t gBacklightBlanked = 0;
+volatile uint32_t gShutdownInProgress = 0;
+bool gChargeLedsInit = false;
+
+// Color-vision-friendly charge indicator:
+//   - actively charging: red LED ON, green LED OFF
+//   - full (100%) or unplugged: BOTH LEDs OFF (on/off contrast instead of red/green)
+// Logs GPIO3 register readback on init and transitions to confirm physical LED polarity.
+void setChargeLeds(bool charging, bool allOff = false, bool logState = true) {
+  if (!gGpio3 || !gBusIoc) return;
+  if (!allOff && __atomic_load_n(&gShutdownInProgress, __ATOMIC_ACQUIRE) != 0u) return;
+  if (!gChargeLedsInit) {
+    wr32(gBusIoc, fydetab_backlight::kBusIocGpio3CL, fydetab_backlight::kLedMuxGpio);
+    wr32(gGpio3, fydetab_backlight::kGpioSwPortDdrH, fydetab_backlight::kLedDirOut);
+    gChargeLedsInit = true;
+  }
+  const bool red = !allOff && charging;
+  const bool green = false;
+  wr32(gGpio3, fydetab_backlight::kGpioSwPortDrH, fydetab_backlight::encodeLedDrH(red, green));
+  if (logState && !allOff) {
+    printf("fydetab-led: chrg=%u red=%u green=%u (mux3cl=%#x ddr_h=%#x dr_h=%#x ext=%#x)\n",
+           charging ? 1u : 0u, red ? 1u : 0u, green ? 1u : 0u,
+           rd32(gBusIoc, fydetab_backlight::kBusIocGpio3CL),
+           rd32(gGpio3, fydetab_backlight::kGpioSwPortDdrH),
+           rd32(gGpio3, fydetab_backlight::kGpioSwPortDrH),
+           rd32(gGpio3, kGpioExtPort));
+  }
+}
 
 void ungateCruClock(uint32_t gateId) {
   if (!gCru) return;
@@ -354,9 +424,23 @@ void ungateCruClock(uint32_t gateId) {
   wr32(gCru, kCruClkGateCon + con * 4u, 1u << (bit + 16u));  // write 0 to gate bit -> ungate
 }
 
-void initHardwareClocksAndMux(bool wantI2c4, bool wantI2c5, bool wantI2c6) {
+void initHardwareClocksAndMux(bool wantI2c4, bool wantI2c5, bool wantI2c6, bool wantI2c3 = false) {
   if (!gCru) gCru = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kCruBase), 0x1000));
   if (!gBusIoc) gBusIoc = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kBusIocBase), 0x1000));
+  if (wantI2c3) {
+    ungateCruClock(170);  // PCLK_I2C3_GATE
+    ungateCruClock(178);  // CLK_I2C3_GATE
+    if (gBusIoc) {
+      wr32(gBusIoc, kBusIocGpio3BH, (0xf000u << 16) | 0x9000u);  // GPIO3_PB7 = func 9 (i2c3m1_scl)
+      wr32(gBusIoc, kBusIocGpio3CL, (0x000fu << 16) | 0x0009u);  // GPIO3_PC0 = func 9 (i2c3m1_sda)
+    }
+    const uint32_t i2c3ClkHz = (gCru && ((rd32(gCru, kCruClkSel38) >> 8) & 1u)) ? 200000000u : 100000000u;
+    // LIS2DW12 supports 400 kHz Fast Mode; accelThread falls back to 100 kHz if the probe fails.
+    unsigned accelKhz = 400;
+    PE_parse_boot_argn("fydetab-accel-khz", &accelKhz, sizeof(accelKhz));
+    if (accelKhz < 100u || accelKhz > 400u) accelKhz = 400u;
+    gI2c3.init(kI2c3Base, accelKhz, i2c3ClkHz);
+  }
   if (wantI2c4) {
     ungateCruClock(171);  // PCLK_I2C4_GATE
     ungateCruClock(179);  // CLK_I2C4_GATE
@@ -684,6 +768,7 @@ void batteryThread(void *, wait_result_t) {
   bool prevExt = false, prevChrg = false;
   uint16_t prevSc = scSt;
   gBattery->apply(first, scOk, scSt, &prevExt, &prevChrg);
+  setChargeLeds(prevChrg);
   gBattery->registerService();
 
   unsigned logEvery = 0;
@@ -695,6 +780,7 @@ void batteryThread(void *, wait_result_t) {
     if (sbsPoll(cur)) {
       bool ext = false, chrg = false;
       gBattery->apply(cur, curScOk, curSc, &ext, &chrg);
+      if (chrg != prevChrg) setChargeLeds(chrg);
       const bool changed = (ext != prevExt) || (chrg != prevChrg) || (curScOk && curSc != prevSc);
       if (changed || (++logEvery % 30u) == 0u) {
         prevExt = ext;
@@ -1166,6 +1252,11 @@ void touchThread(void *, wait_result_t) {
 
   for (;;) {
     ++loops;
+    if (active && __atomic_load_n(&native_lid_closed, __ATOMIC_ACQUIRE)) {
+      int z[kMaxFingers] = {};
+      active = 0;
+      publishTouch(0, z, z, z);
+    }
     const bool irqLow = ((rd32(gGpio1, kGpioExtPort) >> 13) & 1u) == 0;
     if (!irqLow && active == 0) {
       if (traceIdx < 4 && !irqSeen) {
@@ -1271,6 +1362,8 @@ void touchThread(void *, wait_result_t) {
         }
       }
     }
+    // Keep draining the controller while covered, without waking the UI.
+    if (__atomic_load_n(&native_lid_closed, __ATOMIC_ACQUIRE)) count = 0;
     if (count > 0) {
       lastTouchUs = nowUs();
       if (active == 0) {
@@ -1331,13 +1424,313 @@ void spi2Config(uint32_t transfer) {
 
 }  // namespace
 
-extern "C" void fydetab_backlight_off(void) {
-  if (!gPwm3) return;
-  // PWM14 is channel 2 at +0x20 of PWM3 (0xFEBF0000): DUTY at +0x28, CTRL at +0x2C (bit 0 = ENABLE).
-  const uint32_t ctrl = rd32(gPwm3, 0x2c);
-  wr32(gPwm3, 0x2c, ctrl & ~1u);
-  wr32(gPwm3, 0x28, 0u);
+// GPIO4_B2 (LCD_BL_PWM14_M1) drives SY7203DBC EN, which has only R5209 (100k) to ground. The pad resets with its internal pull-up on
+// (GPIO4_B2_u) and the firmware never clears it: once PWM14 is disabled the pad stops driving and the pull-up holds EN near 2.3 V, so
+// the backlight stays fully lit. Blank by driving the pad as a GPIO low (pull-down as a backstop), restore by re-arming PWM14 while
+// the pad is still held low and only then muxing it back. GPIO4 DR_L/DDR_L and the IOC registers take a write mask in their upper
+// halves, so FydetabAudio's GPIO4_A4/A5 writes are not disturbed. Lock-free: also used on the shutdown/panic path.
+static void backlightPadWrite(const fydetab_backlight::RegWrite &w) {
+  volatile uint32_t *base = w.block == fydetab_backlight::kGpio4 ? gGpio4 : w.block == fydetab_backlight::kVccIo6Ioc ? gVccIo6Ioc : gBusIoc;
+  if (base) wr32(base, w.offset, w.value);
 }
+static void backlightPadHoldLow() { fydetab_backlight::apply(fydetab_backlight::kHoldLow, backlightPadWrite); }
+static void backlightPadToPwm() { fydetab_backlight::apply(fydetab_backlight::kToPwm, backlightPadWrite); }
+static void pwm14Disable() {
+  if (!gPwm3) return;
+  // PWM14 is channel 2 at +0x20 of PWM3 (0xFEBF0000): PERIOD +0x24, DUTY +0x28, CTRL +0x2C (bit 0 = ENABLE, bit 6 = CONLOCK).
+  const uint32_t ctrl = rd32(gPwm3, 0x2c);
+  wr32(gPwm3, 0x2c, ctrl | 0x40u);            // CONLOCK
+  wr32(gPwm3, 0x28, 0u);                      // DUTY_LPR = 0
+  IODelay(2);                                 // let the lock latch (>= 10 PWM clocks)
+  wr32(gPwm3, 0x2c, ctrl & ~(0x40u | 1u));    // unlock & disable
+}
+
+extern "C" void fydetab_backlight_off(void) {
+  // Lock-free shutdown/panic path: latch gShutdownInProgress so no trailing display frame can re-enable PWM14.
+  __atomic_store_n(&gShutdownInProgress, 1u, __ATOMIC_RELEASE);
+  backlightPadHoldLow();
+  pwm14Disable();
+  if (gGpio3 && gBusIoc) setChargeLeds(false, true, false);
+  __atomic_store_n(&gBacklightBlanked, 1u, __ATOMIC_RELEASE);
+}
+
+static void snapshotPwm14Locked() {
+  if (!gPwm3) return;
+  const uint32_t period = rd32(gPwm3, 0x24);
+  const uint32_t duty = rd32(gPwm3, 0x28);
+  const uint32_t ctrl = rd32(gPwm3, 0x2c);
+  if ((ctrl & 1u) && period > 0u && duty > 0u && duty <= period) {
+    gSavedPwmPeriod = period;
+    gSavedPwmDuty = duty;
+    gSavedPwmCtrl = (ctrl & ~0x40u) | 0x0bu;
+    // A PWM count can represent several levels. Keep the requested level
+    // across sleep when the hardware still matches it (e.g. 512 -> 321).
+    if (fydetab_backlight::levelToDuty(gBacklightLevel, period) != duty)
+      gBacklightLevel = fydetab_backlight::dutyToLevel(duty, period);
+  }
+}
+
+static void applyBacklightStateLocked(bool logTransition) {
+  if (!gPwm3 || __atomic_load_n(&gShutdownInProgress, __ATOMIC_ACQUIRE) != 0u) return;
+  const bool wantOff = gPanelState.lidClosed || gPanelState.displayBlank;
+  if (wantOff) {
+    if (__atomic_load_n(&gBacklightBlanked, __ATOMIC_RELAXED) == 0u) {
+      snapshotPwm14Locked();
+      backlightPadHoldLow();
+      pwm14Disable();
+      __atomic_store_n(&gBacklightBlanked, 1u, __ATOMIC_RELEASE);
+      if (logTransition) {
+        printf("fydetab-backlight: OFF (saved period=%u duty=%u ctrl=%#x level=%u)\n",
+               gSavedPwmPeriod, gSavedPwmDuty, gSavedPwmCtrl, gBacklightLevel);
+      }
+    }
+    return;
+  }
+  const uint32_t period = gSavedPwmPeriod ? gSavedPwmPeriod : fydetab_backlight::kDefaultPeriod;
+  const uint32_t duty = fydetab_backlight::levelToDuty(gBacklightLevel ? gBacklightLevel : 1u, period);
+  const uint32_t ctrl = (gSavedPwmCtrl & ~0x40u) | 0x0bu;
+  gSavedPwmDuty = duty;
+  if (__atomic_load_n(&gBacklightBlanked, __ATOMIC_RELAXED) != 0u) {
+    // Re-arm PWM14 while the pad is still held low, let it run two 40 kHz periods, then hand the pad back: no full-on glitch.
+    wr32(gPwm3, 0x2c, rd32(gPwm3, 0x2c) | 0x40u);  // CONLOCK
+    IODelay(1);
+    wr32(gPwm3, 0x24, period);                      // PERIOD_HPR
+    wr32(gPwm3, 0x28, duty);                        // DUTY_LPR
+    IODelay(2);
+    wr32(gPwm3, 0x2c, ctrl);                        // unlock & enable PWM14
+    IODelay(50);
+    if (!__atomic_load_n(&gShutdownInProgress, __ATOMIC_ACQUIRE)) backlightPadToPwm();
+    __atomic_store_n(&gBacklightBlanked, 0u, __ATOMIC_RELEASE);
+    // Shutdown cannot take this lock. If it raced the restore, leave the pad low.
+    if (__atomic_load_n(&gShutdownInProgress, __ATOMIC_ACQUIRE)) fydetab_backlight_off();
+    else if (logTransition) {
+      printf("fydetab-backlight: ON (restored period=%u duty=%u ctrl=%#x level=%u)\n",
+             period, duty, ctrl, gBacklightLevel);
+    }
+  } else {
+    // Already lit: latch new duty atomically via CONLOCK (< 3 us, glitch-free).
+    wr32(gPwm3, 0x2c, rd32(gPwm3, 0x2c) | 0x40u);
+    wr32(gPwm3, 0x28, duty);
+    IODelay(2);
+    wr32(gPwm3, 0x2c, ctrl);
+    if (__atomic_load_n(&gShutdownInProgress, __ATOMIC_ACQUIRE)) fydetab_backlight_off();
+  }
+}
+
+static void updateBacklight(bool fromLid, bool off) {
+  if (!gPwm3 || !gBacklightLock) return;
+  IOLockLock(gBacklightLock);
+  (void)gPanelState.update(fromLid, off);
+  applyBacklightStateLocked(true);
+  IOLockUnlock(gBacklightLock);
+}
+
+extern "C" void fydetab_backlight_set_blank(bool blank) {
+  updateBacklight(false, blank);
+}
+
+// ---- CoreBrightness AppleARMBacklight service (PWM14 smooth manual brightness) ----
+namespace {
+const OSMetaClass *gAppleArmBacklightMeta = nullptr;
+bool gBacklightControlProp = true;
+}  // namespace
+
+class FydetabBacklightBase : public IOService {
+  OSDeclareDefaultStructors(FydetabBacklightBase)
+ protected:
+  IOWorkLoop *workLoop_ = nullptr;
+  IOTimerEventSource *fadeTimer_ = nullptr;
+  fydetab_backlight::FadePlan fade_;
+  uint32_t reqCount_ = 0;
+  uint32_t lastLoggedLevel_ = 0xffffffffu;
+
+ public:
+  void publishBrightnessProperty(uint32_t level) {
+    OSDictionary *params = OSDictionary::withCapacity(2);
+    OSDictionary *br = OSDictionary::withCapacity(3);
+    if (params && br) {
+      auto putNum = [](OSDictionary *d, const char *k, uint32_t v) {
+        if (OSNumber *n = OSNumber::withNumber(v, 32)) {
+          d->setObject(k, n);
+          n->release();
+        }
+      };
+      putNum(br, "min", 1);  // Lowest visible level. Display power controls blanking.
+      putNum(br, "max", fydetab_backlight::kMaxLevel);
+      putNum(br, "value", level);
+      params->setObject("brightness", br);
+      setProperty("IODisplayParameters", params);
+    }
+    if (br) br->release();
+    if (params) params->release();
+  }
+
+  void publishMetadata(uint32_t initialLevel) {
+    setProperty("NativeSandboxGrantProcess", "backboardd");
+    if (gBacklightControlProp) setProperty("backlight-control", kOSBooleanTrue);
+    publishBrightnessProperty(initialLevel);
+    if (OSNumber *n = OSNumber::withNumber(fydetab_backlight::kMinNits, 32)) { setProperty("LminProduct", n); n->release(); }
+    if (OSNumber *n = OSNumber::withNumber(fydetab_backlight::kMidNits, 32)) { setProperty("LmidProduct", n); n->release(); }
+    const uint32_t maxQ16 = fydetab_backlight::kMaxNits << 16;
+    if (OSData *d = OSData::withBytes(&maxQ16, sizeof(maxQ16))) { setProperty("LmaxProduct", d); d->release(); }
+  }
+
+  void onFadeTick() {
+    uint32_t nextLevel = 0;
+    bool more = false;
+    IOLockLock(gBacklightLock);
+    more = fade_.advance(nextLevel);
+    gBacklightLevel = nextLevel;
+    applyBacklightStateLocked(false);
+    IOLockUnlock(gBacklightLock);
+    publishBrightnessProperty(nextLevel);
+    if (more && fadeTimer_) fadeTimer_->setTimeoutMS(fydetab_backlight::kFadeStepMs);
+  }
+
+  static void fadeTimerAction(OSObject *owner, IOTimerEventSource *) {
+    if (auto *self = static_cast<FydetabBacklightBase *>(owner)) self->onFadeTick();
+  }
+
+  bool start(IOService *provider) override {
+    if (!IOService::start(provider)) return false;
+    workLoop_ = IOWorkLoop::workLoop();
+    if (workLoop_) {
+      fadeTimer_ = IOTimerEventSource::timerEventSource(this, fadeTimerAction);
+      if (fadeTimer_) workLoop_->addEventSource(fadeTimer_);
+    }
+    uint32_t initialLevel = fydetab_backlight::kMaxLevel;
+    if (gBacklightLock) {
+      IOLockLock(gBacklightLock);
+      initialLevel = gBacklightLevel;
+      fade_.currentLevel = initialLevel;
+      fade_.targetLevel = initialLevel;
+      IOLockUnlock(gBacklightLock);
+    }
+    publishMetadata(initialLevel);
+    return true;
+  }
+
+  IOReturn setProperties(OSObject *properties) override {
+    OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+    if (!dict) return kIOReturnBadArgument;
+
+    bool haveTarget = false;
+    uint32_t target = 0;
+    if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
+      const uint64_t raw = n->unsigned64BitValue();
+      target = raw > fydetab_backlight::kMaxLevel ? fydetab_backlight::kMaxLevel : static_cast<uint32_t>(raw);
+      haveTarget = true;
+    } else if (OSDictionary *sub = OSDynamicCast(OSDictionary, dict->getObject("IODisplayParameters"))) {
+      if (OSNumber *sn = OSDynamicCast(OSNumber, sub->getObject("brightness"))) {
+        const uint64_t raw = sn->unsigned64BitValue();
+        target = raw > fydetab_backlight::kMaxLevel ? fydetab_backlight::kMaxLevel : static_cast<uint32_t>(raw);
+        haveTarget = true;
+      }
+    } else if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
+      target = fydetab_backlight::nitsQ16ToLevel(static_cast<int32_t>(nits->unsigned32BitValue()));
+      haveTarget = true;
+    }
+
+    if (!haveTarget) return kIOReturnSuccess;
+
+    uint32_t fadeMs = 0;
+    if (OSNumber *fp = OSDynamicCast(OSNumber, dict->getObject("FadePeriod"))) {
+      fadeMs = fydetab_backlight::fadePeriodQ16ToMs(static_cast<int64_t>(fp->unsigned64BitValue()));
+    }
+
+    uint32_t req = 0, duty = 0, period = fydetab_backlight::kDefaultPeriod;
+    bool blanked = false, startTimer = false, immediate = false;
+    IOLockLock(gBacklightLock);
+    req = ++reqCount_;
+    const uint32_t from = gBacklightLevel;
+    // 21H461 can send zero after restoring brightness (boots 59/60).
+    // Leave the level and any fade intact. Display power and the lid
+    // control blanking independently of CoreBrightness.
+    if (target == 0u) {
+      blanked = __atomic_load_n(&gBacklightBlanked, __ATOMIC_RELAXED) != 0u;
+      duty = blanked ? 0u : gSavedPwmDuty;
+      period = gSavedPwmPeriod;
+      IOLockUnlock(gBacklightLock);
+      if (req <= 8u || req % 20u == 0u)
+        printf("fydetab-backlight: req=#%u target=0 keep=%u duty=%u/%u blank=%u\n",
+               req, from, duty, period, blanked ? 1u : 0u);
+      return kIOReturnSuccess;
+    }
+    immediate = fade_.begin(from, target, fadeMs);
+    startTimer = fade_.active && fadeTimer_ != nullptr;
+    if (immediate || !startTimer) {
+      fade_.active = false;
+      fade_.currentLevel = target;
+      gBacklightLevel = target;
+      applyBacklightStateLocked(false);
+    }
+    blanked = __atomic_load_n(&gBacklightBlanked, __ATOMIC_RELAXED) != 0u;
+    duty = blanked ? 0u : gSavedPwmDuty;
+    period = gSavedPwmPeriod;
+    IOLockUnlock(gBacklightLock);
+
+    if (fadeTimer_) {
+      fadeTimer_->cancelTimeout();
+      if (startTimer) fadeTimer_->setTimeoutMS(fydetab_backlight::kFadeStepMs);
+    }
+    if (!startTimer) publishBrightnessProperty(target);
+
+    const uint32_t diff = (lastLoggedLevel_ == 0xffffffffu)
+                              ? 9999u
+                              : (target > lastLoggedLevel_ ? target - lastLoggedLevel_ : lastLoggedLevel_ - target);
+    if (req == 1u || (req % 20u) == 0u || diff >= 64u || target == fydetab_backlight::kMaxLevel) {
+      lastLoggedLevel_ = target;
+      printf("fydetab-backlight: req=#%u target=%u duty=%u/%u fade=%ums blank=%u\n",
+             req, target, duty, period, fadeMs, blanked ? 1u : 0u);
+    }
+    return kIOReturnSuccess;
+  }
+};
+
+OSDefineMetaClassAndStructors(FydetabBacklightBase, IOService)
+
+class FydetabBacklight : public FydetabBacklightBase {
+ public:
+  const OSMetaClass *getMetaClass() const override {
+    return (gAppleArmBacklightMeta && gBacklightControlProp)
+               ? gAppleArmBacklightMeta
+               : FydetabBacklightBase::getMetaClass();
+  }
+};
+static_assert(sizeof(FydetabBacklight) == sizeof(FydetabBacklightBase),
+              "FydetabBacklight must share FydetabBacklightBase allocation size");
+
+namespace {
+FydetabBacklight *gBacklightService = nullptr;
+
+void backlightServiceThread(void *, wait_result_t) {
+  unsigned controlOn = 1;
+  PE_parse_boot_argn("backlight-control", &controlOn, sizeof(controlOn));
+  gBacklightControlProp = (controlOn != 0u);
+
+  const OSSymbol *sym = OSSymbol::withCString("AppleARMBacklight");
+  for (unsigned attempt = 0; attempt < 25 && !gAppleArmBacklightMeta && sym; ++attempt) {
+    gAppleArmBacklightMeta = OSMetaClass::getMetaClassWithName(sym);
+    if (!gAppleArmBacklightMeta) IOSleep(200);
+  }
+  if (sym) sym->release();
+
+  IOService *provider = IOService::getPlatform();
+  if (!provider) provider = IOService::getResourceService();
+  gBacklightService = new FydetabBacklight;
+  if (!gBacklightService || !provider || !gBacklightService->init() ||
+      !gBacklightService->attach(provider) || !gBacklightService->start(provider)) {
+    printf("fydetab-backlight: failed to start FydetabBacklight service\n");
+    if (gBacklightService) { gBacklightService->release(); gBacklightService = nullptr; }
+    return;
+  }
+  gBacklightService->setName("backlight");
+  gBacklightService->registerService();
+  printf("fydetab-backlight: service online (class=%s control=%u level=%u duty=%u/%u)\n",
+         gBacklightService->getMetaClass()->getClassName(),
+         gBacklightControlProp ? 1u : 0u, gBacklightLevel, gSavedPwmDuty, gSavedPwmPeriod);
+}
+}  // namespace
 
 extern "C" int fydetab_rk806_raw_rw(int write, uint8_t reg, uint8_t *value) {
   if (!gSpi2 || !value) return -1;
@@ -1441,32 +1834,142 @@ static void keysThread(void *, wait_result_t) {
     printf("fydetab-keys: SARADC ch1 initial read timed out (sel40=%08x)\n", sel40);
   }
 
-  uint32_t stableMask = 0, pendingMask = 0;
-  unsigned pendingCount = 0, logged = 0;
+  // Configure KTH1604SU Hall lid switch on GPIO0_D3 (PMU2_IOC 0xFD5F4000, active-low: 0=CLOSED, 1=OPEN).
+  unsigned lidMode = 1;  // 0=off, 1=SmartCover(0xFF09:1)+auto-Power-fallback, 2=Power-pulse-only
+  PE_parse_boot_argn("fydetab-lid-mode", &lidMode, sizeof(lidMode));
+  bool hallReady = false;
+  if (lidMode != 0u && gGpio0 && gPmu2Ioc) {
+    wr32(gPmu2Ioc, kPmu2IocGpio0DL, 0xf0000000u);  // GPIO0_D3 func 0 = GPIO
+    wr32(gPmu2Ioc, kPmu2IocGpio0DP, 0x00c000c0u);  // PULL_TYPE_IO_1V8_ONLY: 0b11 = PULL_UP
+    wr32(gGpio0, kGpioSwportDdrH, 0x08000000u);    // GPIO0_D3 (bit 11 of DDR_H) = input
+    hallReady = true;
+  }
+
+  auto readLidClosed = [&]() -> bool {
+    if (!hallReady) return false;
+    return ((rd32(gGpio0, kGpioExtPort) >> 27u) & 1u) == 0u;  // HALL_INT_L: 0=CLOSED, 1=OPEN
+  };
+
+  bool stableLid = readLidClosed();
+  bool pendingLid = stableLid;
+  unsigned pendingLidCount = 0;
+  __atomic_store_n(&native_lid_closed, stableLid ? 1u : 0u, __ATOMIC_RELEASE);
+  // Hold PWM14 low even on a closed boot, independent of HID and the first swap.
+  if (stableLid) updateBacklight(true, true);
+  printf("fydetab-lid: Hall GPIO0_D3 %s (mode=%u initial=%s)\n",
+         hallReady ? "online" : "disabled", lidMode, stableLid ? "CLOSED" : "OPEN");
+
+  uint32_t stableVol = 0, pendingVol = 0;
+  unsigned pendingVolCount = 0, logged = 0, lidLogged = 0;
+  bool initialLidPushed = false;
+  uint32_t pwrPulseBit = 0;
+  unsigned pwrPulseTicks = 0;
+  // Self-healing fallback: if Smart Cover (0xFF09:0x0001) did not blank/unblank display within timeout,
+  // fire one display-state-gated Consumer Power (0x0C:0x30) pulse so closing/opening the lid ALWAYS works.
+  bool lidFallbackArmed = false;
+  bool lidFallbackWantClosed = false;
+  unsigned lidFallbackTicks = 0;
+  auto pushCombinedMask = [&]() {
+    const uint32_t lidBit = (lidMode == 1u && stableLid) ? 0x10u : 0u;
+    const uint32_t combined = (stableVol & 0x0cu) | (pwrPulseBit & 0x02u) | lidBit;
+    auto sink = gButtonsSink;
+    if (sink) sink(gButtonsSinkCtx, combined);
+  };
+
   for (;;) {
     IOSleep(20);
-    if (!saradcReadCh(1u, &raw)) continue;
-    const uint32_t mask = saradcVolMask(raw);
-    if (mask == stableMask) {
-      pendingMask = mask;
-      pendingCount = 0;
-      continue;
+    bool changed = false;
+
+    if (!initialLidPushed && gButtonsSink != nullptr) {
+      initialLidPushed = true;
+      pushCombinedMask();
     }
-    if (mask == pendingMask) {
-      if (++pendingCount >= 2u) {
-        stableMask = mask;
-        pendingCount = 0;
-        if (logged++ < 24u) {
-          printf("fydetab-keys: vol %s (raw=%u, %u mV, mask=0x%x)\n",
-                 mask == 0x04u ? "UP" : mask == 0x08u ? "DOWN" : "RELEASE",
-                 raw, (raw * 1800u) / 4095u, mask);
-        }
-        auto sink = gButtonsSink;
-        if (sink) sink(gButtonsSinkCtx, stableMask);
+
+    if (pwrPulseTicks > 0u) {
+      if (--pwrPulseTicks == 0u) {
+        pwrPulseBit = 0u;
+        changed = true;
       }
-    } else {
-      pendingMask = mask;
-      pendingCount = 1u;
+    }
+
+    if (saradcReadCh(1u, &raw)) {
+      const uint32_t mask = saradcVolMask(raw);
+      if (mask == stableVol) {
+        pendingVol = mask;
+        pendingVolCount = 0;
+      } else if (mask == pendingVol) {
+        if (++pendingVolCount >= 2u) {
+          stableVol = mask;
+          pendingVolCount = 0;
+          changed = true;
+          if (logged++ < 24u) {
+            printf("fydetab-keys: vol %s (raw=%u, %u mV, mask=0x%x)\n",
+                   mask == 0x04u ? "UP" : mask == 0x08u ? "DOWN" : "RELEASE",
+                   raw, (raw * 1800u) / 4095u, mask);
+          }
+        }
+      } else {
+        pendingVol = mask;
+        pendingVolCount = 1u;
+      }
+    }
+
+    if (hallReady) {
+      const bool lidNow = readLidClosed();
+      if (lidNow == stableLid) {
+        pendingLid = lidNow;
+        pendingLidCount = 0;
+      } else if (lidNow == pendingLid) {
+        if (++pendingLidCount >= 3u) {  // 60 ms debounce (KTH1604SU 5 Hz Hall switch)
+          stableLid = lidNow;
+          pendingLidCount = 0;
+          __atomic_store_n(&native_lid_closed, stableLid ? 1u : 0u, __ATOMIC_RELEASE);
+          const bool blanked = (&native_display_blanked != nullptr) &&
+                               (__atomic_load_n(&native_display_blanked, __ATOMIC_ACQUIRE) != 0u);
+          if (lidLogged++ < 48u) {
+            printf("fydetab-lid: %s (gpio0_d3=%u blanked=%u mode=%u)\n",
+                   stableLid ? "CLOSED" : "OPEN", stableLid ? 0u : 1u, blanked ? 1u : 0u, lidMode);
+          }
+          updateBacklight(true, stableLid);
+          if (lidMode == 1u) {
+            changed = true;  // emit native Smart Cover 0xFF09:0x0001 state change immediately
+            // Arm fallback check (600 ms close / 400 ms open) in case MobileGestalt/Lock-Unlock is disabled.
+            lidFallbackArmed = true;
+            lidFallbackWantClosed = stableLid;
+            lidFallbackTicks = stableLid ? 30u : 20u;
+          } else if (lidMode == 2u) {
+            if ((stableLid && !blanked) || (!stableLid && blanked)) {
+              pwrPulseBit = 0x02u;
+              pwrPulseTicks = 4u;  // 80 ms press
+              changed = true;
+            }
+          }
+        }
+      } else {
+        pendingLid = lidNow;
+        pendingLidCount = 1u;
+      }
+    }
+
+    if (lidFallbackArmed) {
+      if (stableLid != lidFallbackWantClosed) {
+        lidFallbackArmed = false;
+      } else if (lidFallbackTicks > 0u && --lidFallbackTicks == 0u) {
+        lidFallbackArmed = false;
+        const bool blanked = (&native_display_blanked != nullptr) &&
+                             (__atomic_load_n(&native_display_blanked, __ATOMIC_ACQUIRE) != 0u);
+        if ((lidFallbackWantClosed && !blanked) || (!lidFallbackWantClosed && blanked)) {
+          printf("fydetab-lid: smartcover did not %s display -> fallback Consumer Power pulse\n",
+                 lidFallbackWantClosed ? "blank" : "wake");
+          pwrPulseBit = 0x02u;
+          pwrPulseTicks = 4u;  // 80 ms press
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      pushCombinedMask();
     }
   }
 }
@@ -1483,6 +1986,143 @@ extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *ct
   gButtonsSink = sink;
 }
 
+extern "C" void native_accel_set_sink(void (*sink)(void *), void *ctx) {
+  gAccelSinkCtx = ctx;
+  __asm__ volatile("dmb ish" ::: "memory");
+  gAccelSink = sink;
+}
+
+// ---- ST LIS2DW12 3-Axis Accelerometer (I2C3 @ 0x19, 50 Hz HP 14-bit, +/-2g) ----
+enum : uint8_t {
+  kLisRegWhoAmI = 0x0f,
+  kLisRegCtrl1  = 0x20,
+  kLisRegCtrl2  = 0x21,
+  kLisRegCtrl6  = 0x25,
+  kLisRegStatus = 0x27,
+  kLisRegOutXL  = 0x28,
+  kLisWhoAmIVal = 0x44,
+};
+
+static void publishAccel(int16_t ax, int16_t ay, int16_t az) {
+  const uint32_t seq = native_accel_seq;
+  native_accel_seq = seq + 1;
+  __asm__ volatile("dmb ish" ::: "memory");
+  native_accel_x = ax;
+  native_accel_y = ay;
+  native_accel_z = az;
+  __asm__ volatile("dmb ish" ::: "memory");
+  native_accel_seq = seq + 2;
+  void (*sink)(void *) = gAccelSink;
+  void *ctx = gAccelSinkCtx;
+  if (sink) sink(ctx);
+}
+
+static bool lis2dw12WriteReg(uint8_t reg, uint8_t val) {
+  const uint8_t pkt[2] = {reg, val};
+  return gI2c3.writeReg(kAddrLis2dw12, pkt, sizeof(pkt), true) == 0;
+}
+
+static void accelThread(void *, wait_result_t) {
+  initHardwareClocksAndMux(false, false, false, true);
+  if (!gI2c3.ready) {
+    printf("fydetab-accel: cannot map I2C3\n");
+    return;
+  }
+
+  unsigned mapMode = 0;
+  PE_parse_boot_argn("fydetab-accel-map", &mapMode, sizeof(mapMode));
+  unsigned accelMs = 50;
+  PE_parse_boot_argn("fydetab-accel-ms", &accelMs, sizeof(accelMs));
+  if (accelMs < 20u || accelMs > 200u) accelMs = 50u;
+
+  uint8_t who = 0;
+  bool probed = false;
+  for (unsigned pass = 0; pass < 2 && !probed; ++pass) {
+    if (pass == 1) {
+      if (gI2c3.targetKhz <= 100u) break;
+      printf("fydetab-accel: LIS2DW12 probe at %u kHz failed, falling back to 100 kHz\n", gI2c3.targetKhz);
+      gI2c3.targetKhz = 100u;
+    }
+    for (unsigned attempt = 0; attempt < 5; ++attempt) {
+      if (gI2c3.readReg(kAddrLis2dw12, kLisRegWhoAmI, &who, 1, true) == 0 && who == kLisWhoAmIVal) {
+        probed = true;
+        break;
+      }
+      IOSleep(20);
+    }
+  }
+  if (!probed) {
+    printf("fydetab-accel: LIS2DW12 @ I2C3 0x19 probe failed (who=%#02x CLK=%uMHz CLKDIV=%#x)\n",
+           who, gI2c3.srcClkHz / 1000000u, rd32(gI2c3.base, kClkDiv));
+    return;
+  }
+
+  // Soft-reset, then enable BDU + auto-increment, +/-2g low-noise, 25 Hz High-Performance 14-bit. Sampled at 20 Hz below:
+  // CoreMotion's accel-only CLOrientationDetector runs at 10 Hz, and every sample is one HID report plus Mach IPC into
+  // backboardd and locationd, so 50 Hz only cost CPU.
+  (void)lis2dw12WriteReg(kLisRegCtrl2, 0x40u);
+  IOSleep(10);
+  const bool cfgOk = lis2dw12WriteReg(kLisRegCtrl2, 0x0cu) &&
+                     lis2dw12WriteReg(kLisRegCtrl6, 0x04u) &&
+                     lis2dw12WriteReg(kLisRegCtrl1, 0x34u);
+  uint8_t c1 = 0, c2 = 0, c6 = 0;
+  (void)gI2c3.readReg(kAddrLis2dw12, kLisRegCtrl1, &c1, 1, false);
+  (void)gI2c3.readReg(kAddrLis2dw12, kLisRegCtrl2, &c2, 1, false);
+  (void)gI2c3.readReg(kAddrLis2dw12, kLisRegCtrl6, &c6, 1, false);
+  const unsigned hallPin = gGpio0 ? ((rd32(gGpio0, kGpioExtPort) >> 27u) & 1u) : 2u;
+  printf("fydetab-accel: LIS2DW12 @ I2C3 0x19 online (who=%#02x cfg=%u ctrl=%02x/%02x/%02x map=%u clk=%uMHz scl=%ukHz period=%ums hall_gpio0d3=%u)\n",
+         who, cfgOk ? 1u : 0u, c1, c2, c6, mapMode, gI2c3.srcClkHz / 1000000u, gI2c3.targetKhz, accelMs, hallPin);
+
+  // Wait briefly for first valid conversion (40 ms @ 25 Hz) and for NativeHidInput to register its sink.
+  IOSleep(50);
+  for (unsigned wait = 0; wait < 60 && gAccelSink == nullptr; ++wait) IOSleep(50);
+
+  fydetab_accel::RotationBoost boost;
+  const char *lastPosture = "";
+  unsigned postureLogs = 0;
+  unsigned readErrs = 0;
+  bool firstLogged = false;
+  for (;;) {
+    uint8_t raw[6] = {};
+    if (gI2c3.readReg(kAddrLis2dw12, kLisRegOutXL, raw, sizeof(raw), false) == 0) {
+      const int16_t rx16 = static_cast<int16_t>(static_cast<uint16_t>(raw[0]) | (static_cast<uint16_t>(raw[1]) << 8));
+      const int16_t ry16 = static_cast<int16_t>(static_cast<uint16_t>(raw[2]) | (static_cast<uint16_t>(raw[3]) << 8));
+      const int16_t rz16 = static_cast<int16_t>(static_cast<uint16_t>(raw[4]) | (static_cast<uint16_t>(raw[5]) << 8));
+      const int32_t rx = fydetab_accel::lis2dw12RawTo0p1mg(rx16);
+      const int32_t ry = fydetab_accel::lis2dw12RawTo0p1mg(ry16);
+      const int32_t rz = fydetab_accel::lis2dw12RawTo0p1mg(rz16);
+      int16_t ax = 0, ay = 0, az = 0;
+      fydetab_accel::mapChipToApplePortrait(mapMode, rx, ry, rz, ax, ay, az);
+      // Notify the governors before CoreMotion starts the transition. Only
+      // the boost hint is filtered, never the actual accelerometer report.
+      if (boost.sample(ax, ay, az, nowUs()) &&
+          !__atomic_load_n(&native_lid_closed, __ATOMIC_ACQUIRE) &&
+          !__atomic_load_n(&gBacklightBlanked, __ATOMIC_ACQUIRE))
+        __atomic_add_fetch(&native_rotation_activity, 1u, __ATOMIC_RELAXED);
+      publishAccel(ax, ay, az);
+      const char *posture = fydetab_accel::classifyApplePosture(ax, ay, az);
+      if (!firstLogged) {
+        firstLogged = true;
+        lastPosture = posture;
+        printf("fydetab-accel: sample0 raw16=(%d,%d,%d) chip=(%d,%d,%d) apple=(%d,%d,%d) [0.1mg] posture=%s sink=%u\n",
+               static_cast<int>(rx16), static_cast<int>(ry16), static_cast<int>(rz16),
+               static_cast<int>(rx), static_cast<int>(ry), static_cast<int>(rz),
+               static_cast<int>(ax), static_cast<int>(ay), static_cast<int>(az),
+               posture, gAccelSink ? 1u : 0u);
+      } else if (posture != lastPosture && strcmp(posture, "Unknown") != 0 && postureLogs < 32u) {
+        lastPosture = posture;
+        ++postureLogs;
+        printf("fydetab-accel: posture -> %s apple=(%d,%d,%d) chip=(%d,%d,%d) [0.1mg]\n",
+               posture, static_cast<int>(ax), static_cast<int>(ay), static_cast<int>(az),
+               static_cast<int>(rx), static_cast<int>(ry), static_cast<int>(rz));
+      }
+    } else if (++readErrs <= 4u) {
+      printf("fydetab-accel: I2C3 read OUT_X_L failed (#%u)\n", readErrs);
+    }
+    IOSleep(accelMs);  // 20 Hz by default (fydetab-accel-ms)
+  }
+}
+
 extern "C" void fydetab_rtc_early_init(void) {
   if (gRtcRegistered) return;
   unsigned enabled = 1;
@@ -1490,6 +2130,13 @@ extern "C" void fydetab_rtc_early_init(void) {
   if (!enabled) return;
   gRtcRegistered = true;
   initHardwareClocksAndMux(false, false, true);
+  // The RTC owns I2C6. Prepare the shared radio clock once, before the
+  // Bluetooth worker and other I2C6 clients start. Never change RTC time here.
+  char btMode[8] = {};
+  if (PE_parse_boot_arg_str("fydetab-bt", btMode, sizeof(btMode))) {
+    if (const char *state = fydetab_power::prepareBtClkout(btMode, gI2c6, kAddrRtc))
+      printf("fydetab-bt: HYM8563 CLKOUT %s\n", state);
+  }
   if (&armdt_platform_clock_register) {
     armdt_platform_clock_register(hym8563Read, hym8563Write);
   }
@@ -1510,11 +2157,35 @@ extern "C" void fydetab_power_start(void) {
   gStarted = true;
   fydetab_rtc_early_init();
 
-  // Pre-map shutdown/backlight registers now so halt/panic paths never allocate or call ml_io_map.
+  // Pre-map shutdown/backlight/hall registers now so halt/panic paths never allocate or call ml_io_map.
+  if (!gBacklightLock) gBacklightLock = IOLockAlloc();
   if (!gPwm3) gPwm3 = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kPwm3Base), 0x1000));
+  if (gPwm3 && gBacklightLock) {
+    IOLockLock(gBacklightLock);
+    snapshotPwm14Locked();
+    IOLockUnlock(gBacklightLock);
+  }
   if (!gSpi2) gSpi2 = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kSpi2Base), 0x1000));
   if (!gGpio0) gGpio0 = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kGpio0Base), 0x1000));
+  if (!gGpio3) gGpio3 = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(fydetab_backlight::kGpio3Base), 0x1000));
   if (!gPmu1Ioc) gPmu1Ioc = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kPmu1IocBase), 0x1000));
+  if (!gPmu2Ioc) gPmu2Ioc = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kPmu2IocBase), 0x1000));
+  if (!gBusIoc) gBusIoc = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kBusIocBase), 0x1000));
+  if (!gVccIo6Ioc) gVccIo6Ioc = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kVccIo6IocBase), 0x1000));
+  if (!gGpio4) gGpio4 = reinterpret_cast<volatile uint32_t *>(ml_io_map(static_cast<vm_offset_t>(kGpio4Base), 0x1000));
+  // GPIO4_B2 is PWM14_M1 and actively driven while the backlight is on; drop the reset-default pull-up now so that a disabled PWM14
+  // can never float EN high again.
+  if (gVccIo6Ioc && gBusIoc && fydetab_backlight::padIsPwm(rd32(gBusIoc, kBusIocGpio4BL))) backlightPadWrite(fydetab_backlight::kDropPullUp);
+
+  unsigned backlightOn = 1;
+  PE_parse_boot_argn("fydetab-backlight", &backlightOn, sizeof(backlightOn));
+  if (backlightOn && gPwm3 && gBacklightLock) {
+    thread_t t = nullptr;
+    if (kernel_thread_start(backlightServiceThread, nullptr, &t) == KERN_SUCCESS && t) {
+      thread_set_thread_name(t, "fydetab-backlight");
+      thread_deallocate(t);
+    }
+  }
 
   unsigned powerOn = 1;
   PE_parse_boot_argn("fydetab-power", &powerOn, sizeof(powerOn));
@@ -1539,6 +2210,16 @@ extern "C" void fydetab_power_start(void) {
     thread_t t = nullptr;
     if (kernel_thread_start(keysThread, nullptr, &t) == KERN_SUCCESS && t) {
       thread_set_thread_name(t, "fydetab-keys");
+      thread_deallocate(t);
+    }
+  }
+
+  unsigned accelOn = 1;
+  PE_parse_boot_argn("fydetab-accel", &accelOn, sizeof(accelOn));
+  if (accelOn) {
+    thread_t t = nullptr;
+    if (kernel_thread_start(accelThread, nullptr, &t) == KERN_SUCCESS && t) {
+      thread_set_thread_name(t, "fydetab-accel");
       thread_deallocate(t);
     }
   }

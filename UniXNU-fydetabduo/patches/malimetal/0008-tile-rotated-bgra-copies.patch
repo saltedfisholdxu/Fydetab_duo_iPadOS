@@ -1,0 +1,215 @@
+diff --git a/crates/metal2vulkan/src/bind/rotate_texels.rs b/crates/metal2vulkan/src/bind/rotate_texels.rs
+--- a/crates/metal2vulkan/src/bind/rotate_texels.rs
++++ b/crates/metal2vulkan/src/bind/rotate_texels.rs
+@@ -32,6 +32,10 @@
+ //! at byte `sy · source_pitch + sx · texel_bytes` of the source. Outside, it is 0: the bytes past
+ //! a row's texels, which no consumer copies on. Where `texel_bytes` is a multiple of 4, a word is
+ //! a whole word of one texel, moved as one.
++//!
++//! With grid_width == 0 the runtime dispatches 8x8 tiles of tightly packed
++//! 4-byte destination texels. Each workgroup still has 64 lanes. Grouping
++//! adjacent rows keeps both ends of a quarter turn local to the same tile.
+ //!
+ //! The consumer keeps every source texel the map names inside the source binding, each binding
+ //! within `maxStorageBufferRange`, and the grid within `maxComputeWorkGroupCount`.
+@@ -166,6 +170,23 @@
+     m: [Value; 6],
+ }
+ 
++fn source_xy(
++    f: &mut FunctionBuilder<'_>,
++    s: Shape,
++    x: Value,
++    row: Value,
++) -> BResult<(Value, Value)> {
++    let affine = |f: &mut FunctionBuilder<'_>, a: Value, b: Value, c: Value| -> BResult<Value> {
++        let ax = f.binary(BinOp::IMul, a, x)?;
++        let by = f.binary(BinOp::IMul, b, row)?;
++        let sum = f.binary(BinOp::IAdd, ax, by)?;
++        f.binary(BinOp::IAdd, sum, c)
++    };
++    let sx = affine(f, s.m[0], s.m[1], s.m[2])?;
++    let sy = affine(f, s.m[3], s.m[4], s.m[5])?;
++    Ok((sx, sy))
++}
++
+ /// Where destination byte `k` reads: whether it lies in a texel, the source word holding its
+ /// byte (word 0 for one outside, which every source holds), and the byte's place in that word
+ /// in bits.
+@@ -180,14 +201,7 @@
+     let in_row = f.binary(BinOp::ULessThan, x, s.width)?;
+     let in_rows = f.binary(BinOp::ULessThan, row, s.height)?;
+     let inside = f.binary(BinOp::LogicalAnd, in_row, in_rows)?;
+-    let affine = |f: &mut FunctionBuilder<'_>, a: Value, b: Value, c: Value| -> BResult<Value> {
+-        let ax = f.binary(BinOp::IMul, a, x)?;
+-        let by = f.binary(BinOp::IMul, b, row)?;
+-        let sum = f.binary(BinOp::IAdd, ax, by)?;
+-        f.binary(BinOp::IAdd, sum, c)
+-    };
+-    let sx = affine(f, s.m[0], s.m[1], s.m[2])?;
+-    let sy = affine(f, s.m[3], s.m[4], s.m[5])?;
++    let (sx, sy) = source_xy(f, s, x, row)?;
+     let at_row = f.binary(BinOp::IMul, sy, s.source_pitch)?;
+     let at_texel = f.binary(BinOp::IMul, sx, s.texel_bytes)?;
+     let at = f.binary(BinOp::IAdd, at_row, at_texel)?;
+@@ -287,7 +301,45 @@
+         f.if_(&mut (), whole, as_word, Some(by_bytes))?;
+         Ok(ArmEnd::FallThrough(Vec::new()))
+     });
+-    f.if_(&mut (), inside, moved, None)?;
++    let linear: ArmFn<'_, ()> = Box::new(move |f, _| {
++        f.if_(&mut (), inside, moved, None)?;
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    let tile: ArmFn<'_, ()> = Box::new(move |f, _| {
++        // Each run of 64 x invocations covers a square, in row-major order.
++        let two = u32_value(f, 2)?;
++        let three = u32_value(f, 3)?;
++        let six = u32_value(f, 6)?;
++        let seven = u32_value(f, 7)?;
++        let group_x = f.binary(BinOp::ShiftRightLogical, gx, six)?;
++        let left = f.binary(BinOp::ShiftLeftLogical, group_x, three)?;
++        let top = f.binary(BinOp::ShiftLeftLogical, gy, three)?;
++        let column = f.binary(BinOp::BitwiseAnd, gx, seven)?;
++        let row = f.binary(BinOp::ShiftRightLogical, gx, three)?;
++        let row = f.binary(BinOp::BitwiseAnd, row, seven)?;
++        let x = f.binary(BinOp::IAdd, left, column)?;
++        let y = f.binary(BinOp::IAdd, top, row)?;
++        let in_x = f.binary(BinOp::ULessThan, x, s.width)?;
++        let in_y = f.binary(BinOp::ULessThan, y, s.height)?;
++        let valid = f.binary(BinOp::LogicalAnd, in_x, in_y)?;
++        let copy: ArmFn<'_, ()> = Box::new(move |f, _| {
++            let (sx, sy) = source_xy(f, s, x, y)?;
++            let stride = f.binary(BinOp::ShiftRightLogical, s.source_pitch, two)?;
++            let src = f.binary(BinOp::IMul, sy, stride)?;
++            let src = f.binary(BinOp::IAdd, src, sx)?;
++            let dst = f.binary(BinOp::IMul, y, s.width)?;
++            let dst = f.binary(BinOp::IAdd, dst, x)?;
++            let p = f.access_chain(source, &[zero, src])?;
++            let v = f.load(p, MemAccess::default())?;
++            let q = f.access_chain(destination, &[zero, dst])?;
++            f.store(q, v, MemAccess::default())?;
++            Ok(ArmEnd::FallThrough(Vec::new()))
++        });
++        f.if_(&mut (), valid, copy, None)?;
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    let tiled = f.binary(BinOp::IEqual, grid_width, zero)?;
++    f.if_(&mut (), tiled, tile, Some(linear))?;
+     f.ret(None)?;
+     let id = f.finish()?;
+     b.entry(
+@@ -403,6 +455,38 @@
+             (3, true) => [0, 1, 0, -1, 0, w - 1],
+             (3, false) => [0, -1, w - 1, 1, 0, 0],
+             _ => [1, 0, 0, 0, 1, 0],
++        }
++    }
++
++    #[test]
++    fn tiled_bgra_matches_linear_for_both_directions_and_partial_tiles() {
++        for (w, h) in [(16u32, 8u32), (13, 17), (1, 1)] {
++            for r in 1..=3 {
++                for into in [true, false] {
++                    let (sw, sh) = if r == 2 { (w, h) } else { (h, w) };
++                    let (dw, dh, src_w, src_h) = if into { (w, h, sw, sh) } else { (sw, sh, w, h) };
++                    let words = dw * dh;
++                    let len = words as usize * 4;
++                    for stride in [src_w, src_w + 3] {
++                        let src: Vec<_> = (0..stride * src_h * 4)
++                            .map(|n| (n * 13 + n / 256) as u8)
++                            .collect();
++                        let shape = |grid| {
++                            RotateTexelsModule::shape(
++                                4,
++                                [dw * 4, dw, dh],
++                                stride * 4,
++                                map(r, (w, h), into),
++                                words,
++                                grid,
++                            )
++                        };
++                        let linear = moved(&src, len, shape(64), [1, words.div_ceil(64)]);
++                        let tiled = moved(&src, len, shape(0), [dw.div_ceil(8), dh.div_ceil(8)]);
++                        assert_eq!(tiled, linear, "rotation {r} into {into} {dw}x{dh}");
++                    }
++                }
++            }
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/rotated.rs b/crates/metal2vulkan-runtime/src/rotated.rs
+--- a/crates/metal2vulkan-runtime/src/rotated.rs
++++ b/crates/metal2vulkan-runtime/src/rotated.rs
+@@ -191,7 +191,20 @@
+         let (shapes_raw, shapes_at) = shapes.at(0);
+         let (staging_raw, staging_at) = (staging.raw(), staging.into.dst_offset);
+         let narrow = |v: u64| u32::try_from(v).map_err(|_| internal("a rotated frame past u32"));
+-        let grid = |words: u64| -> Result<[u32; 2], Error> {
++        let grid = |words: u64, pitch: u64, w: u32, h: u32| -> Result<([u32; 2], u32), Error> {
++            // A zero grid-width field selects the 8x8 shader path. A padded
++            // destination still needs the linear kernel to zero its row gaps.
++            let [max_x, max_y, _] = limits.max_compute_work_group_count;
++            let tiles = [w.div_ceil(8), h.div_ceil(8)];
++            if texel_bytes == 4
++                && row_pitch % 4 == 0
++                && pitch == 4 * u64::from(w)
++                && words == u64::from(w) * u64::from(h)
++                && tiles[0] <= max_x
++                && tiles[1] <= max_y
++            {
++                return Ok((tiles, 0));
++            }
+             let local = u64::from(RotateTexelsModule::LOCAL_SIZE);
+             let groups = words.div_ceil(local).max(1);
+             let across = groups.min(u64::from(limits.max_compute_work_group_count[0]));
+@@ -199,16 +212,15 @@
+             if down > u64::from(limits.max_compute_work_group_count[1]) {
+                 return Err(Error::NotImplemented(RuntimeGap::RotatedTexture));
+             }
+-            Ok([narrow(across)?, narrow(down)?])
++            Ok(([narrow(across)?, narrow(down)?], narrow(across * local)?))
+         };
+         let texel = narrow(texel_bytes)?;
+         let tight_words = tight_bytes / 4;
+         let stored_words = (row_pitch * u64::from(stored_height - 1)
+             + u64::from(stored_width) * texel_bytes)
+             .div_ceil(4);
+-        let into_groups = grid(tight_words)?;
+-        let back_groups = grid(stored_words)?;
+-        let local = RotateTexelsModule::LOCAL_SIZE;
++        let (into_groups, into_grid) = grid(tight_words, tight_pitch, width, height)?;
++        let (back_groups, back_grid) = grid(stored_words, row_pitch, stored_width, stored_height)?;
+         let into_shape = |turn: Turn| -> Result<[u8; 52], Error> {
+             Ok(RotateTexelsModule::shape(
+                 texel,
+@@ -216,7 +228,7 @@
+                 narrow(row_pitch)?,
+                 source_map(rotation, [width, height], turn),
+                 narrow(tight_words)?,
+-                into_groups[0] * local,
++                into_grid,
+             ))
+         };
+         let keep = into_shape(Turn::Keep)?;
+@@ -233,7 +245,7 @@
+                     narrow(tight_pitch)?,
+                     source_map(rotation, [width, height], Turn::Store),
+                     narrow(stored_words)?,
+-                    back_groups[0] * local,
++                    back_grid,
+                 ),
+                 at: shapes_at + SHAPE_SLOT,
+                 groups: back_groups,
+diff --git a/crates/metal2vulkan/src/tests/fast_paths.rs b/crates/metal2vulkan/src/tests/fast_paths.rs
+--- a/crates/metal2vulkan/src/tests/fast_paths.rs
++++ b/crates/metal2vulkan/src/tests/fast_paths.rs
+@@ -81,7 +81,7 @@
+         choice!(p.nan_and_min_max: NanMinMaxPolicy { Native, Exact }),
+         choice!(p.rounding_order: RoundingOrderPolicy { Native, Exact }),
+         choice!(p.half_blend: HalfBlendPolicy { Device, Exact }),
+-        choice!(p.padded_reads: PaddedReadsPolicy { Alias, Shadow }),
++        choice!(p.padded_reads: PaddedReadsPolicy { Alias, Shadow, AliasWrites }),
+     ]
+ }
+ 

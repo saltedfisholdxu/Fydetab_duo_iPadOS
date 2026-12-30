@@ -11,6 +11,9 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSSerialize.h>
@@ -19,12 +22,16 @@ extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
 extern "C" void native_touch_set_sink(void (*)(void *), void *);   // package/FydetabPower
-extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *);   // package/FydetabPower (SARADC Vol+/Vol-)
+extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *);   // package/FydetabPower (SARADC Vol+/Vol- + Hall lid)
+extern "C" void native_accel_set_sink(void (*)(void *), void *);   // package/FydetabPower (I2C3 LIS2DW12)
 extern "C" void fydetab_vop_console_toggle(void) __attribute__((weak_import));
-// The touch digitizer fed by the board touch driver (package/Evb10Touch): finger set published with a seqlock.
+extern "C" volatile uint32_t native_lid_closed __attribute__((weak_import));
+// The touch digitizer & accelerometer fed by FydetabPower: published with seqlocks.
 extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
+extern volatile uint32_t native_accel_seq, native_accel_hid_reports;
+extern volatile int16_t native_accel_x, native_accel_y, native_accel_z;
 // package/Opi5Usb: boot-protocol HID mailbox (weak when USB is not linked).
 extern volatile uint32_t native_usb_hid_reports __attribute__((weak_import));
 extern volatile uint32_t native_usb_kbd_seq __attribute__((weak_import));
@@ -42,9 +49,13 @@ extern volatile uint32_t native_usb_mouse_ring[64] __attribute__((weak_import));
 extern volatile uint32_t native_usb_mouse_drops __attribute__((weak_import));
 }
 // Keyboard Application collection ensures the original generic keyboard
-// personality can match. Report 2 carries the Consumer buttons, bit 0 Menu (Home),
-// bit 1 Power, bit 2 Volume Increment, bit 3 Volume Decrement. Report 1 is an
-// ordinary boot keyboard report.
+// personality can match. Report 2 carries the Consumer buttons:
+//   bit 0 = Menu (Home, 0x0C:0x40)
+//   bit 1 = Power (0x0C:0x30)
+//   bit 2 = Volume Increment (0x0C:0xE9)
+//   bit 3 = Volume Decrement (0x0C:0xEA)
+//   bit 4 = Smart Cover Hall-Effect Sensor (0xFF09:0x0001, whitelisted via BlessedUsagePairs)
+// Report 1 is an ordinary boot keyboard report.
 static const unsigned char descriptor[]={
     0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,
     0x05,0x07,0x19,0xe0,0x29,0xe7,0x15,0x00,0x25,0x01,
@@ -54,7 +65,8 @@ static const unsigned char descriptor[]={
     0x75,0x08,0x95,0x06,0x81,0x00,
     0x85,0x02,0x05,0x0c,0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x04,0x81,0x02,
-    0x75,0x04,0x95,0x01,0x81,0x03,0xc0
+    0x06,0x09,0xff,0x09,0x01,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x01,0x81,0x02,
+    0x75,0x03,0x95,0x01,0x81,0x03,0xc0
 };
 // The USB mouse (package/Opi5Usb) is a device of its own, as it is on hardware: backboardd and the HID event system tell a pointing
 // device by the primary usage of the service (Generic Desktop / Mouse), and a mouse collection behind the keyboard's would make the
@@ -87,6 +99,32 @@ static const unsigned char touchDescriptor[]={
     0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0
 };
 #define TOUCH_FINGERS 10
+// Report 5: Built-in 3-Axis Accelerometer for locationd (CLAccelerometer -> CoreMotion -> CMDeviceOrientationManager)
+// and backboardd (BKOrientationManager / BKAccelerometerInterface).
+// Top-level Application Collection uses Apple Vendor Page 0xFF00 / Usage 0x0003 so IOHIDInterface/IOHIDEventDriver
+// natively publish PrimaryUsagePage=0xFF00, PrimaryUsage=0x0003 for locationd & backboardd matching, while the three
+// input elements use HID Sensor Page 0x20 usages 0x0453/0x0454/0x0455 which IOHIDEventDriver::parseAccelElements +
+// handleAccelReport natively parse via getScaledFixedValue(kIOHIDValueScaleTypeExponent=2) into kIOHIDEventTypeAccelerometer (13).
+// Logical/Physical [-20000..+20000] with UnitExponent -4 (0x0C) scales 10000 -> +0x00010000 (+1.0000 g IOFixed) bit-exact.
+static const unsigned char accelDescriptor[]={
+    0x06,0x00,0xff,          // Usage Page (Vendor Defined 0xFF00)
+    0x09,0x03,               // Usage (0x03 = Built-in Accelerometer)
+    0xa1,0x01,               // Collection (Application)
+    0x85,0x05,               //   Report ID (5)
+    0x05,0x20,               //   Usage Page (Sensors = 0x20)
+    0x0a,0x53,0x04,          //   Usage (0x0453 = Acceleration Axis X)
+    0x0a,0x54,0x04,          //   Usage (0x0454 = Acceleration Axis Y)
+    0x0a,0x55,0x04,          //   Usage (0x0455 = Acceleration Axis Z)
+    0x16,0xe0,0xb1,          //   Logical Minimum (-20000)
+    0x26,0x20,0x4e,          //   Logical Maximum (+20000)
+    0x36,0xe0,0xb1,          //   Physical Minimum (-20000)
+    0x46,0x20,0x4e,          //   Physical Maximum (+20000)
+    0x55,0x0c,               //   Unit Exponent (-4 -> divide by 10000)
+    0x75,0x10,               //   Report Size (16)
+    0x95,0x03,               //   Report Count (3)
+    0x81,0x02,               //   Input (Data, Var, Abs)
+    0xc0                     // End Collection
+};
 // Edge contacts (int-163). A contact that starts within ~3 mm of a panel edge carries kIOHIDDigitizerEventFromEdgeTip (0x800) in its
 // finger events' event mask for its whole life, as Apple's multitouch stack reports it (MultitouchHID). UIKit derives UITouch's edge
 // type from that bit alone (_UIEventHIDTouchEdgeTypeForHIDEvent: 0x800/0x1000/0x2000/0x40000 -> 1..4), and every screen-edge
@@ -100,14 +138,15 @@ static const unsigned char touchDescriptor[]={
 // stores the child, int-163 skipped every finger by comparing it), so each child is an IOHIDEvent by its class instead.
 namespace edge {
 enum {kSlots=256,kDispatch=198,kGetType=18,kGetInteger=23,kSetInteger=24,kGetFixed=25,kContacts=256};
-enum : uint32_t {kPointer=17,kPointerX=0x110000,kDigitizer=11,kX=0xB0000,kY=0xB0001,kIndex=0xB0005,kMask=0xB0007,kTouch=0xB0009,kMaskTouch=2,kFromEdgeTip=0x800};
+enum : uint32_t {kPointer=17,kPointerX=0x110000,kAccel=13,kAccelX=0xD0000,kDigitizer=11,kX=0xB0000,kY=0xB0001,kIndex=0xB0005,kMask=0xB0007,kTouch=0xB0009,kMaskTouch=2,kFromEdgeTip=0x800};
 // 64 of the Fydetab Duo panel's 1600 x 2560 pixels (32 pt / ~6.5 mm strip on 12.35" 250 ppi glass), in normalised IOFixed coordinates.
 static const int32_t kEdgeX=64*65536/1600,kEdgeY=64*65536/2560;
 static uintptr_t originalDispatch;
 static bool fromEdge[kContacts];
-// Events the event drivers handed to dispatchEvent, by IOHIDEvent type (Keyboard 3, Digitizer 11, Pointer 17, Scroll 6, ...), all devices.
+// Events the event drivers handed to dispatchEvent, by IOHIDEvent type (Keyboard 3, Digitizer 11, Accel 13, Pointer 17, Scroll 6, ...), all devices.
 extern "C" {volatile uint32_t native_hid_dispatch_types[32];}
 extern "C" {volatile uint32_t native_hid_pointer_samples;volatile int32_t native_hid_pointer_sample[8][4];}
+extern "C" {volatile uint32_t native_hid_accel_samples;volatile int32_t native_hid_accel_sample[3];}
 extern "C" {volatile uint32_t native_touch_edge_stats[4];}   // [0] installed, [1] contacts begun, [2] of them at an edge, [3] skipped events
 // [0] reports with two or more fingers down, [1] the most fingers down in one report, [2] tip-up entries sent for vanished fingers
 extern "C" {volatile uint32_t native_touch_hid_multi[3];}
@@ -143,6 +182,11 @@ static void dispatch(IOService *self,OSObject *event,IOOptionBits options) {
             native_hid_pointer_sample[i][2]=call<int32_t,uint32_t,IOOptionBits>(event,kGetFixed,kPointerX+2,0);
             native_hid_pointer_sample[i][3]=call<int32_t,uint32_t,IOOptionBits>(event,kGetInteger,kPointerX+3,0);
             native_hid_pointer_samples=native_hid_pointer_samples+1;
+        } else if(type==kAccel) {   // latest Accelerometer event (IOFixed 16.16 in g's)
+            native_hid_accel_sample[0]=call<int32_t,uint32_t,IOOptionBits>(event,kGetFixed,kAccelX,0);
+            native_hid_accel_sample[1]=call<int32_t,uint32_t,IOOptionBits>(event,kGetFixed,kAccelX+1,0);
+            native_hid_accel_sample[2]=call<int32_t,uint32_t,IOOptionBits>(event,kGetFixed,kAccelX+2,0);
+            native_hid_accel_samples=native_hid_accel_samples+1;
         }
     }
     if(event && call<uint32_t,IOOptionBits>(event,kGetType,0)==kDigitizer) {
@@ -189,9 +233,15 @@ class NativeHidInput : public IOHIDDevice {
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
     bool mouseOnly=false;
+    bool accelOnly=false;
     bool eventDriverFound=false;
     bool propertiesDumped=false;
     uint32_t ticks=0,mouseReports=0,mouseLogged=0;
+    uint32_t lastAccelSeq=0,accelLogged=0;
+    uint32_t accelLastChildren=0xffffffffu;
+    // native_hid_live_checkpoint walks two levels of the service plane under the registry lock; the 8 ms keyboard/touch/mouse ticks
+    // used to run it 375 times a second. Its work is one-shot property publishing, so once a second (its documented cadence) is enough.
+    uint64_t checkpointAt=0;
     // opi5-mouse-demo=SECS: when the kernel has been up SECS seconds this device sends its own square walk (and opi5-mouse-click=1 a button press at each corner, 2 a long press after each lap, 3 a drag: the button held all the way round),
     // so a pointer can be looked for on the screen without a person at the mouse. 0 = off.
     uint32_t demoSecs=0,demoClick=0,demoWheel=0,demoStartTick=0,lastChildren=0xffffffff;
@@ -204,83 +254,103 @@ class NativeHidInput : public IOHIDDevice {
     uint32_t lastSeq=0;
     uint32_t lastUsbKbdSeq=0,lastUsbMouseSeq=0,lastUsbConsumerSeq=0;
     uint8_t lastConsumer=0;
+    bool folioMuted=false;
     bool kbdHomeHeld=false;
     bool kbdConsoleKeyHeld=false;
     // Fingers sent as down in the previous report; a vanished identifier gets one explicit tip-up report.
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
+    static bool lidMuted() {
+        return (&native_lid_closed != nullptr) && (__atomic_load_n(&native_lid_closed, __ATOMIC_ACQUIRE) != 0u);
+    }
     void usbHidFlush() {
         if(mouseOnly){mouseFlush();return;}
-        if(touchOnly)return;
+        if(touchOnly || accelOnly)return;
         if(!hasEventDriverCached())return;
+        const bool muted=lidMuted();
         bool consumerChanged=false;
+        if(muted!=folioMuted) {
+            folioMuted=muted;
+            if(muted) {
+                // A release under the cover is otherwise discarded, leaving
+                // keys/modifiers held after opening.
+                kbdHomeHeld=kbdConsoleKeyHeld=false;
+                unsigned char release[9]={1};
+                IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(release,sizeof(release),kIODirectionNone);
+                if(buffer)handleReport(buffer,0,0);
+                OSSafeReleaseNULL(buffer);
+                consumerChanged=true;
+            }
+        }
         if(&native_usb_kbd_seq) {
             const uint32_t kseq=native_usb_kbd_seq;
             if(kseq!=lastUsbKbdSeq) {
                 lastUsbKbdSeq=kseq;
-                unsigned char report[9]={1};
-                const uint8_t mod=native_usb_kbd[0];
-                report[1]=mod;
-                report[2]=native_usb_kbd[1];
-                bool homeNow=false;
-                bool consoleKeyNow=false;
-                const bool guiHeld=(mod&0x88)!=0;
-                const bool ctrlHeld=(mod&0x11)!=0;
-                const bool altHeld=(mod&0x44)!=0;
-                unsigned outIdx=0;
-                for(unsigned i=2;i<8;++i) {
-                    const uint8_t key=native_usb_kbd[i];
-                    // Map F11 (physically labeled "home" on Fydetab Duo folio), HID Home (0x4A),
-                    // or Cmd/Super+H to iPadOS hardware Consumer Menu (Home button, Report 2 bit 0).
-                    if(key==0x44 || key==0x4a) {
-                        homeNow=true;
-                        continue;
+                if(!muted) {
+                    unsigned char report[9]={1};
+                    const uint8_t mod=native_usb_kbd[0];
+                    report[1]=mod;
+                    report[2]=native_usb_kbd[1];
+                    bool homeNow=false;
+                    bool consoleKeyNow=false;
+                    const bool guiHeld=(mod&0x88)!=0;
+                    const bool ctrlHeld=(mod&0x11)!=0;
+                    const bool altHeld=(mod&0x44)!=0;
+                    unsigned outIdx=0;
+                    for(unsigned i=2;i<8;++i) {
+                        const uint8_t key=native_usb_kbd[i];
+                        // Map F11 (physically labeled "home" on Fydetab Duo folio), HID Home (0x4A),
+                        // or Cmd/Super+H to iPadOS hardware Consumer Menu (Home button, Report 2 bit 0).
+                        if(key==0x44 || key==0x4a) {
+                            homeNow=true;
+                            continue;
+                        }
+                        // Map F12 (0x45), PrtScr (0x46), or Ctrl+Alt+L (0x0F) to live console overlay toggle (only active in GUI + Log mode).
+                        if(key==0x45 || key==0x46 || (ctrlHeld && altHeld && key==0x0f)) {
+                            consoleKeyNow=true;
+                            continue;
+                        }
+                        if(guiHeld && key==0x0b) {
+                            homeNow=true;
+                        }
+                        report[3+outIdx++]=key;
                     }
-                    // Map F12 (0x45), PrtScr (0x46), or Ctrl+Alt+L (0x0F) to live console overlay toggle (only active in GUI + Log mode).
-                    if(key==0x45 || key==0x46 || (ctrlHeld && altHeld && key==0x0f)) {
-                        consoleKeyNow=true;
-                        continue;
+                    if(consoleKeyNow && !kbdConsoleKeyHeld) {
+                        if(&fydetab_vop_console_toggle)fydetab_vop_console_toggle();
                     }
-                    if(guiHeld && key==0x0b) {
-                        homeNow=true;
+                    kbdConsoleKeyHeld=consoleKeyNow;
+                    if(homeNow!=kbdHomeHeld) {
+                        kbdHomeHeld=homeNow;
+                        consumerChanged=true;
                     }
-                    report[3+outIdx++]=key;
+                    IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+                    IOReturn result=buffer?handleReport(buffer,0,0):kIOReturnNoMemory;
+                    OSSafeReleaseNULL(buffer);
+                    native_hid_input_observed(7,result);
                 }
-                if(consoleKeyNow && !kbdConsoleKeyHeld) {
-                    if(&fydetab_vop_console_toggle)fydetab_vop_console_toggle();
-                }
-                kbdConsoleKeyHeld=consoleKeyNow;
-                if(homeNow!=kbdHomeHeld) {
-                    kbdHomeHeld=homeNow;
-                    consumerChanged=true;
-                }
-                IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
-                IOReturn result=buffer?handleReport(buffer,0,0):kIOReturnNoMemory;
-                OSSafeReleaseNULL(buffer);
-                native_hid_input_observed(7,result);
             }
         }
         uint8_t usbCons=0;
         if(&native_usb_consumer_seq && &native_usb_consumer_bits) {
             const uint32_t cseq=native_usb_consumer_seq;
-            usbCons=native_usb_consumer_bits&0x0f;
+            usbCons=muted?0u:(native_usb_consumer_bits&0x0f);
             if(cseq!=lastUsbConsumerSeq) {
                 lastUsbConsumerSeq=cseq;
-                consumerChanged=true;
+                if(!muted)consumerChanged=true;
             }
         }
-        if(consumerChanged) {
+        if(consumerChanged || (buttons != (lastConsumer & 0x1eu))) {
             emitConsumerReport(usbCons,false);
         }
     }
     IOReturn emitConsumerReport(uint8_t usbCons,bool fromButtons) {
-        const uint8_t cbits=static_cast<uint8_t>((usbCons&0x0f)|(kbdHomeHeld?1u:0u)|(down?1u:0u)|buttons);
+        const uint8_t cbits=static_cast<uint8_t>((usbCons&0x0f)|((kbdHomeHeld && !lidMuted())?1u:0u)|(down?1u:0u)|buttons);
         if(cbits==lastConsumer)return kIOReturnSuccess;
-        lastConsumer=cbits;
         unsigned char crep[]={2,cbits};
         IOBufferMemoryDescriptor *cbuf=IOBufferMemoryDescriptor::withBytes(crep,sizeof(crep),kIODirectionNone);
         IOReturn cres=cbuf?handleReport(cbuf,0,0):kIOReturnNoMemory;
         OSSafeReleaseNULL(cbuf);
+        if(cres==kIOReturnSuccess)lastConsumer=cbits;
         native_hid_input_observed(4,cres);
         if(fromButtons) {
             static unsigned btnLog=0;
@@ -291,13 +361,25 @@ class NativeHidInput : public IOHIDDevice {
     // The mouse device: report 4 (buttons, dx, dy, wheel) for every report the USB driver published.
     void mouseFlush() {
         if(!&native_usb_mouse_seq || !hasEventDriverCached())return;
-        // Fydetab Duo mounts its 1600x2560 portrait panel 90 deg CCW when docked on the magnetic keyboard
-        // (panel +X = physical UP, panel +Y = physical RIGHT). Default rotation 90 maps touchpad (dx,dy) -> (-dy,+dx).
-        // Override with boot-arg fydetab-mouse-rot=0|90|180|270.
+        // When auto-rotation is enabled (fydetab-accel=1, default), iPadOS rotates the UI to match the physical
+        // orientation and backboardd already maps mouse (dx, dy) into the active UI orientation, so mouseRot=0.
+        // Only when fydetab-accel=0 (portrait-locked) do we fall back to the legacy 90 deg rotation workaround.
+        // Always overridable with boot-arg fydetab-mouse-rot=0|90|180|270.
         static int mouseRot=-1;
-        if(mouseRot<0){unsigned v=90;PE_parse_boot_argn("fydetab-mouse-rot",&v,sizeof(v));mouseRot=int(v);}
+        if(mouseRot<0){
+            unsigned accelOn=1;PE_parse_boot_argn("fydetab-accel",&accelOn,sizeof(accelOn));
+            unsigned v=accelOn?0u:90u;
+            PE_parse_boot_argn("fydetab-mouse-rot",&v,sizeof(v));
+            mouseRot=int(v);
+        }
         auto neg8=[](int v)->signed char {int r=-v;return (signed char)(r>127?127:(r<-127?-127:r));};
+        const bool muted=lidMuted();
         auto emitOne=[&](uint8_t btn,signed char rawDx,signed char rawDy,signed char wheel) {
+            if(muted) {
+                if(!(lastRaw[0]&7u))return;
+                btn=0;
+                rawDx=rawDy=wheel=0;
+            }
             signed char dx=rawDx,dy=rawDy;
             if(mouseRot==90){dx=neg8(rawDy);dy=rawDx;}
             else if(mouseRot==270){dx=rawDy;dy=neg8(rawDx);}
@@ -312,6 +394,8 @@ class NativeHidInput : public IOHIDDevice {
             ++mouseReports;
             native_hid_input_observed(7,lastMouseResult);
         };
+        if(muted && !folioMuted)emitOne(0,0,0,0);
+        folioMuted=muted;
         if(&native_usb_mouse_head && &native_usb_mouse_tail && &native_usb_mouse_ring) {
             // Drain the SPSC mouse event ring in FIFO order so fast click press/release edges within an
             // 8 ms tick are never coalesced or dropped.
@@ -461,11 +545,11 @@ class NativeHidInput : public IOHIDDevice {
     void dumpProperties(IORegistryEntry *driver) {
         if(propertiesDumped)return;
         propertiesDumped=true;
-        IOLog("opi5: hid: tree: %s device\n",mouseOnly?"mouse":(touchOnly?"touch":"keyboard"));
+        IOLog("opi5: hid: tree: %s device\n",mouseOnly?"mouse":(touchOnly?"touch":(accelOnly?"accel":"keyboard")));
         describe("device",this,0);
         describeTree(this,1);
         describe("event driver",driver,9);
-        if(mouseOnly)dumpAll("event driver",driver);
+        if(mouseOnly || accelOnly)dumpAll("event driver",driver);
     }
     // Every property of an entry, key=value, a few to a line: the pointer and scroll settings that the event system's filters read are among them.
     static void dumpAll(const char *role,IORegistryEntry *entry) {
@@ -633,6 +717,43 @@ class NativeHidInput : public IOHIDDevice {
         if(scriptDown){scriptDown=false;scriptPublish(0,0,0);}
 #endif
     }
+    // One accelerometer sample to IOHIDEventDriver (Report ID 5, 3x int16_t LE in 0.1 mg units).
+    static void accelNotify(void *context) {
+        NativeHidInput *self=static_cast<NativeHidInput *>(context);
+        if(self && self->inputLoop)self->inputLoop->runAction(&NativeHidInput::accelAction,self);
+    }
+    static IOReturn accelAction(OSObject *owner,void *,void *,void *,void *) {
+        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
+        self->accelSend();
+        return kIOReturnSuccess;
+    }
+    void accelSend() {
+        if(!eventDriverFound)native_hid_live_checkpoint(this);
+        if(!hasEventDriverCached())return;
+        const uint32_t before=native_accel_seq;
+        if((before&1) || before==lastAccelSeq)return;
+        __asm__ volatile("dmb ish":::"memory");
+        const int16_t ax=native_accel_x,ay=native_accel_y,az=native_accel_z;
+        __asm__ volatile("dmb ish":::"memory");
+        if(native_accel_seq!=before)return;
+        lastAccelSeq=before;
+        const uint16_t ux=static_cast<uint16_t>(ax),uy=static_cast<uint16_t>(ay),uz=static_cast<uint16_t>(az);
+        unsigned char report[7]={5,
+            static_cast<unsigned char>(ux&0xffu),static_cast<unsigned char>(ux>>8),
+            static_cast<unsigned char>(uy&0xffu),static_cast<unsigned char>(uy>>8),
+            static_cast<unsigned char>(uz&0xffu),static_cast<unsigned char>(uz>>8)};
+        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+        const IOReturn result=buffer?handleReport(buffer,0,0):kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        const uint32_t repNum=native_accel_hid_reports+1;
+        native_accel_hid_reports=repNum;
+        if(repNum<=3) {
+            IOLog("fydetab: hid: accel report #%u raw=(%d,%d,%d) res=0x%x disp13=%u fixed=(%d,%d,%d)\n",
+                  repNum,(int)ax,(int)ay,(int)az,(unsigned)result,
+                  (unsigned)edge::native_hid_dispatch_types[edge::kAccel],
+                  (int)edge::native_hid_accel_sample[0],(int)edge::native_hid_accel_sample[1],(int)edge::native_hid_accel_sample[2]);
+        }
+    }
     // The button driver's thread calls buttonsNotify on every change of the pressed set.
     static void buttonsNotify(void *context,uint32_t mask) {
         NativeHidInput *self=static_cast<NativeHidInput *>(context);
@@ -640,9 +761,9 @@ class NativeHidInput : public IOHIDDevice {
     }
     static IOReturn buttonsAction(OSObject *owner,void *mask,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
-        self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0xe);
+        self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0x1eu);
         if(!self->hasEventDriverCached())return kIOReturnSuccess;
-        const uint8_t usbCons=(&native_usb_consumer_bits)?static_cast<uint8_t>(native_usb_consumer_bits&0x0f):0u;
+        const uint8_t usbCons=(&native_usb_consumer_bits && !lidMuted())?static_cast<uint8_t>(native_usb_consumer_bits&0x0f):0u;
         return self->emitConsumerReport(usbCons,true);
     }
     bool hasEventDriverCached() {
@@ -673,7 +794,30 @@ class NativeHidInput : public IOHIDDevice {
     }
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
-        native_hid_live_checkpoint(self);
+        {
+            const uint64_t now=mach_absolute_time();
+            if(now>=self->checkpointAt) {
+                native_hid_live_checkpoint(self);
+                uint64_t interval=0;nanoseconds_to_absolutetime(1000000000ull,&interval);
+                self->checkpointAt=now+interval;
+            }
+        }
+        if(self->accelOnly) {
+            const bool ready=self->hasEventDriverCached();
+            if(!ready) {source->setTimeoutMS(50);return;}
+            if(self->driverEntry) {
+                uint32_t children=0;
+                if(OSIterator *it=self->driverEntry->getChildIterator(gIOServicePlane)) {while(it->getNextObject())++children;it->release();}
+                if(children!=self->accelLastChildren) {
+                    self->accelLastChildren=children;
+                    IOLog("fydetab: hid: accel: event driver has %u child(ren), reports=%u disp13=%u fixed=(%d,%d,%d)\n",
+                          children,(unsigned)native_accel_hid_reports,(unsigned)edge::native_hid_dispatch_types[edge::kAccel],
+                          (int)edge::native_hid_accel_sample[0],(int)edge::native_hid_accel_sample[1],(int)edge::native_hid_accel_sample[2]);
+                }
+            }
+            source->setTimeoutMS(1000);
+            return;
+        }
         if(self->touchEnabled && !self->touchOnly && !self->mouseOnly)self->scriptTouch();
         self->usbHidFlush();
         if(self->touchOnly){self->hasEventDriverCached();source->setTimeoutMS(8);return;}
@@ -704,15 +848,17 @@ class NativeHidInput : public IOHIDDevice {
 public:
     void setTouchOnly() {touchOnly=true;}
     void setMouseOnly() {mouseOnly=true;}
+    void setAccelOnly() {accelOnly=true;}
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
-    OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":(mouseOnly?"USB":"Virtual"));}
-    OSString *newProductString() const override {return OSString::withCString(touchOnly?"Offline touch digitizer":(mouseOnly?"USB Mouse":"Offline HID input probe"));}
+    OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":(mouseOnly?"USB":(accelOnly?"I2C":"Virtual")));}
+    OSString *newProductString() const override {return OSString::withCString(touchOnly?"Offline touch digitizer":(mouseOnly?"USB Mouse":(accelOnly?"LIS2DW12 Accelerometer":"Offline HID input probe")));}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
         size_t size;
         if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
         else if(mouseOnly){size=sizeof(mouseDescriptor);memcpy(combined,mouseDescriptor,size);}
+        else if(accelOnly){size=sizeof(accelDescriptor);memcpy(combined,accelDescriptor,size);}
         else{
             size=sizeof(descriptor);memcpy(combined,descriptor,size);
             // Default: one device, keyboard collection first, digitizer second (the arrangement whose event driver
@@ -731,11 +877,36 @@ public:
         PE_parse_boot_argn("sheng-touch-split",&split,sizeof(split));
         // Keep the keyboard+consumer service separate from the built-in touch digitizer when split=1 (default),
         // so backboardd never misclassifies the keyboard as a digitizer and drops key/Home events.
-        touchEnabled=touchOnly || (!mouseOnly && !split && PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)) && touch==1);
+        touchEnabled=touchOnly || (!mouseOnly && !accelOnly && !split && PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)) && touch==1);
         if(mouseOnly) {
             PE_parse_boot_argn("opi5-mouse-demo",&demoSecs,sizeof(demoSecs));
             PE_parse_boot_argn("opi5-mouse-click",&demoClick,sizeof(demoClick));
             PE_parse_boot_argn("opi5-mouse-wheel",&demoWheel,sizeof(demoWheel));
+        }
+        if(accelOnly) {
+            setProperty("Built-In",true);
+            setProperty("FydetabAccelSensor",true);
+            unsigned intervalMs=50;
+            PE_parse_boot_argn("fydetab-accel-ms",&intervalMs,sizeof(intervalMs));
+            if(intervalMs<20 || intervalMs>200)intervalMs=50;
+            setProperty("ReportInterval",intervalMs*1000ull,32);
+        }
+        // Whitelist Apple Smart Cover Hall-Effect Sensor (0xFF09:0x0001) on the primary keyboard/buttons device
+        // BEFORE IOHIDDevice::start() so IOHIDEventDriver::handleStart/parseKeyboardElement parses Report 2 bit 4
+        // and responds to backboardd BKSmartCoverHIDEventProcessor copyEvent queries.
+        if(!touchOnly && !mouseOnly && !accelOnly) {
+            setProperty("Built-In",true);
+            OSArray *blessed=OSArray::withCapacity(1);
+            OSDictionary *pair=OSDictionary::withCapacity(2);
+            OSNumber *page=OSNumber::withNumber(0xff09ull,32);
+            OSNumber *usage=OSNumber::withNumber(1ull,32);
+            if(blessed && pair && page && usage &&
+               pair->setObject("BlessedUsagePage",page) &&
+               pair->setObject("BlessedUsage",usage) &&
+               blessed->setObject(pair)) {
+                setProperty("BlessedUsagePairs",blessed);
+            }
+            OSSafeReleaseNULL(usage);OSSafeReleaseNULL(page);OSSafeReleaseNULL(pair);OSSafeReleaseNULL(blessed);
         }
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,
@@ -750,16 +921,20 @@ public:
         if(touchOnly||touchEnabled) {
             native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
-        if(!touchOnly && !mouseOnly) {
+        if(accelOnly) {
+            native_accel_set_sink(&NativeHidInput::accelNotify,this);
+        }
+        if(!touchOnly && !mouseOnly && !accelOnly) {
             native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
         }
         setProperty("OfflineInputProbe",true);
         native_hid_input_observed(2,0);
-        timer->setTimeoutMS(1000);return true;
+        timer->setTimeoutMS(accelOnly?50:1000);return true;
     }
     void stop(IOService *provider) override {
         if(touchOnly||touchEnabled)native_touch_set_sink(nullptr,nullptr);
-        if(!touchOnly && !mouseOnly)native_buttons_set_sink(nullptr,nullptr);
+        if(accelOnly)native_accel_set_sink(nullptr,nullptr);
+        if(!touchOnly && !mouseOnly && !accelOnly)native_buttons_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
     }
@@ -769,3 +944,4 @@ OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
 extern "C" IOService *native_hid_mouse_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setMouseOnly();return device;}
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
+extern "C" IOService *native_hid_accel_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setAccelOnly();return device;}

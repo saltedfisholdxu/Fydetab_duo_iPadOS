@@ -26,6 +26,7 @@ extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidI
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_mouse_allocate(void);
+extern "C" IOService *native_hid_accel_allocate(void);
 // package/Opi5Usb: weak, so the file still links without the USB driver.
 extern "C" volatile uint32_t native_usb_mouse_seq __attribute__((weak_import));
 extern "C" {
@@ -41,12 +42,15 @@ void native_hid_live_checkpoint(IOService *device);
 bool native_hid_input_requested(void);
 void evb10_hid_input_start(IOService *resource);
 }
-// Weak touch & hardware-button controller symbols: overridden by FydetabPower when linked.
+// Weak touch, hardware-button & accelerometer symbols: overridden by FydetabPower when linked.
 extern "C" {
 __attribute__((weak)) volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 __attribute__((weak)) volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
+__attribute__((weak)) volatile uint32_t native_accel_seq, native_accel_hid_reports;
+__attribute__((weak)) volatile int16_t native_accel_x, native_accel_y, native_accel_z;
 __attribute__((weak)) void native_touch_set_sink(void (*)(void *), void *) {}
 __attribute__((weak)) void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
+__attribute__((weak)) void native_accel_set_sink(void (*)(void *), void *) {}
 }
 static unsigned autoConfigured,autoFirst,autoCount,autoInterval,autoSent;
 static uint64_t autoNext,autoFrequency;
@@ -85,9 +89,9 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
     // backboardd's digitizer service classification reads Built-In/DisplayIntegrated from the event service it opened, not from the
     // HID device below it; publish them on the service itself. Set once only: every setProperty on a service with attached user
     // clients is a registry property-change notification, and repeating it each second keeps backboardd/hidd busy re-evaluating.
-    static IORegistryEntry *publishedFor;
-    if(driver && device->getProperty("Built-In") && publishedFor!=driver) {
-        publishedFor=driver;
+    static IORegistryEntry *publishedDigitizer;
+    if(driver && device->getProperty("DisplayIntegrated") && publishedDigitizer!=driver) {
+        publishedDigitizer=driver;
         driver->setProperty("Built-In",kOSBooleanTrue);driver->setProperty("DisplayIntegrated",kOSBooleanTrue);
         // backboardd (-[BKHIDDirectTouchEventProcessor processEvent:sender:dispatcher:]) drops a digitizer event unless the sending
         // service has PrimaryUsagePage 0x0D and PrimaryUsage 1, 4 or 0x20 ("ignoring digitizer event ... from unsupported
@@ -101,6 +105,22 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
             interface->setProperty("PrimaryUsagePage",(unsigned long long)0x0d,32);interface->setProperty("PrimaryUsage",(unsigned long long)4,32);
         }
         printf("evb10: hid: digitizer properties published on the event service %p\n",static_cast<void *>(driver));
+    }
+    // Built-in accelerometer service: locationd (CLAccelerometer) matches {PrimaryUsagePage=0xFF00, PrimaryUsage=3} and
+    // backboardd (BKOrientationManager) matches {PrimaryUsagePage=0xFF00, PrimaryUsage=3, Built-In=true}.
+    static IORegistryEntry *publishedAccel;
+    if(driver && device->getProperty("FydetabAccelSensor") && publishedAccel!=driver) {
+        publishedAccel=driver;
+        driver->setProperty("Built-In",kOSBooleanTrue);
+        driver->setProperty("PrimaryUsagePage",(unsigned long long)0xff00,32);
+        driver->setProperty("PrimaryUsage",(unsigned long long)3,32);
+        driver->setProperty("ReportInterval",(unsigned long long)50000,32);   // FydetabPower accelThread: 20 Hz (25 Hz ODR)
+        if(IORegistryEntry *interface=driver->getParentEntry(gIOServicePlane)) {
+            interface->setProperty("Built-In",kOSBooleanTrue);
+            interface->setProperty("PrimaryUsagePage",(unsigned long long)0xff00,32);
+            interface->setProperty("PrimaryUsage",(unsigned long long)3,32);
+        }
+        printf("fydetab: hid: accel sensor properties published on event service %p (0xFF00:3 Built-In)\n",static_cast<void *>(driver));
     }
     __asm__ volatile("" ::: "memory");
 }
@@ -168,7 +188,37 @@ static bool addKernelDigitizerPersonality(void) {
     OSSafeReleaseNULL(behavior);OSSafeReleaseNULL(score);OSSafeReleaseNULL(pairs);OSSafeReleaseNULL(personality);
     return ok;
 }
-// The input device(s), on the IOHIDResource that IOHIDFamily publishes (the original provider; nothing is replaced).
+// Matching personality for the built-in LIS2DW12 accelerometer (Transport "I2C", Vendor 0xFF00:0x0003 / Sensor 0x20:0x73).
+// Matches kernel IOHIDEventDriver directly so DriverKit never intercepts it and parseAccelElements/handleAccelReport run natively.
+static bool addKernelSensorPersonality(void) {
+    OSDictionary *personality=OSDictionary::withCapacity(8);
+    OSArray *pairs=OSArray::withCapacity(2);
+    if(!personality || !pairs){OSSafeReleaseNULL(personality);OSSafeReleaseNULL(pairs);return false;}
+    const unsigned pages[2]={0xff00,0x20};
+    const unsigned usages[2]={0x0003,0x73};
+    for(unsigned i=0;i<2;++i) {
+        OSDictionary *pair=OSDictionary::withCapacity(2);
+        OSNumber *page=OSNumber::withNumber((unsigned long long)pages[i],32),*use=OSNumber::withNumber((unsigned long long)usages[i],32);
+        if(pair && page && use){pair->setObject("DeviceUsagePage",page);pair->setObject("DeviceUsage",use);pairs->setObject(pair);}
+        OSSafeReleaseNULL(pair);OSSafeReleaseNULL(page);OSSafeReleaseNULL(use);
+    }
+    OSString *bundle=OSString::withCString("com.apple.iokit.IOHIDFamily"),*klass=OSString::withCString("IOHIDEventDriver"),
+             *provider=OSString::withCString("IOHIDInterface"),*category=OSString::withCString("IODefaultMatchCategory"),
+             *transport=OSString::withCString("I2C"),*behavior=OSString::withCString("");
+    OSNumber *score=OSNumber::withNumber((unsigned long long)0x500,32);
+    bool ok=bundle && klass && provider && category && transport && behavior && score && pairs->getCount()==2;
+    if(ok) {
+        personality->setObject("CFBundleIdentifier",bundle);personality->setObject("IOClass",klass);personality->setObject("IOProviderClass",provider);
+        personality->setObject("IOMatchCategory",category);personality->setObject("IOProbeScore",score);personality->setObject("Transport",transport);
+        personality->setObject("HIDDefaultBehavior",behavior);personality->setObject("DeviceUsagePairs",pairs);
+        OSArray *drivers=OSArray::withCapacity(1);
+        ok=drivers && drivers->setObject(personality) && gIOCatalogue && gIOCatalogue->addDrivers(drivers,true);
+        OSSafeReleaseNULL(drivers);
+    }
+    OSSafeReleaseNULL(bundle);OSSafeReleaseNULL(klass);OSSafeReleaseNULL(provider);OSSafeReleaseNULL(category);OSSafeReleaseNULL(transport);
+    OSSafeReleaseNULL(behavior);OSSafeReleaseNULL(score);OSSafeReleaseNULL(pairs);OSSafeReleaseNULL(personality);
+    return ok;
+}
 void evb10_hid_input_start(IOService *resource) {
     unsigned enabled=0;
     if(!resource)return;
@@ -218,6 +268,16 @@ void evb10_hid_input_start(IOService *resource) {
         const bool mouseStarted=mouse && mouse->metaCast("IOHIDDevice") && mouse->init() && mouse->attach(resource) && mouse->start(resource);
         printf("opi5: hid: mouse device %p start %d\n",static_cast<void *>(mouse),mouseStarted);
         if(!mouseStarted && mouse){mouse->detach(resource);OSSafeReleaseNULL(mouse);}
+    }
+    // Built-in LIS2DW12 accelerometer device (0xFF00:3 + Sensor 0x20:0x453..0x455) for native iPadOS auto-rotation.
+    unsigned accelOn=1;
+    PE_parse_boot_argn("fydetab-accel",&accelOn,sizeof(accelOn));
+    if(started && accelOn) {
+        printf("fydetab: hid: kernel sensor personality %d\n",addKernelSensorPersonality());
+        IOService *accel=native_hid_accel_allocate();
+        const bool accelStarted=accel && accel->metaCast("IOHIDDevice") && accel->init() && accel->attach(resource) && accel->start(resource);
+        printf("fydetab: hid: accel device %p start %d\n",static_cast<void *>(accel),accelStarted);
+        if(!accelStarted && accel){accel->detach(resource);OSSafeReleaseNULL(accel);}
     }
     // The devices live for the boot: their service attachment and timer stay genuine live objects.
     native_hid_stage=3;

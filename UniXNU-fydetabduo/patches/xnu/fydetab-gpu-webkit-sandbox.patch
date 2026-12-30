@@ -1,0 +1,253 @@
+Allow sandboxed Metal clients (e.g. com.apple.WebKit.GPU) on NativeSandboxGrantProcess
+services (MaliService / AGXAccelerator) to pass per-task MIG kobject filtering for:
+  1. IOConnectMapMemory64 / IOConnectUnmapMemory64 (MIG 2863/2864, 2819/2853) on granted
+     IOUserClients (fixes VK_ERROR_OUT_OF_HOST_MEMORY in panvk_priv_bo_create).
+  2. Self-task mach_vm_* / vm_* introspection & mapping RPCs (strictly curtask only,
+     needed for IOSurface import and non-coherent Mali sys_dcache_flush).
+  3. Read-only CTL_HW/{HW_PAGESIZE,HW_MEMSIZE} sysctl queries (fixes getpagesize()=-1
+     rejecting all IOSurfaces in com.apple.WebKit.GPU).
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4362,6 +4362,21 @@
+ 	return false;
+ }
+ 
++extern "C" bool
++fydetab_gpu_connect_granted_and_release(io_object_t obj)
++{
++	bool granted = false;
++	if (obj) {
++		IOUserClient *uc = OSDynamicCast(IOUserClient, (OSObject *)obj);
++		IOService *prov = uc ? uc->getProvider() : nullptr;
++		if (prov && native_sandbox_grant(prov)) {
++			granted = true;
++		}
++		iokit_remove_connect_reference(obj);
++	}
++	return granted;
++}
++
+ kern_return_t
+ is_io_service_open_extended(
+ 	io_object_t _service,
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -130,6 +130,27 @@
+ 	return iokit_lookup_io_object(port, IKOT_IOKIT_CONNECT);
+ }
+ 
++extern boolean_t fydetab_gpu_connect_granted_and_release(io_object_t obj);
++boolean_t fydetab_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
++
++boolean_t
++fydetab_kobj_map_grant(
++	ipc_port_t      port,
++	mach_msg_id_t   msgh_id)
++{
++	if (port == IP_NULL || ip_kotype(port) != IKOT_IOKIT_CONNECT) {
++		return FALSE;
++	}
++	if (msgh_id != 2863 && msgh_id != 2864 && msgh_id != 2819 && msgh_id != 2853) {
++		return FALSE;
++	}
++	io_object_t obj = iokit_lookup_connect_port(port);
++	if (!obj) {
++		return FALSE;
++	}
++	return fydetab_gpu_connect_granted_and_release(obj);
++}
++
+ MIGEXTERN io_object_t
+ iokit_lookup_ident_port(
+ 	ipc_port_t      port)
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -484,9 +484,111 @@
+  *	Conditions:
+  *		Nothing locked.
+  */
++#if CONFIG_MACF
++extern boolean_t fydetab_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
++extern void proc_selfname(char *buf, int size);
++extern int proc_selfpid(void);
++
++static boolean_t
++fydetab_self_vm_kobj_grant(ipc_port_t port, task_t curtask, int msgh_id)
++{
++	if (port == IP_NULL || curtask == TASK_NULL) {
++		return FALSE;
++	}
++	switch (msgh_id) {
++	case 3802: /* vm_deallocate */
++	case 3809: /* vm_read_overwrite */
++	case 3822: /* vm_region_recurse_64 */
++	case 3824: /* vm_region_64 */
++	case 4801: /* mach_vm_deallocate */
++	case 4806: /* mach_vm_inherit */
++	case 4808: /* mach_vm_read_overwrite */
++	case 4813: /* mach_vm_remap */
++	case 4815: /* mach_vm_region_recurse */
++	case 4816: /* mach_vm_region */
++	case 4821: /* mach_vm_remap_new */
++	case 4822:
++	case 4823:
++	case 4824:
++	case 4825:
++		break;
++	default:
++		return FALSE;
++	}
++	boolean_t ok = FALSE;
++	ip_mq_lock(port);
++	if (ip_active(port)) {
++		ipc_kobject_type_t kotype = ip_kotype(port);
++		if ((kotype == IKOT_TASK_CONTROL || kotype == IKOT_TASK_READ) &&
++		    ipc_kobject_get_locked(port, kotype) == (ipc_kobject_t)curtask) {
++			ok = TRUE;
++		}
++	}
++	ip_mq_unlock(port);
++	return ok;
++}
++
++static void
++fydetab_extract_matching_tokens(
++	const mach_msg_header_t *req_hdr,
++	const void              *req_data,
++	const void              *req_trailer,
++	char                    *out,
++	size_t                   out_size)
++{
++	if (!out || out_size == 0) {
++		return;
++	}
++	out[0] = '\0';
++	if (!req_hdr || !req_data || !req_trailer ||
++	    (req_hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
++	    req_hdr->msgh_size <= sizeof(mach_msg_header_t) + 12) {
++		return;
++	}
++	uintptr_t ustart = (uintptr_t)req_data;
++	uintptr_t uend = (uintptr_t)req_trailer;
++	if (uend <= ustart || (uend - ustart) < 12) {
++		return;
++	}
++	uint32_t cnt = 0;
++	memcpy(&cnt, (const uint8_t *)req_data + 8, sizeof(cnt));
++	size_t avail = (size_t)(uend - ustart - 12);
++	if (cnt > avail) {
++		cnt = (uint32_t)avail;
++	}
++	if (cnt > 256) {
++		cnt = 256;
++	}
++	const uint8_t *p = (const uint8_t *)req_data + 12;
++	size_t at = 0;
++	size_t i = 0;
++	while (i < cnt && at + 2 < out_size) {
++		size_t start = i;
++		while (i < cnt && ((p[i] >= 'A' && p[i] <= 'Z') ||
++		    (p[i] >= 'a' && p[i] <= 'z') || (p[i] >= '0' && p[i] <= '9') ||
++		    p[i] == '_' || p[i] == '-' || p[i] == '.')) {
++			i++;
++		}
++		size_t len = i - start;
++		if (len >= 3) {
++			if (at > 0 && at + 2 < out_size) {
++				out[at++] = ',';
++			}
++			for (size_t k = 0; k < len && at + 1 < out_size; k++) {
++				out[at++] = (char)p[start + k];
++			}
++		}
++		if (i < cnt) {
++			i++;
++		}
++	}
++	out[at] = '\0';
++}
++#endif /* CONFIG_MACF */
++
+ static kern_return_t
+ ipc_kobject_server_internal(
+-	__unused ipc_port_t port,
++	ipc_port_t port,
+ 	ipc_kmsg_t          request,
+ 	ipc_kmsg_t          *replyp)
+ {
+@@ -597,12 +699,55 @@
+ 	    idx != KOBJ_IDX_NOT_SET &&
+ 	    !bitstr_test(filter_mask, idx) &&
+ 	    mac_task_kobj_msg_evaluate != NULL) {
+-		/* Not in filter mask, evaluate policy. */
+-		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+-		    request_msgh_id, idx);
+-		if (kr != KERN_SUCCESS) {
+-			ipc_kobject_set_reply_error_status(reply, kr);
+-			goto skip_kobjcall;
++		if (fydetab_kobj_map_grant(port, request_msgh_id)) {
++			static unsigned map_grant_logged;
++			if (map_grant_logged < 16) {
++				char pname[17] = {};
++				proc_selfname(pname, sizeof(pname));
++				map_grant_logged++;
++				printf("fydetab: kobj grant %s msgid=%d\n", pname, request_msgh_id);
++			}
++		} else if (fydetab_self_vm_kobj_grant(port, curtask, request_msgh_id)) {
++			/* Self-task mach_vm_* / vm_* introspection & mapping for sandboxed Metal clients. */
++		} else {
++			/* Not in filter mask, evaluate policy. */
++			kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
++			    request_msgh_id, idx);
++			if (kr != KERN_SUCCESS) {
++				static unsigned webkit_deny_logged;
++				static unsigned webkit_deny_other_logged;
++				static unsigned media_deny_logged;
++				char pname[17] = {};
++				proc_selfname(pname, sizeof(pname));
++				bool log_it = false;
++				if (strncmp(pname, "com.apple.WebKit", 16) == 0) {
++					if (request_msgh_id != 3612 && webkit_deny_other_logged < 16) {
++						webkit_deny_other_logged++;
++						log_it = true;
++					} else if (request_msgh_id == 3612 && webkit_deny_logged < 16) {
++						webkit_deny_logged++;
++						log_it = true;
++					}
++				} else if (media_deny_logged < 16 &&
++				    (strcmp(pname, "mediaserverd") == 0 || strcmp(pname, "audiomxd") == 0 ||
++				     strcmp(pname, "tccd") == 0 || strcmp(pname, "mediaplaybackd") == 0 ||
++				     strcmp(pname, "replayd") == 0)) {
++					media_deny_logged++;
++					log_it = true;
++				}
++				if (log_it) {
++					char match[96] = {};
++					if (request_msgh_id == 2880 || request_msgh_id == 2881) {
++						fydetab_extract_matching_tokens(req_hdr, req_data, req_trailer, match, sizeof(match));
++					}
++					printf("fydetab: kobj deny %s pid=%d msgid=%d kotype=%u kr=%#x%s%s\n",
++					    pname, proc_selfpid(), request_msgh_id,
++					    port != IP_NULL ? (unsigned)ip_kotype(port) : 0u, kr,
++					    match[0] ? " match=" : "", match);
++				}
++				ipc_kobject_set_reply_error_status(reply, kr);
++				goto skip_kobjcall;
++			}
+ 		}
+ 	}
+ #endif /* CONFIG_MACF */
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1770,7 +1770,9 @@
+ 	lck_rw_done(&sysctl_geometry_lock);
+ 
+ #if CONFIG_MACF
+-	if (!from_kernel) {
++	if (!from_kernel &&
++	    !(req->newptr == USER_ADDR_NULL && namelen >= 2 && name[0] == CTL_HW &&
++	    (name[1] == HW_PAGESIZE || name[1] == HW_MEMSIZE))) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+ 		    namestring,
+ 		    name,

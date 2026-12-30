@@ -1,0 +1,91 @@
+--- a/include/xf86drm.h
++++ b/include/xf86drm.h
+@@ -147,9 +147,16 @@
+ 
+ /* ---- 垫片自己的接口（不是 libdrm 的） ---- */
+ 
++/* Virtual sentinel render fd: avoids open("/dev/null") and fcntl(F_DUPFD_CLOEXEC),
++ * both of which are blocked by strict iOS Seatbelt profiles such as
++ * com.apple.WebKit.GPUProcess.sb. */
++#define DRM_DARWIN_RENDER_FD 0x4d414c49
++
+ /* 把 IOKit 连接（IOServiceOpen 得到的 io_connect_t）包装成一个 fd，之后的 drmIoctl(fd, …) 就走它。
+  * 返回 -1 表示失败（没有 Mali 服务等）。 */
+ int drm_darwin_open_render(void);
++int drm_darwin_dup_render(int fd);
++int drm_darwin_close_render(int fd);
+ 
+ /* os_mmap()/os_munmap() of Mesa (util/os_mman.h) on Darwin: mappings of a DRM fd are buffer objects (IOConnectMapMemory64) or the
+  * flush id page; anything else is the system's mmap/munmap. */
+--- a/drm_darwin.c
++++ b/drm_darwin.c
+@@ -48,8 +48,6 @@
+ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* the tables below; never held across an IOKit call or a wait */
+ static io_connect_t g_conn;
+ static struct mali_dev_info g_info;
+-static dev_t g_null_dev;
+-static ino_t g_null_ino;
+ 
+ static int kr_errno(kern_return_t kr)
+ {
+@@ -166,11 +164,6 @@
+       g_conn = 0;
+       goto out;
+    }
+-   struct stat st;
+-   if (stat("/dev/null", &st) == 0) {
+-      g_null_dev = st.st_dev;
+-      g_null_ino = st.st_ino;
+-   }
+    ok = 1;
+ out:
+    pthread_mutex_unlock(&g_lock);
+@@ -183,13 +176,26 @@
+       errno = ENODEV;
+       return -1;
+    }
+-   return open("/dev/null", O_RDWR | O_CLOEXEC);
++   return DRM_DARWIN_RENDER_FD;
++}
++
++int drm_darwin_dup_render(int fd)
++{
++   if (fd == DRM_DARWIN_RENDER_FD)
++      return DRM_DARWIN_RENDER_FD;
++   return fcntl(fd, F_DUPFD_CLOEXEC, 3);
++}
++
++int drm_darwin_close_render(int fd)
++{
++   if (fd == DRM_DARWIN_RENDER_FD)
++      return 0;
++   return close(fd);
+ }
+ 
+ static int is_drm_fd(int fd)
+ {
+-   struct stat st;
+-   return fd >= 0 && fstat(fd, &st) == 0 && g_null_ino && st.st_dev == g_null_dev && st.st_ino == g_null_ino;
++   return fd == DRM_DARWIN_RENDER_FD;
+ }
+ 
+ /* ======================================================================================================== time */
+@@ -1309,11 +1315,15 @@
+ 
+ int sysinfo(struct sysinfo *info)
+ {
++   memset(info, 0, sizeof(*info));
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+-   if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) != 0)
+-      return -1;
+-   memset(info, 0, sizeof(*info));
++   if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) != 0 || mem == 0) {
++      int mib[2] = {CTL_HW, HW_MEMSIZE};
++      len = sizeof(mem);
++      if (sysctl(mib, 2, &mem, &len, NULL, 0) != 0 || mem == 0)
++         mem = 4ULL * 1024 * 1024 * 1024;
++   }
+    info->totalram = (unsigned long)mem;
+    info->freeram = (unsigned long)(mem / 2); /* PanVK only looks at totalram */
+    info->mem_unit = 1;

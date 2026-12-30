@@ -39,5 +39,25 @@
 			reg = <0 0xfe2c0000 0 0x4000>;
 			status = "okay";
 		};
+
+		// AP6275P (BCM43752A2) on PCIe2x1l2 (segment 4). FydetabWifi addresses it by fixed
+		// physical PCIe apertures, so this node carries no reg and no interrupts. It must exist
+		// in the Apple device tree because com.apple.wifid.plist sets _LimitLoadToDeviceTree=["wlan"].
+		wlan {
+			compatible = "brcm,bcm4329-fmac";
+			device_type = "wlan";
+			unixnu,adt-name = "wlan";
+		};
+
+		// AP6275P H4 over UART9 M2. Only the opt-in resident worker
+		// publishes a live IOService after patch and address verification.
+		bluetooth {
+			compatible = "brcm,bcm4362a2";
+			device_type = "bluetooth";
+			unixnu,adt-name = "bluetooth";
+			transport-encoding = <1>;
+			transport-speed = <1500000>;
+			status = "okay";
+		};
 	};
 };

@@ -1,0 +1,19 @@
+Allow a native IOKit service whose NativeSandboxGrantProcess property contains
+the "*" or "ALL" wildcard token (such as MaliService / AGXAccelerator with
+mali-grant=ALL mali-plugin-grant=ALL) to grant user-client opens to any process
+(including MobileSafari, com.apple.WebKit.GPU, MobileSlideShow, InputUI,
+mediaserverd, and third-party apps), while services with an explicit comma list
+(e.g. Evb10Audio) remain strictly restricted to their listed process names.
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4349,6 +4349,9 @@
+ 		while (at[length] && at[length] != ',') {
+ 			++length;
+ 		}
++		if ((length == 1 && at[0] == '*') || (length == 3 && 0 == strncmp(at, "ALL", 3))) {
++			return true;
++		}
+ 		/* A process name holds 16 characters, so a longer entry is compared by its first 16. */
+ 		if (length && 0 == strncmp(name, at, length < sizeof(name) - 1 ? length : sizeof(name) - 1)
+ 		    && (length >= sizeof(name) - 1 || name[length] == 0)) {

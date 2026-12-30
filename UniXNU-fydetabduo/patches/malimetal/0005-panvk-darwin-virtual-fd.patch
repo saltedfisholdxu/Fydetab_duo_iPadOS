@@ -1,0 +1,69 @@
+--- a/src/panfrost/lib/kmod/pan_kmod_backend.h
++++ b/src/panfrost/lib/kmod/pan_kmod_backend.h
+@@ -30,8 +30,13 @@
+ static inline void
+ pan_kmod_dev_cleanup(struct pan_kmod_dev *dev)
+ {
+-   if (dev->flags & PAN_KMOD_DEV_FLAG_OWNS_FD)
++   if (dev->flags & PAN_KMOD_DEV_FLAG_OWNS_FD) {
++#ifdef __APPLE__
++      drm_darwin_close_render(dev->fd);
++#else
+       close(dev->fd);
++#endif
++   }
+ 
+    util_dynarray_fini(&dev->pending_bo_syncs.array);
+    util_sparse_array_finish(&dev->handle_to_bo.array);
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -86,7 +86,11 @@
+ 
+    version = drmGetVersion(fd);
+    if (!version) {
++#ifdef __APPLE__
++      drm_darwin_close_render(fd);
++#else
+       close(fd);
++#endif
+       return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                           "failed to query kernel driver version for device %s",
+                           path);
+@@ -94,7 +98,11 @@
+ 
+    if (strcmp(version->name, "panfrost") && strcmp(version->name, "panthor")) {
+       drmFreeVersion(version);
++#ifdef __APPLE__
++      drm_darwin_close_render(fd);
++#else
+       close(fd);
++#endif
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+    }
+ 
+@@ -111,7 +119,11 @@
+    device->kmod.dev = pan_kmod_dev_create(fd, flags, &instance->kmod.allocator);
+ 
+    if (!device->kmod.dev) {
++#ifdef __APPLE__
++      drm_darwin_close_render(fd);
++#else
+       close(fd);
++#endif
+       return panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+                           "cannot create device");
+    }
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -396,7 +396,11 @@
+       .priv = &device->vk.alloc,
+    };
+    device->kmod.dev = pan_kmod_dev_create(
++#ifdef __APPLE__
++      drm_darwin_dup_render(physical_device->kmod.dev->fd),
++#else
+       os_dupfd_cloexec(physical_device->kmod.dev->fd),
++#endif
+       physical_device->kmod.dev->flags, &device->kmod.allocator);
+ 
+    if (!device->kmod.dev) {

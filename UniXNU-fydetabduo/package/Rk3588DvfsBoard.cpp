@@ -10,6 +10,7 @@
 
 extern "C" volatile uint32_t native_usb_hid_reports __attribute__((weak_import));
 extern "C" volatile uint32_t native_touch_hid_reports __attribute__((weak_import));
+extern "C" volatile uint32_t native_rotation_activity __attribute__((weak_import));
 
 extern "C" {
 const Rk3588DvfsRail rk3588_dvfs_rails[] = {
@@ -24,6 +25,9 @@ unsigned rk3588_dvfs_activity(void) {
     unsigned n = 0;
     if (&native_usb_hid_reports) n += native_usb_hid_reports;
     if (&native_touch_hid_reports) n += native_touch_hid_reports;
+    // A rotation starts before the first swap. Continuous video and a
+    // stationary accelerometer must still be allowed to idle.
+    if (&native_rotation_activity) n += __atomic_load_n(&native_rotation_activity, __ATOMIC_RELAXED);
     return n;
 }
 }

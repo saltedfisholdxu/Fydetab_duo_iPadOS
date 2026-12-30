@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../Gpt.h"
+#include "../PackedSeed.h"
 #include "../RootManifest.h"
 #include "../SdmmcHost.h"
 
@@ -320,6 +321,81 @@ int main() {
   host.clearWriteRange();
   assert(host.writeBlocks(200, 1, pattern) == sdmmc::kErrWriteDenied);
 
-  printf("PASS: test-sdmmc-host (init, CSD v2, 4-bit HS, PIO, 32-bit IDMAC DMA + FBE fallback, write gate)\n");
+  // PackedSeed (DBRDISK1 32 GiB + legacy raw 2 GiB + rejection cases)
+  {
+    auto put32 = [](std::vector<uint8_t> &v, size_t off, uint32_t x) { memcpy(&v[off], &x, 4); };
+    auto put64 = [](std::vector<uint8_t> &v, size_t off, uint64_t x) { memcpy(&v[off], &x, 8); };
+
+    // 1. Valid 32 GiB DBRDISK1 with 2 extents: offset 0 (4 KiB NXSB) and offset 84 MiB (4 KiB)
+    constexpr uint64_t k32G = 32ull << 30;
+    constexpr uint64_t kExt1Off = 84ull << 20;
+    std::vector<uint8_t> dbr(32 + 2 * 16 + 2 * 4096, 0);
+    memcpy(&dbr[0], "DBRDISK1", 8);
+    put32(dbr, 8, 1);
+    put32(dbr, 12, 4096);
+    put64(dbr, 16, k32G);
+    put64(dbr, 24, 2);
+    put64(dbr, 32, 0);
+    put64(dbr, 40, 4096);
+    put64(dbr, 48, kExt1Off);
+    put64(dbr, 56, 4096);
+    // Block 0 NXSB: 4096-byte blocks, 8388608 blocks = 32 GiB, xp_desc ending at 83.95 MiB
+    const size_t b0 = 64;
+    memcpy(&dbr[b0 + 32], "NXSB", 4);
+    put32(dbr, b0 + 36, 4096);
+    put64(dbr, b0 + 40, k32G / 4096);
+    put32(dbr, b0 + 104, 188);
+    put32(dbr, b0 + 108, 18448);
+    put64(dbr, b0 + 112, 21304);
+    put64(dbr, b0 + 120, 2079);
+    dbr[b0 + 4096 + 7] = 0x5c;
+
+    sdmmc::SeedInfo info;
+    assert(sdmmc::parseSeed(dbr.data(), dbr.size(), 64ull << 30, info));
+    assert(info.packed);
+    assert(info.apfsBlock == 4096);
+    assert(info.apfsCount == (k32G / 4096));
+    assert(info.containerBytes == k32G);
+    assert(info.extentCount == 2);
+    assert(info.maxExtentEnd == kExt1Off + 4096);
+    assert(info.zeroEndBytes == kExt1Off + 4096 + (16ull << 20));
+    unsigned seenExt = 0;
+    uint8_t marker = 0;
+    assert(sdmmc::forEachSeedExtent(dbr.data(), info, [&](uint64_t off, const uint8_t *data, uint64_t len) {
+      if (seenExt == 0) { assert(off == 0 && len == 4096); }
+      if (seenExt == 1) { assert(off == kExt1Off && len == 4096); marker = data[7]; }
+      seenExt++;
+      return true;
+    }));
+    assert(seenExt == 2 && marker == 0x5c);
+
+    // Must reject when maxContainerBytes < 32 GiB (e.g. old 8 GiB cap)
+    assert(!sdmmc::parseSeed(dbr.data(), dbr.size(), 8ull << 30, info));
+
+    // Must reject mismatched container vs logical size
+    auto badSize = dbr;
+    put64(badSize, b0 + 40, (2ull << 30) / 4096);
+    assert(!sdmmc::parseSeed(badSize.data(), badSize.size(), 64ull << 30, info));
+
+    // Must reject overlapping / unsorted extents
+    auto badOrder = dbr;
+    put64(badOrder, 48, 0);
+    assert(!sdmmc::parseSeed(badOrder.data(), badOrder.size(), 64ull << 30, info));
+
+    // Must reject trailing bytes
+    auto badTrail = dbr;
+    badTrail.push_back(0);
+    assert(!sdmmc::parseSeed(badTrail.data(), badTrail.size(), 64ull << 30, info));
+
+    // 2. Legacy raw 2 GiB NXSB seed still accepted
+    std::vector<uint8_t> raw2g(2 * 4096, 0);
+    memcpy(&raw2g[32], "NXSB", 4);
+    put32(raw2g, 36, 4096);
+    put64(raw2g, 40, (2ull << 30) / 4096);
+    assert(sdmmc::parseSeed(raw2g.data(), raw2g.size(), 64ull << 30, info));
+    assert(!info.packed && info.containerBytes == (2ull << 30) && info.zeroEndBytes == (64ull << 20));
+  }
+
+  printf("PASS: test-sdmmc-host (init, CSD v2, 4-bit HS, PIO, 32-bit IDMAC DMA + FBE fallback, write gate, PackedSeed 32G)\n");
   return 0;
 }

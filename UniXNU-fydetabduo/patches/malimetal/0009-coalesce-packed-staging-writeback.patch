@@ -1,0 +1,117 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer_texture.rs b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+--- a/crates/metal2vulkan-runtime/src/buffer_texture.rs
++++ b/crates/metal2vulkan-runtime/src/buffer_texture.rs
+@@ -873,6 +873,95 @@
+     Ok(texels.texture(descriptor, layout, id_use))
+ }
+ 
++// PanVK records at least one compute dispatch per buffer copy region. Merge
++// adjacent rows within a slice only when no padding would be overwritten.
++// Both offsets already include their respective allocation and texture bases.
++fn staging_writeback(layout: &BufferLayout, start: u64, at: u64) -> Vec<vk::BufferCopy> {
++    let (runs, size) = if layout.row_pitch == layout.row_bytes {
++        (1, layout.row_bytes * layout.rows)
++    } else {
++        (layout.rows, layout.row_bytes)
++    };
++    let rows = (0..layout.slices).flat_map(|slice| {
++        (0..runs).map(move |row| slice * layout.slice_pitch + row * layout.row_pitch)
++    });
++    rows.map(|row| vk::BufferCopy {
++        src_offset: start + row,
++        dst_offset: at + row,
++        size,
++    })
++    .collect()
++}
++
++#[cfg(test)]
++mod staging_tests {
++    use super::*;
++
++    #[test]
++    fn rotated_panel_is_one_contiguous_copy() {
++        for (width, rows) in [(1600, 2560), (2560, 1600), (2560, 564)] {
++            let pitch = width * 4;
++            let layout = BufferLayout {
++                offset: 512,
++                row_pitch: pitch,
++                slice_pitch: pitch * rows,
++                row_bytes: pitch,
++                rows,
++                slices: 1,
++            };
++            let regions = staging_writeback(&layout, 256, 4608);
++            assert_eq!(regions.len(), 1);
++            let r = &regions[0];
++            assert_eq!(
++                (r.src_offset, r.dst_offset, r.size),
++                (256, 4608, pitch * rows)
++            );
++        }
++    }
++
++    #[test]
++    fn staging_matches_row_copies_including_padding_and_guards() {
++        for bytes in [1, 4, 63, 256] {
++            for rows in [1, 2, 17] {
++                for gap in [0, 1, 16] {
++                    for tail in [0, 32] {
++                        let pitch = bytes + gap;
++                        let slice = pitch * rows + tail;
++                        let layout = BufferLayout {
++                            offset: 512,
++                            row_pitch: pitch,
++                            slice_pitch: slice,
++                            row_bytes: bytes,
++                            rows,
++                            slices: 3,
++                        };
++                        let (start, at) = (256, 4608);
++                        let span = layout.end() - layout.offset;
++                        let src: Vec<_> = (0..start + span).map(|i| (i % 251) as u8).collect();
++                        let mut expected = vec![255; (at + span + 96) as usize];
++                        let mut actual = expected.clone();
++                        for layer in 0..layout.slices {
++                            for row in 0..rows {
++                                let i = layer * slice + row * pitch;
++                                for n in i..i + bytes {
++                                    expected[(at + n) as usize] = src[(start + n) as usize];
++                                }
++                            }
++                        }
++                        for region in staging_writeback(&layout, start, at) {
++                            let dst = region.dst_offset as usize;
++                            let from = region.src_offset as usize;
++                            let len = region.size as usize;
++                            actual[dst..dst + len].copy_from_slice(&src[from..from + len]);
++                        }
++                        assert_eq!(actual, expected);
++                    }
++                }
++            }
++        }
++    }
++}
++
+ impl Texels {
+     /// The texels of a texture of `descriptor` that `placed` lays out in `buffer`, `texel_bytes`
+     /// each: for the GPU at its GPU layout, for the CPU at its CPU one.
+@@ -1277,16 +1366,7 @@
+             .device()
+             .own_buffer(span.next_multiple_of(4), options)?;
+         let (_, start) = buffer.at(0);
+-        let rows = (0..layout.slices).flat_map(|slice| {
+-            (0..layout.rows).map(move |row| slice * layout.slice_pitch + row * layout.row_pitch)
+-        });
+-        let back = rows
+-            .map(|row| vk::BufferCopy {
+-                src_offset: start + row,
+-                dst_offset: at + row,
+-                size: layout.row_bytes,
+-            })
+-            .collect();
++        let back = staging_writeback(layout, start, at);
+         Ok(ShadowStaging {
+             into: vk::BufferCopy {
+                 src_offset: at,

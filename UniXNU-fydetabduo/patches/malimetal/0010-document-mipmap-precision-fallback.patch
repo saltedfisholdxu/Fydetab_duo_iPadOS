@@ -1,0 +1,14 @@
+diff --git a/docs/API.md b/docs/API.md
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -1119,6 +1119,10 @@
+   device's linear blit of the one above, which on the check's inputs lay within 1 unit in the last
+   place (2 for 32-bit float) of an Apple M3 Max's or an Apple M4's answer, not at either's exactly;
+   other inputs are not checked.
++- `metal2vulkan-degrade-mipmaps-box-filter` (precision). `MipmapsBoxFilter`:
++  For formats without a measured reference or outside the measured spread, the
++  bridge can use the device's linear blit to generate each mip level. Rounding
++  can differ from the box filter on Apple's GPUs.
+ - `metal2vulkan-degrade-heap-depth-stencil-apart` (precision). `HeapDepthStencilApart`: A depth or
+   stencil texture made in a heap on a device whose driver lays depth and stencil images apart from
+   the memory they are bound to that no shadow of the heap's bytes serves: a multisampled texture,
