@@ -18,6 +18,8 @@
 
 ### Discovery and audio checks
 
+The short accidental startup `boot-80` selected Bluetooth and VENC. Lines 516–517 confirm 508 patch records in 1,393 ms and line 1033 shows the channel connection. At lines 1089–1090, both `inqCmd` and `leScanCmd` were zero. The two vendor command failures in that sample do not measure discovery latency. Exclude this boot from the [microphone comparison](PDM_MICROPHONE.md#boot-79-evidence).
+
 The new `inquiry` line separates complete requests sent to the UART, Command Status acceptance/rejection, cancel requests, successful/failed cancellation, and Inquiry Complete events (including failures). A successful cancellation can end a query without a completion event. `reqMs` and `maxResp` describe the last request. `leOn`, `leOff` and `leDup` describe requested scan settings. Check `txLost` and `lostSync` before using these counters. The H4 pump forwards the original traffic without modifying scan parameters or retrying vendor commands.
 
 The worker records the first occurrence of each discovery event after a drain, adding at most nine snapshots per session. `upMs` is the sampling time in milliseconds since boot. Multiple events can arrive in one drain. Use a sample with `sent=1` to identify a first-round outcome. Later cumulative counts alone cannot assign an outcome to that round. A new channel starts its own five-second reporting timer.

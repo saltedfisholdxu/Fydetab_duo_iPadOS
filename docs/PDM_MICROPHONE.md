@@ -6,18 +6,30 @@ PDM1 capture (`gain=16x` with soft limiter) is now enabled **by default** in `Fy
 
 ## Record and play back in Safari
 
-For microphone tests alone, the `boot-78` card is sufficient. For a combined test, install the ESP with the [corrected Photos counters](SCREEN_RECORDING.md#boot-78-on-21h461) before starting. Start a fresh **9 · iPadOS (Mic A/B) → VENC only** session. Avoid **6 · Reset Data**. Disconnect headsets, set a moderate speaker volume and close any restored microphone tabs. Leave Photos closed and skip screen recording. This separates live input from the recorder and the delayed Photos import.
+**Safari capture worked on [boot 79](#boot-79-evidence).** Use the following sequence to check for a regression. Start a fresh **9 · iPadOS (Mic A/B) → VENC only** session. Avoid **6 · Reset Data**. Disconnect headsets, set a moderate speaker volume and close any restored microphone tabs. Leave Photos closed and skip screen recording. This separates live input from the recorder and the delayed Photos import.
 
 1. Open the [WebRTC audio meter](https://webrtc.github.io/samples/src/content/getusermedia/volume/) first. Tap **Start** and allow microphone access. Watch **Instant** in quiet, then gently rustle a tissue near the tablet for 10 seconds. Note the response, microphone indicator and any error. Tap **Stop** if available, close the tab and **wait 15 seconds** for a HAL report.
 2. Open [MDN Web Dictaphone](https://mdn.github.io/dom-examples/media/web-dictaphone/) in a new tab. The page requests the microphone on load. Note the permission prompt, indicator and waveform. Allow microphone access only. Close either page if it asks for camera access or an upload.
 3. Tap **Record** and note whether **Stop** becomes available. If it does, speak a short, non-sensitive phrase for 5–10 seconds, then tap **Stop**. If prompted, accept the default clip name. Note whether a player appears. Try **▶** and check the timer and sound separately. Record any error text.
 4. **Close the tab** and check that the microphone indicator goes away. **Stop** and **Delete** leave the microphone track open in the reviewed script. **Wait another 15 seconds**. Only then, optionally try the [existing recording in Photos](SCREEN_RECORDING.md). Return the boot log and observations only.
 
-The [deployed script](https://mdn.github.io/dom-examples/media/web-dictaphone/scripts/app.js) reviewed on 2026-12-29 (SHA-256 prefix `7e5bea956d12`) requests `audio: true`, lets `MediaRecorder` select the encoding and plays a temporary Blob URL with the recorder's own MIME type. This follows [WebKit's local preview example](https://webkit.org/blog/11353/mediarecorder-api/). The reviewed code has no audio upload or persistent save step. Loading the page contacts GitHub Pages over HTTPS, and its code can change. For an offline trial disconnect networking after loading, keep the tab open without refreshing, then close it before reconnecting. Avoid private speech throughout. Recording and playback in this page still need verification on the port.
+The [deployed script](https://mdn.github.io/dom-examples/media/web-dictaphone/scripts/app.js) reviewed on 2026-12-29 (SHA-256 prefix `7e5bea956d12`) requests `audio: true`, lets `MediaRecorder` select the encoding and plays a temporary Blob URL with the recorder's own MIME type. This follows [WebKit's local preview example](https://webkit.org/blog/11353/mediarecorder-api/). The reviewed code has no audio upload or persistent save step. Loading the page contacts GitHub Pages over HTTPS, and its code can change. For an offline trial disconnect networking after loading, keep the tab open without refreshing, then close it before reconnecting. Avoid private speech throughout.
 
 The meter checks live input without creating a clip. A response establishes capture on that site only. A steady `0.00` can also reflect display rounding. Compare the HAL counters across the two tests. The microphone track can start before **Record**, so a clean clip cannot rule out a transient during the initial 200 ms of capture.
 
 ## Safari recording with Bluetooth on and off
+
+### Boot 79 evidence
+
+On 2026-12-30 the tester reported that both **Instant** and **Slow** moved on the WebRTC meter and that Web Dictaphone recorded sound. The [existing screen recording in Photos](SCREEN_RECORDING.md) still showed one image while scrubbing.
+
+- In `boot-79.log`, L369 and L556 show the same 16× gain, PDM tracing, Bluetooth off and VENC on as boot 78. AVE2 was ready at L303. No encoder session opened in this log. Safari opened a GPU connection at L3092. An early audio session ended at L4761 with zero receiver reads.
+- L6046–6345 show two PDM1 sessions totaling 650,628 frames. L6463–7870 show a third with 2,742,930 frames. The receiver stopped after **3,393,558 frames** (70.70 s at 48 kHz) with three starts, three stops, zero failures, no overruns or underruns and `active=0`. Photos opened its first logged GPU connection later at L8049.
+- The HAL totals at L7768 remained unchanged through L9199. Of 3,391,960 requested frames, 3,386,817 hit the ring (99.85%) and 3,262,037 were nonzero. The misses were `before=3091 after=772 invalid=1280`. These device-wide totals cannot assign sessions to tabs or measure clip duration. The mix peak rose from 8,748 to 13,031 (L6786, L6910), but the source of that audio is unknown.
+
+The short `boot-80.log` matches the reported accidental startup. L567 shows Bluetooth and VENC enabled. The log ends at L1093 without a Safari GPU connection, HAL totals or a capture session. Exclude it from Bluetooth comparisons.
+
+VENC can be enabled during successful capture. Boot 78 included a prior screen recording and skipped the meter, so the change in outcome does not isolate either factor. If the failure recurs, try Web Dictaphone first on a fresh boot, before opening the meter. Compare with the same page on the same build after a short screen recording with its microphone off. Keep Bluetooth off and note any microphone permission prompt and the delay after stopping the recording.
 
 ### Boot 78 evidence
 

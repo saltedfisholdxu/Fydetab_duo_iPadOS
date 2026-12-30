@@ -43,21 +43,38 @@ The `tl sync` samples at lines 5443 and 5512 bracket the encoder stop. Lines 755
 
 The Photos-specific `vkpipe` report at line 6844 predates the rename. Its `failed=46700` field contains total pipeline creation time in microseconds. The boot 78 logger read slot 1 as failures and provided eight words for ten bridge counters. The [plug-in build script](../UniXNU-fydetabduo/scripts/malimetal/build-plugin-and-esp.sh) now reserves ten words and reads failures from slot 4. A [host test](../UniXNU-fydetabduo/tests/test-photos-metal-stats.py) checks the generated report. This corrects the telemetry for future builds. The cause of the spinner remains open.
 
-In that old format, `msg info` printed slot 4. It was zero in all eight samples (lines 6685–6991), all before the rename. After Photos creates its Metal device, the worker samples every fifth iteration of a 40-iteration loop with a one-second sleep. It gives no pipeline result for later playback. For the next test, keep Photos closed until ready to play the existing clip.
+In that old format, `msg info` printed slot 4. It was zero in all eight samples (lines 6685–6991), all before the rename. After Photos creates its Metal device, the worker samples every fifth iteration of a 40-iteration loop with a one-second sleep. It gives no pipeline result for later playback. Boot 79 used the corrected counter layout.
+
+## Boot 79 playback evidence
+
+The existing recording was still visible after reboot. Play and Pause responded, but scrubbing showed the same image throughout. Safari video playback worked according to the tester. The logs do not identify which web samples played or whether the Photos timer advanced. There was no new AVE2 recording. Both the WebRTC meter and Web Dictaphone worked on [this boot](PDM_MICROPHONE.md#boot-79-evidence). The short Bluetooth-on boot 80 had no matching test activity.
+
+| Local boot-79.log lines | Observation |
+| --- | --- |
+| 113, 303, 6469, 7706–7710, 8049 | Bluetooth was off, tracing and VENC were on. AVE2 was ready. PID 340 of `mediaplaybackd` opened a GPU connection before Photos did. |
+| 8132–8746 | All eight corrected Photos GPU reports showed `failed=0`. The last reported eight pipeline creations totaling 31 ms. This measures pipeline creation only. |
+| 8364, 8601, 9074 | PIDs 340, 393 and 405 of `mediaplaybackd` each exited with SIGKILL and `reason=2/0x9`. The third exit followed the final Photos counter report. |
+| 9078, 9292, 9332 | PID 443 started before shutdown and exited with signal and code 0 during shutdown. |
+
+On this XNU build, namespace 2 is `OS_REASON_SIGNAL`. Boot 76 recorded a different reason, `1/0x7` (Jetsam per-process limit). The three signals predate shutdown. Boot 79 cannot identify their senders or tie them to specific controls or files. The 66 AVE2 writes in boot 78 do not establish the saved track's sample count, timing, image changes or decoder output.
 
 ## Trace the import on the next hardware boot
 
-Use the ESP with the corrected Photos counters. Keep the existing clip and skip screen recording. Choose **#9 · iPadOS (Mic A/B) → VENC only**. Avoid **#6 Reset Data**.
+Use the diagnostic ESP with the activity counters. Select **9 · iPadOS (Mic A/B) → VENC only** and avoid **6 · Reset Data**. One boot and one `/log` suffice.
 
-1. Keep Photos closed. Follow the [Safari test](PDM_MICROPHONE.md#record-and-play-back-in-safari) with the WebRTC meter first, then Web Dictaphone. Close each test tab and wait 15 seconds before the next step.
-2. Open Photos and look for the same recording after reboot. Note whether it has a thumbnail and duration. Tap Play once as soon as the clip appears. Note whether the timer advances, a frame appears, a spinner persists or an error appears. Record the approximate wait. Keep the clip private and return only the boot log and observations.
-3. If playback stalls, try known-good, silent H.264 MP4 samples in Safari. Check a small 640×360 Constrained Baseline clip and a 1200×1920 High profile clip. Note timer movement and moving frames separately. These checks use different players, profiles and inputs. Success in Safari alone cannot validate the recording or the Photos playback path.
+1. Play the existing clip in Photos first. Note the elapsed timer, picture movement and whether seeking changes the image. If using a local track inspector, check the same clip afterwards. Report video sample count, duration, longest sample and whether widely separated frames differ. A picker may transcode the selected file. Keep the clip private.
+2. With the recording microphone off, record **one** 10-second test. Alternate between two clearly different, non-sensitive screens several times without rotating. Stop and leave the display on for three minutes. Note whether the new clip appears and moves. No microphone retest is required.
+3. Compare the new session's `stopped` counters with the new clip only. If large changes reach the input but playback looks static, check the saved track timing and decode it independently. If the sampled grid stays unchanged across large transitions, inspect the display clone and source synchronization first.
 
-The [photo diagnostic](../UniXNU-fydetabduo/patches/xnu/fydetab-photo-import.patch) runs only with filtered exit tracing. It labels `replayd` as `replay`, `mediaplaybackd` as `writer`, `assetsd` as `assets`, `photolibraryd` as `library` and `MobileSlideShow` as `viewer`. It logs process start/exit and selected write opens, renames, links, clones and unlinks. Only roles, PIDs, operation, file class and numeric results appear. Each role/operation/class has separate limits of eight successes and eight failures.
+The [AVE2 driver](../UniXNU-fydetabduo/package/FydetabVenc/FydetabAve2.cpp) samples a 16×16 grid of luma on the held input surface after each successful sample write and before the callback. The first sample sets a baseline. `y_changed` counts adjacent pairs with any grid difference. `y_major` requires at least 16 of 256 points to differ by 8 or more levels. The grid can miss small changes and does not observe the actual DMA copy. `idr` sums the encoder's IDR flags and `bytes` sums MPP packet sizes before container processing. Only totals are logged. The session clears its grid on stop.
+
+The filtered exit trace checks system-created SIGKILL reason records for `mediaplaybackd`. A complete record can produce `playback-kill` with a target PID, sender PID and fixed role label. Unknown names map to `other`. The sender reflects the context recorded when XNU constructed the reason. It need not be the service that decided to terminate playback. Missing or malformed fields suppress this extra line.
+
+The [photo diagnostic](../UniXNU-fydetabduo/patches/xnu/fydetab-photo-import.patch) runs only with filtered exit tracing. It labels `replayd` as `replay`, `mediaplaybackd` as `writer`, `assetsd` as `assets`, `photolibraryd` as `library` and `MobileSlideShow` as `viewer`. It logs process start/exit and selected write opens, read-only movie opens, renames, links, clones and unlinks. Only roles, PIDs, operation, file class and numeric results appear. Each role/operation/class has separate limits of eight successes and eight failures.
 
 - Look for `kind=movie` (.mov, .mp4, .m4v), then a library handoff or error. A temporary file can be deleted after a successful transfer.
 - `kind=db` covers Photos.sqlite and its WAL and SHM companions. An open does not establish a transaction commit. Record visibility and playback separately.
-- The open probe requires a write, create or truncate flag. It skips read-only opens and does not trace reads, decoder selection or frame presentation. A missing viewer movie open leaves playback unresolved.
+- The original `open` counter covers write, create or truncate flags. The separate `read-open` counter covers read-only movie opens after vnode lookup and authorization. Early lookup failures on read-only opens are invisible. Neither event establishes a read, decoder selection or presentation.
 - Missing rows are inconclusive. Files with other names, already open descriptors, other processes and events after a quota fills can be missed. On a failed lookup, a bounded user-path sample can race a rename. Treat that classification as a hint. The probes do not alter access decisions or stored data.
 
 ## Boot 49 on 21H461
@@ -153,7 +170,7 @@ synthetic fallback frames, user-memory dumps and stack painting.
 
 ### Hardware test
 
-For the immediate [boot 78 follow-up](#trace-the-import-on-the-next-hardware-boot), use the existing clip. The following procedure applies when testing a new capture.
+For the [boot 79 playback follow-up](#trace-the-import-on-the-next-hardware-boot), use entry 9. The following is the broader Bluetooth-on baseline.
 
 1. For the combined baseline select **2 · iPadOS (GUI + Log)**. The early log should read
    `fydetab: profile bt=2 trace=1 venc=1`. This confirms the selected

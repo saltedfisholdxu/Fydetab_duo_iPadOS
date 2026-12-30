@@ -28,8 +28,8 @@ Porting **iPadOS 17.7.11 (21H461, `arm64`, XNU 10063.141.1)** onto the **Fyde In
 | **Hardware Volume Keys, Power, RTC & DVFS** | `FydetabPower` (`SARADC` ch1, `I2C5`/`I2C6`, `SPI2` RK806) + `FydetabHid` + `Rk3588DvfsBoard` | ✅ Verified (`boot-18..23`) | Hardware Vol+/Vol- via RK3588 SARADC v2 ch1 (`16..18 mV` / `415 mV` -> HID Consumer `0xE9`/`0xEA` -> live CoreAudio volume), SBS battery (`0x0b`), SC8886 charger status (`0x6b`), HYM8563 RTC (`0x51`), lock-free RK806 `DEV_OFF` shutdown, and `rk3588-dvfs=6` (A55 + dual-A76 + GPU) |
 | **Wi-Fi** | `FydetabWifi` · AP6275P PCIe Gen1 x1 (`WifiLqm.h` ioctl 386/57/18) | ✅ TCP/IP verified, icon normal on `boot-78` | Full bars on `boot-72`, one bar on `boot-76` despite successful LQM queries on both. On `boot-78`, the kernel accepted RSSI notifications (event 39) at −56 to −52 dBm. The icon recovered, but this run cannot isolate the effect of event 39. |
 | **Rotation, Lid & Backlight** | `LIS2DW12` · Hall `GPIO0_D3` · `PWM14` | ✅ Verified (`boot-47`, `boot-62`) | Native 10 Hz accel-only auto-rotation, full portrait & landscape on-screen keyboards, lid blanking/wake, non-latching zero-brightness guard & charging LED on/off indicator |
-| **Built-in microphone** | [PDM1 and CoreAudio](docs/PDM_MICROPHONE.md) | ⚠️ Capture verified on `boot-56` and `boot-64`. Safari recording still fails. | Speech rose 14.6 dB above quiet at 16× gain on `boot-56`. On `boot-78`, with Bluetooth off, Web Dictaphone showed no waveform and produced no usable clip after screen recording. All ten HAL reports during Safari’s GPU connection were zero. The WebRTC meter was untested. |
-| **Screen recording** | [RKVENC0 + AppleAVE2Driver + QuartzCore GPU clone](docs/SCREEN_RECORDING.md) | ⚠️ Clip visible in Photos, playback stalls | The encoder returned 43, 40 and 66 frames on `boot-73`, `boot-76` and `boot-78` respectively. On `boot-78` the clip appeared after about two minutes. Opening it showed a spinner. The log shows no repeat of the `mediaplaybackd` Jetsam kill seen on `boot-76`. |
+| **Built-in microphone** | [PDM1 and CoreAudio](docs/PDM_MICROPHONE.md) | Safari capture verified on `boot-79` | The WebRTC meter's Instant and Slow readings changed and Web Dictaphone recorded sound. With Bluetooth off and VENC enabled, capture failed after screen recording on `boot-78` and worked without prior recording on `boot-79`. The page sequence also changed. |
+| **Screen recording** | [RKVENC0 + AppleAVE2Driver + QuartzCore GPU clone](docs/SCREEN_RECORDING.md) | ⚠️ Clip visible in Photos, playback stalls | `boot-78` delivered 66 encoded samples. A clip appeared after about two minutes. On `boot-79`, seeking showed one image and `mediaplaybackd` received three SIGKILLs before shutdown. The saved track and termination cause remain unverified. |
 | **Bluetooth** | [AP6275P UART9 + BCM4362A2 + UART.SK](docs/BLUETOOTH_BRINGUP.md) | ✅ Phone pairing verified (`boot-73`) | PatchRAM took 1.39 s. Authentication, SSP and encryption succeeded. The 14 Inquiry commands and six Inquiry Complete events do not explain slow discovery. Bluetooth audio remains unverified. |
 
 ---
@@ -202,7 +202,7 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
 
 ### Testing an existing dual-boot microSD
 
-**No new recording is needed.** The `boot-78` card suffices for a microphone-only trial. For playback, update the ESP once to get the [corrected Photos counters](docs/SCREEN_RECORDING.md#boot-78-on-21h461). Keep the same image for subsequent comparisons.
+**Playback test after boot 79.** Keep the existing clip and install the diagnostic ESP once to collect frame activity and playback events.
 
 Skip the first-install steps below. To install the diagnostic ESP, use the trusted LAN host running
 [`serve-lan-flash.py --esp-only`](UniXNU-fydetabduo/scripts/serve-lan-flash.py).
@@ -214,12 +214,11 @@ the write and readback checks to pass before rebooting.
 curl -fsS http://<HOST_IP>:18765/esp | sudo bash
 ```
 
-1. Start a fresh **9 · iPadOS (Mic A/B)** session. Wait half a second and move down from **Cancel** to **VENC only**. Avoid **6 · Reset Data**. Disconnect headsets, close restored mic tabs and leave Photos closed.
-2. In Safari, start the [WebRTC audio meter](https://webrtc.github.io/samples/src/content/getusermedia/volume/). Note whether **Instant** responds to sound, the mic indicator and any permission errors. Tap **Stop** if available, close the tab and **wait 15 seconds**.
-3. Open [MDN Web Dictaphone](https://mdn.github.io/dom-examples/media/web-dictaphone/) separately. Check the waveform and whether **Record** enables **Stop**. Try to [record and replay a short test phrase](docs/PDM_MICROPHONE.md#record-and-play-back-in-safari). Close the tab and **wait another 15 seconds**.
-4. Now open [the existing clip in Photos](docs/SCREEN_RECORDING.md#trace-the-import-on-the-next-hardware-boot). Note whether it is still present, the timer advances and the picture moves.
+1. Select **9 · iPadOS (Mic A/B)**. Wait half a second, then move down from **Cancel** to **VENC only**. Avoid **6 · Reset Data**.
+2. In Photos play the existing clip and seek. Check timer and image movement separately. Follow the [playback comparison](docs/SCREEN_RECORDING.md#trace-the-import-on-the-next-hardware-boot).
+3. With the recording mic off, record one 10-second clip switching between two different non-sensitive screens. Wait three minutes with the display on, then check the new clip.
 
-If needed, repeat the microphone sequence on the same kernel. **9 → Both off** changes only VENC from **VENC only**. **2 · iPadOS (GUI + Log)** changes only Bluetooth and also supports a separate [pairing test](docs/BLUETOOTH_BRINGUP.md#on-device-pairing-test). Entry 1 also changes tracing and EFI memory settings.
+For a separate [Safari microphone check](docs/PDM_MICROPHONE.md#record-and-play-back-in-safari), use a fresh boot. Compare **9 → Both off** for VENC or **2 · iPadOS (GUI + Log)** for Bluetooth. Entry 2 also supports a [pairing test](docs/BLUETOOTH_BRINGUP.md#on-device-pairing-test).
 
 In FydeOS, use `/log` for a single boot or `/logs` after each pair of consecutive tests. Only the last two boots are included, even if macOS ran between tests. The **VENC only** receipt `BT=off capture-trace=on VENC=on` confirms the flags only. The new diagnostics record counters and selected process and file events without media, paths or device addresses. Keep raw logs on the trusted LAN. Share observations without pairing codes or personal media.
 
