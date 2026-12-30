@@ -5,7 +5,48 @@
 
 using namespace fydetab_wifi;
 
+static void checkRssiEvent() {
+  // Only a successful, live reading on the same association may be published.
+  const RssiLink active{true, 4}, inactive{false, 4}, changed{true, 5};
+  assert(active.accepts(active, 0, -55));
+  assert(active.accepts(active, 0, -60)); // live -60, never the synthesized fallback
+  assert(!active.accepts(active, 1, -60));
+  assert(!active.accepts(active, 0, 0));
+  assert(!active.accepts(active, 0, 256 - 55));
+  assert(!active.accepts(active, 0, -121));
+  assert(!inactive.accepts(active, 0, -55));
+  assert(!active.accepts(inactive, 0, -55));
+  assert(!active.accepts(changed, 0, -55));
+
+  // 21H461 dispatches event 39 only when the payload after ifname is >=184 bytes.
+  assert(kRssiChanged == 39);
+  EventData data;
+  memset(&data, 0xaa, sizeof(data));
+  RssiEvent event{};
+  event.valid = 1;
+  event.rssi = -56;
+  event.txFrames = 123;
+  event.rxFrames = 456;
+  assert(data.pack(&event, sizeof(event)) == 200);
+  uint8_t expected[200] = {'e', 'n', '0'};
+  expected[16] = 1;
+  const int32_t sample = -56;
+  const uint32_t tx = 123, rx = 456;
+  memcpy(expected + 16 + 4, &sample, 4);
+  memcpy(expected + 16 + 28, &tx, 4);
+  memcpy(expected + 16 + 36, &rx, 4);
+  assert(memcmp(data.bytes, expected, sizeof(expected)) == 0);
+  assert(data.pack(&event, sizeof(event)+1) == 0);
+  assert(data.pack(nullptr, 1) == 0);
+  assert(data.pack(nullptr, 0) == 16 && !memcmp(data.bytes, expected, 16));
+  uint8_t link[32];
+  memset(link, 0xbb, sizeof(link));
+  assert(data.pack(link, sizeof(link)) == 48 && !memcmp(data.bytes+16, link, 32));
+  std::puts("Wi-Fi RSSI: source, link transitions and 21H461 event 39 framing passed");
+}
+
 int main() {
+  checkRssiEvent();
   LqmSummary s{};
   fillLqmSummary(s, -52, 45000, 39000);
   assert(s.cca == 10);

@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include "nw_abi.h"
+#include "WifiLqm.h"
 #include "wifi_fw.inc"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -1274,6 +1275,7 @@ void onConnEvent(const Event &e);
 volatile bool gScanActive, gScanFinished;
 unsigned gScanResults;
 bool gLinkUp;
+unsigned gLinkGeneration;  // worker only, including callbacks pumped by dcmd
 bool gScanV2;
 uint8_t gMac[6];
 
@@ -1491,6 +1493,12 @@ void noteBssid(const uint8_t addr[6]) {
 }
 
 void onConnEvent(const Event &e) {
+  // Ignore an in-flight RSSI response across any association boundary.
+  // Failed roam attempts leave the current connection intact.
+  if (e.type == kEvLink || e.type == kEvJoin || e.type == kEvSetSsid ||
+      e.type == kEvAssoc || (e.type == kEvRoam && e.status == 0)) {
+    ++gLinkGeneration;
+  }
   switch (e.type) {
     case kEvAuth:
     case kEvAssoc:
@@ -1791,16 +1799,27 @@ void refreshStatus(bool log) {
   }
 }
 
-void refreshRssiQuiet() {
+fydetab_wifi::RssiLink rssiLinkLocked() {
+  return {gReady && gLinkUp && gSt.state == NW_STA_UP && !isZeroMac(gSt.bssid) &&
+          !gConnecting && !gReqConnect && !gReqDisconnect && !gDisassoc &&
+          !gPendingConnectDone && !gRefresh, gLinkGeneration};
+}
+
+void refreshRssi() {
+  IOLockLock(gLock);
+  const auto before = rssiLinkLocked();
+  IOLockUnlock(gLock);
+  if (!before.active) return;
   uint8_t zero[12] = {}, rssiBuf[12] = {};
-  if (dcmd(kCmdGetRssi, false, zero, 12, rssiBuf, 12) == 0) {
-    const int32_t v = static_cast<int32_t>(le32(rssiBuf));
-    if (v < 0 && v >= -120) {
-      IOLockLock(gLock);
-      gSt.signal_dbm = static_cast<int8_t>(v);
-      IOLockUnlock(gLock);
-    }
-  }
+  const int status = dcmd(kCmdGetRssi, false, zero, 12, rssiBuf, 12);
+  const int32_t v = static_cast<int32_t>(le32(rssiBuf));
+  IOLockLock(gLock);
+  const bool publish = before.accepts(rssiLinkLocked(), status, v);
+  if (publish) gSt.signal_dbm = static_cast<int8_t>(v);
+  IOLockUnlock(gLock);
+  // Never invoke KEV callbacks under gLock. Late subscribers also need a
+  // sample when the signal has remained stable since association.
+  if (publish && gEv.rssi_changed) gEv.rssi_changed(v);
 }
 
 bool handleRequests() {
@@ -2498,11 +2517,8 @@ void stationMain() {
 
     const uint64_t now = nowMs();
     if (now - lastRssi > 15000 && !gConnecting) {
-      lastRssi = now;
-      IOLockLock(gLock);
-      const bool up = gSt.state == NW_STA_UP;
-      IOLockUnlock(gLock);
-      if (up) refreshRssiQuiet();
+      refreshRssi();
+      lastRssi = nowMs();
     }
     if (haveJoin && !gUserControl && now - lastTry > 30000 && !gConnecting) {
       IOLockLock(gLock);

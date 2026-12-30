@@ -19,6 +19,45 @@
 
 namespace fydetab_wifi {
 
+// A firmware command pumps network events while waiting. Even if the link
+// is up again at completion, a sample from the preceding AP must be dropped.
+struct RssiLink {
+  bool active;
+  unsigned generation;
+  bool accepts(RssiLink after, int status, int32_t dbm) const {
+    return active && after.active && generation == after.generation &&
+           status == 0 && dbm >= -120 && dbm < 0;
+  }
+};
+
+// 21H461 IO80211 __eventRead and __dispatchlqmChangedEvent. Only mark
+// measured RSSI valid. Leave optional per-chain, SNR and noise flags clear.
+constexpr uint32_t kRssiChanged = 39;
+struct RssiEvent {
+  uint8_t valid;
+  uint8_t reserved0[3];
+  int32_t rssi;
+  uint8_t reserved1[20];
+  uint32_t txFrames;
+  uint32_t reserved2;
+  uint32_t rxFrames;
+  uint8_t reserved3[144];
+};
+static_assert(sizeof(RssiEvent) == 184 && offsetof(RssiEvent, rssi) == 4 &&
+              offsetof(RssiEvent, txFrames) == 28 && offsetof(RssiEvent, rxFrames) == 36,
+              "21H461 APPLE80211_M_RSSI_CHANGED layout");
+
+struct EventData {
+  uint8_t bytes[16 + sizeof(RssiEvent)];
+  size_t pack(const void *payload, size_t length) {
+    if (length > sizeof(bytes) - 16 || (length && !payload)) return 0;
+    memset(bytes, 0, 16);
+    memcpy(bytes, "en0", 3);
+    if (length) memcpy(bytes + 16, payload, length);
+    return 16 + length;
+  }
+};
+
 struct LqmSummary {
   int8_t cca;
   int8_t rssi;

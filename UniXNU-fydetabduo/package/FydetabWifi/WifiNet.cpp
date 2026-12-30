@@ -84,6 +84,7 @@ uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
+bool powered() { return __atomic_load_n(&gPower, __ATOMIC_ACQUIRE); }
 bool gKeyed;
 uint32_t gRxFrames, gRxErrors;
 int gRxLastError;
@@ -116,22 +117,41 @@ errno_t if_set_bpf_tap(ifnet_t, bpf_tap_mode mode, bpf_packet_func callback) {
   return 0;
 }
 
-void post_event(uint32_t code, const void *payload, size_t length) {
-  if (gTrace) log(6, "wifi-net: event %u posted (%u bytes)", code, static_cast<unsigned>(length));
-  uint8_t data[128];
-  if (length > sizeof data - 16) length = sizeof data - 16;
-  memset(data, 0, 16);
-  snprintf(reinterpret_cast<char *>(data), 16, "en0");
-  if (length) memcpy(data + 16, payload, length);
+int post_event(uint32_t code, const void *payload, size_t length) {
+  fydetab_wifi::EventData data;
+  const size_t bytes = data.pack(payload, length);
+  if (!bytes) return EMSGSIZE;
   struct kev_msg msg;
   memset(&msg, 0, sizeof msg);
   msg.vendor_code = KEV_VENDOR_APPLE;
   msg.kev_class = 6;
   msg.kev_subclass = 1;
   msg.event_code = code;
-  msg.dv[0].data_length = static_cast<uint32_t>(16 + length);
-  msg.dv[0].data_ptr = data;
-  fydetab_kev_post(&msg);
+  msg.dv[0].data_length = static_cast<uint32_t>(bytes);
+  msg.dv[0].data_ptr = data.bytes;
+  const int result = fydetab_kev_post(&msg);
+  if (code != fydetab_wifi::kRssiChanged && gTrace)
+    log(6, "wifi-net: event %u posted (%u bytes) rc=%d", code, static_cast<unsigned>(length), result);
+  return result;
+}
+
+void on_rssi_changed(int32_t dbm) {
+  if (!gIf || !powered()) return;
+  fydetab_wifi::RssiEvent event{};
+  event.valid = 1;
+  event.rssi = dbm;
+  struct ifnet_stats_param stats{};
+  if (!ifnet_stat(gIf, &stats)) {
+    event.txFrames = static_cast<uint32_t>(stats.packets_out);
+    event.rxFrames = static_cast<uint32_t>(stats.packets_in);
+  }
+  if (!powered()) return;
+  const int result = post_event(fydetab_wifi::kRssiChanged, &event, sizeof(event));
+  static unsigned count;
+  ++count;
+  if (count <= 4 || count % 16 == 0)
+    log(6, "wifi-net: rssi event=39 n=%u dbm=%d tx=%u rx=%u rc=%d",
+        count, dbm, event.txFrames, event.rxFrames, result);
 }
 
 void post_link(bool up) {
@@ -305,7 +325,7 @@ void on_rx(const uint8_t *eth, size_t length) {
   if (e) { gRxErrors++; gRxLastError = e; } else gRxFrames++;
 }
 
-const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx };
+const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, on_rssi_changed };
 
 errno_t if_output(ifnet_t, mbuf_t m) {
   size_t length = mbuf_pkthdr_len(m);
@@ -425,10 +445,10 @@ int apple80211(bool set, apple80211req &rq) {
     case kPower: {
       uint32_t in[6];
       if (copy_in(rq, in, sizeof in)) return EFAULT;
-      gPower = in[2] != 0;
+      __atomic_store_n(&gPower, in[2] != 0, __ATOMIC_RELEASE);
       gTrace = 60;
       log(6, "wifi-net: power set %u", in[2]);
-      if (!gPower) nw_wifi_disconnect();
+      if (!in[2]) nw_wifi_disconnect();
       post_event(kEvPowerChanged, nullptr, 0);
       return 0;
     }
@@ -508,8 +528,8 @@ int apple80211(bool set, apple80211req &rq) {
     }
   }
   switch (type) {
-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0; return copy_out(rq, w, 24);
-  case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
+  case kPower: w[0] = 1; w[1] = 1; w[2] = powered() ? 1 : 0; return copy_out(rq, w, 24);
+  case kState: return answer_value(rq, static_cast<uint32_t>(powered() ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 12);
   case kPowerSave: return answer_value(rq, 0);

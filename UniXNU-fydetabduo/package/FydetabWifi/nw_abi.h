@@ -20,6 +20,7 @@ struct nw_wifi_events {
   void (*connect_done)(int result);
   void (*link_lost)(int reason);
   void (*rx)(const uint8_t *eth, size_t len);
+  void (*rssi_changed)(int32_t dbm);
 };
 void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);
