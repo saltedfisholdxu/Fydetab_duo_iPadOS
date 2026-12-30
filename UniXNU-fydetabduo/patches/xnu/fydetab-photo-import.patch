@@ -1,0 +1,311 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -922,6 +922,8 @@
+ extern int use_panic_on_proc_spawn_fail;
+ #endif
+ 
++extern void fydetab_photo_lifecycle(proc_t, int, int);
++
+ void
+ set_proc_name(struct image_params *imgp, proc_t p)
+ {
+@@ -2084,6 +2086,7 @@
+ 	 */
+ 	OSBitOrAtomic(P_EXEC, &p->p_flag);
+ 	proc_resetregister(p);
++	fydetab_photo_lifecycle(p, -1, 0);
+ 	if (p->p_pptr && (p->p_lflag & P_LPPWAIT)) {
+ 		proc_lock(p);
+ 		p->p_lflag &= ~P_LPPWAIT;
+@@ -9555,6 +9558,7 @@
+ 	 * including exit reason description and user crash site on fatal signals
+ 	 * (SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGTRAP) without a full process table dump. */
+ 	if (evb10_trace_exits == 2) {
++		fydetab_photo_lifecycle(p, WTERMSIG(rv), WEXITSTATUS(rv));
+ 		if ((!strcmp(p->p_name, "bluetoothd") || !strcmp(p->p_name, "BlueTool")) && fyde_bt_enabled()) {
+ 			printf("fydetab-bt: exit %s pid=%d signal=%d code=%d\n", p->p_name, proc_getpid(p),
+ 			    WTERMSIG(rv), WEXITSTATUS(rv));
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4561,6 +4561,117 @@
+ 	kfree_type(struct fd_vn_data, fvdata);
+ }
+ 
++/* FYDE_PHOTO_BEGIN */
++/* Entry diagnostics only. Retain a category, never a path, across nameidone.
++ * Counts are per role, operation, kind and outcome to preserve failure slots. */
++extern volatile int evb10_trace_exits;
++enum { FY_NONE, FY_MOVIE, FY_DB };
++enum { FY_OPEN, FY_RENAME, FY_LINK, FY_CLONE, FY_UNLINK };
++static const char *const fyde_roles[] = { NULL, "replay", "writer", "assets", "library", "viewer" };
++
++static unsigned
++fyde_photo_role(proc_t p)
++{
++	if (evb10_trace_exits != 2 || !p) {
++		return 0;
++	}
++	if (!strcmp(p->p_name, "replayd")) return 1;
++	if (!strcmp(p->p_name, "mediaplaybackd")) return 2;
++	if (!strcmp(p->p_name, "assetsd")) return 3;
++	if (!strcmp(p->p_name, "photolibraryd")) return 4;
++	if (!strcmp(p->p_name, "MobileSlideShow")) return 5;
++	return 0;
++}
++
++void fydetab_photo_lifecycle(proc_t p, int sig, int code);
++void
++fydetab_photo_lifecycle(proc_t p, int sig, int code)
++{
++	static unsigned seen[6][2];
++	unsigned role = fyde_photo_role(p);
++	if (!role || os_atomic_inc_orig(&seen[role][sig >= 0], relaxed) >= 8) return;
++	if (sig < 0) {
++		printf("fydetab: photo proc=%s pid=%d op=exec kind=none err=0\n",
++		    fyde_roles[role], proc_getpid(p));
++	} else {
++		printf("fydetab: photo proc=%s pid=%d op=exit kind=none err=0 signal=%d code=%d\n",
++		    fyde_roles[role], proc_getpid(p), sig, code);
++	}
++}
++
++static void
++fyde_photo_result(unsigned op, int kind, int error)
++{
++	static unsigned seen[6][5][3][2];
++	static const char *const ops[] = { "open", "rename", "link", "clone", "unlink" };
++	if (!kind) return;
++	proc_t p = current_proc();
++	unsigned role = fyde_photo_role(p);
++	if (!role) return;
++	unsigned *count = &seen[role][op][kind][error != 0];
++	if (os_atomic_load(count, relaxed) >= 8 || os_atomic_inc_orig(count, relaxed) >= 8) return;
++	printf("fydetab: photo proc=%s pid=%d op=%s kind=%s err=%d\n",
++	    fyde_roles[role], proc_getpid(p), ops[op], kind == FY_MOVIE ? "movie" : "db", error);
++}
++
++static bool
++fyde_photo_eq(const char *s, size_t n, const char *literal)
++{
++	if (n != strlen(literal)) return false;
++	for (size_t i = 0; i < n; i++) {
++		char c = s[i];
++		if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++		if (c != literal[i]) return false;
++	}
++	return true;
++}
++
++static int
++fyde_photo_basename(const char *s, size_t n)
++{
++	if (!s || n < 5) return FY_NONE;
++	if (fyde_photo_eq(s, n, "photos.sqlite") || fyde_photo_eq(s, n, "photos.sqlite-wal") ||
++	    fyde_photo_eq(s, n, "photos.sqlite-shm")) return FY_DB;
++	const char *ext = s + n - 4;
++	return fyde_photo_eq(ext, 4, ".mov") || fyde_photo_eq(ext, 4, ".mp4") ||
++	       fyde_photo_eq(ext, 4, ".m4v") ? FY_MOVIE : FY_NONE;
++}
++
++static int
++fyde_photo_component(const struct componentname *cn)
++{
++	if (!fyde_photo_role(current_proc()) || cn->cn_namelen <= 0) return FY_NONE;
++	return fyde_photo_basename(cn->cn_nameptr, (size_t)cn->cn_namelen);
++}
++
++static int
++fyde_photo_open(vnode_t vp, int flags)
++{
++	if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) ||
++	    !fyde_photo_role(current_proc())) return FY_NONE;
++	const char *name = vnode_getname(vp);
++	if (!name) return FY_NONE;
++	int kind = fyde_photo_basename(name, strlen(name));
++	vnode_putname(name);
++	return kind;
++}
++
++/* On lookup failure the kernel name may already be gone. Sample only after
++ * cleanup, outside vnode locks. The caller can race this diagnostic, so its
++ * result is only a hint. Never use it for lookup, policy or return status. */
++static __attribute__((noinline)) int
++fyde_photo_miss(user_addr_t addr, enum uio_seg seg)
++{
++	if (!UIO_SEG_IS_USER_SPACE(seg) || !fyde_photo_role(current_proc())) return FY_NONE;
++	char path[384];
++	size_t used;
++	if (copyinstr(addr, path, sizeof(path), &used)) return FY_NONE;
++	const char *slash = strrchr(path, '/');
++	const char *name = slash ? slash + 1 : path;
++	return fyde_photo_basename(name, strlen(name));
++}
++/* FYDE_PHOTO_END */
++
+ /*
+  * Check permissions, allocate an open file structure,
+  * and call the device open routine if any.
+@@ -4654,6 +4765,9 @@
+ 			error = EINTR;
+ 		}
+ 		fp_free(p, indx, fp);
++		if (uflags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) {
++			fyde_photo_result(FY_OPEN, fyde_photo_miss(ndp->ni_dirp, ndp->ni_segflg), error);
++		}
+ 		return error;
+ 	}
+ 
+@@ -4663,6 +4777,7 @@
+ 
+ 	uu->uu_dupfd = 0;
+ 	vp = ndp->ni_vp;
++	int photo_kind = fyde_photo_open(vp, uflags);
+ 
+ 	fp->fp_glob->fg_flag = flags & (FMASK | O_EVTONLY | FENCRYPTED | FUNENCRYPTED);
+ 	fp->fp_glob->fg_ops = &vnops;
+@@ -4857,6 +4972,7 @@
+ 	proc_fdunlock(p);
+ 
+ 	*retval = indx;
++	fyde_photo_result(FY_OPEN, photo_kind, 0);
+ 
+ 	return 0;
+ bad:
+@@ -4877,6 +4993,7 @@
+ 	vn_close(vp, fp->fp_glob->fg_flag, &context);
+ 	vnode_put(vp);
+ 	fp_free(p, indx, fp);
++	fyde_photo_result(FY_OPEN, photo_kind, error);
+ 
+ 	return error;
+ }
+@@ -5634,8 +5751,11 @@
+ 
+ 	error = nameiat(&nd, fd1);
+ 	if (error) {
++		fyde_photo_result(FY_LINK, fyde_photo_miss(path, segflg), error);
+ 		return error;
+ 	}
++	int photo_kind = fyde_photo_component(&nd.ni_cnd);
++	bool photo_target_missed = false;
+ 	vp = nd.ni_vp;
+ 
+ 	nameidone(&nd);
+@@ -5674,8 +5794,12 @@
+ 	nd.ni_dirp = link;
+ 	error = nameiat(&nd, fd2);
+ 	if (error != 0) {
++		photo_target_missed = !photo_kind;
+ 		goto out;
+ 	}
++	if (!photo_kind) {
++		photo_kind = fyde_photo_component(&nd.ni_cnd);
++	}
+ 	dvp = nd.ni_dvp;
+ 	lvp = nd.ni_vp;
+ 
+@@ -5819,6 +5943,10 @@
+ 		vnode_put(dvp);
+ 	}
+ 	vnode_put(vp);
++	if (photo_target_missed) {
++		photo_kind = fyde_photo_miss(link, segflg);
++	}
++	fyde_photo_result(FY_LINK, photo_kind, error);
+ 	return error;
+ }
+ 
+@@ -6088,6 +6216,7 @@
+ 	cn_flags |= CN_ALLOWRSRCFORK;
+ #endif
+ 
++	int photo_kind = FY_NONE;
+ 	__unlink_data = kalloc_type(typeof(*__unlink_data), Z_WAITOK);
+ 	ndp = &__unlink_data->nd;
+ #if CONFIG_FSE
+@@ -6118,6 +6247,7 @@
+ 	dvp = ndp->ni_dvp;
+ 	vp = ndp->ni_vp;
+ 
++	photo_kind = fyde_photo_component(cnp);
+ 	/* With Carbon delete semantics, busy files cannot be deleted */
+ 	if (unlink_flags & VNODE_REMOVE_NODELETEBUSY) {
+ 		flags |= VNODE_REMOVE_NODELETEBUSY;
+@@ -6323,6 +6453,10 @@
+ 
+ early_out:
+ 	kfree_type(typeof(*__unlink_data), __unlink_data);
++	if (!photo_kind && error) {
++		photo_kind = fyde_photo_miss(path_arg, segflg);
++	}
++	fyde_photo_result(FY_UNLINK, photo_kind, error);
+ 	return error;
+ }
+ 
+@@ -8657,8 +8791,10 @@
+ 	NDINIT(&tond, CREATE, OP_LINK, follow | WANTPARENT | AUDITVNPATH2,
+ 	    UIO_USERSPACE, dst, ctx);
+ 	if ((error = nameiat(&tond, dst_dirfd))) {
++		fyde_photo_result(FY_CLONE, fyde_photo_miss(dst, UIO_USERSPACE), error);
+ 		return error;
+ 	}
++	int photo_kind = fyde_photo_component(&tond.ni_cnd);
+ 	cnp = &tond.ni_cnd;
+ 	tdvp = tond.ni_dvp;
+ 	tvp = tond.ni_vp;
+@@ -8841,6 +8977,7 @@
+ 		vnode_put(tvp);
+ 	}
+ 	vnode_put(tdvp);
++	fyde_photo_result(FY_CLONE, photo_kind, error);
+ 	return error;
+ }
+ 
+@@ -8869,6 +9006,7 @@
+ 	NDINIT(&fromnd, LOOKUP, OP_COPYFILE, follow | AUDITVNPATH1,
+ 	    UIO_USERSPACE, uap->src, ctx);
+ 	if ((error = nameiat(&fromnd, uap->src_dirfd))) {
++		fyde_photo_result(FY_CLONE, fyde_photo_miss(uap->src, UIO_USERSPACE), error);
+ 		return error;
+ 	}
+ 
+@@ -8998,6 +9136,7 @@
+ 		struct vnode_attr fv_attr, tv_attr;
+ 	} * __rename_data;
+ 
++	int photo_kind = FY_NONE;
+ 	__rename_data = kalloc_type(typeof(*__rename_data), Z_WAITOK);
+ 	fromnd = &__rename_data->from_node;
+ 	tond = &__rename_data->to_node;
+@@ -9029,6 +9168,7 @@
+ 		if ((error = nameiat(fromnd, fromfd))) {
+ 			goto out1;
+ 		}
++		photo_kind = fyde_photo_component(&fromnd->ni_cnd);
+ 		fdvp = fromnd->ni_dvp;
+ 		fvp  = fromnd->ni_vp;
+ 
+@@ -9047,6 +9187,9 @@
+ 			}
+ 			goto out1;
+ 		}
++		if (!photo_kind) {
++			photo_kind = fyde_photo_component(&tond->ni_cnd);
++		}
+ 		tdvp = tond->ni_dvp;
+ 		tvp  = tond->ni_vp;
+ 	}
+@@ -9704,6 +9847,13 @@
+ 	}
+ 
+ 	kfree_type(typeof(*__rename_data), __rename_data);
++	if (!photo_kind && error) {
++		photo_kind = fyde_photo_miss(from, segflg);
++		if (!photo_kind) {
++			photo_kind = fyde_photo_miss(to, segflg);
++		}
++	}
++	fyde_photo_result(FY_RENAME, photo_kind, error);
+ 	return error;
+ }
+ 

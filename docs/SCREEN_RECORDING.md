@@ -1,6 +1,6 @@
 # iPadOS 17.7.11 screen recording and display recovery
 
-## Real-hardware H.264 encode & save milestone (`boot-65` → `boot-73`)
+## Real-hardware H.264 encoding (`boot-65` → `boot-73`)
 
 1. **`QuartzCore` IOSA `abort()` fixed via GPU compute clone (`boot-65` → `boot-69` → `boot-72`)**:
    - RK3588S has no `AppleM2ScalerCSCDriver`; `CA::IOSAManager::create_new_iosa_manager()` aborted `backboardd` with `SIGABRT` on recording start (`boot-65`), and rotated/landscape cloning cleared `w22` to disable GPU cloning (`boot-69`).
@@ -9,8 +9,18 @@
    - `boot-72` failed saving with *"Asset Writer failed to save"* because 21H461 runs `AVAssetWriter`/`VTCompressionSession` in `/usr/libexec/mediaplaybackd` (`LC_UUID 4C276E36-FF87-3A11-AF4B-ABFAE6B2B948`), which was rejected 16× by `codecHost()`.
    - Added `mediaplaybackd` and `avconferenced` (`E7F3A2F2-...`) to [`FydetabAve2.cpp`](../UniXNU-fydetabduo/package/FydetabVenc/FydetabAve2.cpp) (`codecHost()` + `NativeSandboxGrantProcess`).
 3. **`boot-73` verified hardware evidence**:
-   - `mediaplaybackd` opened `AppleAVE2Driver` cleanly (`open session=2 codec=AVC`, `selector=0/2/3/4/6/5/1 status=0`), RKVENC0 hardware-encoded **43 frames at `1200×1920` H.264 in ~4.4 ms/frame** (`idr=1` 70,452 B, `stopped frames=43`), and recording finished without save errors or crashes.
-   - **Open follow-up**: the saved clip did not appear in the Photos app yet — next step is tracing `replayd` → `assetsd`/`photolibraryd` library ingestion.
+   - The second AVC session on PID 335 encoded **43 frames at 1200×1920**. The first three took 4468, 4462 and 4433 µs. The encoder stopped cleanly at line 6941. There was no reported save error. These counters describe samples delivered to the video client. File persistence and Photos ingestion remain open.
+   - Photos opened a GPU connection at line 7047. Shutdown began at 8345, before the exits of `mediaplaybackd` and `replayd` at 8364 and 8368. The old filter did not cover the library services.
+
+## Trace the import on the next hardware boot
+
+Use #2 GUI + Log. Finish any Safari microphone test first and close that tab. Take a screenshot of a non-sensitive screen and check it in Photos as a still-image control. Record about ten seconds of scrolling with the recording microphone off. Stop, wait 15 seconds, then check Recents and Screen Recordings. Try playback, record the outcome and return the boot log. No personal media is needed.
+
+The [photo diagnostic](../UniXNU-fydetabduo/patches/xnu/fydetab-photo-import.patch) runs only with filtered exit tracing. It labels `replayd` as `replay`, `mediaplaybackd` as `writer`, `assetsd` as `assets`, `photolibraryd` as `library` and `MobileSlideShow` as `viewer`. It logs process start/exit and selected write opens, renames, links, clones and unlinks. Only roles, PIDs, operation, file class and numeric results appear. Each role/operation/class has separate limits of eight successes and eight failures.
+
+- Look for `kind=movie` (.mov, .mp4, .m4v), then a library handoff or error. A temporary file can be deleted after a successful transfer.
+- `kind=db` covers Photos.sqlite and its WAL and SHM companions. An open does not establish a transaction commit. Only a visible, playable clip confirms the final result.
+- Missing rows are inconclusive. Files with other names, already open descriptors, other processes and events after a quota fills can be missed. On a failed lookup, a bounded user-path sample can race a rename. Treat that classification as a hint. The probes do not alter access decisions or stored data.
 
 ## Boot 49 on 21H461
 
@@ -109,16 +119,17 @@ synthetic fallback frames, user-memory dumps and stack painting.
    `fydetab: profile bt=2 trace=1 venc=1`. This confirms the selected
    arguments only. Entry 1 is labeled **iPadOS (BT Off)** and leaves
    the experimental encoder off.
-2. Test [Bluetooth pairing](BLUETOOTH_BRINGUP.md) first. Disconnect headsets
-   before the [audio-only test](PDM_MICROPHONE.md). Close the recording tab
-   and wait for the microphone indicator to disappear before screen capture.
-3. With the recording microphone off, record 10 seconds of a non-sensitive
-   screen while scrolling. Stop and check Photos for a saved clip that
-   plays and shows movement. Report countdown, recording indicator,
-   saving and playback separately. On a restart, stop and collect the log.
-   After a successful first recording repeat with microphone on.
-4. Upload the latest log via the existing ESP-only service. Record the boot
-   sequence and the last successful action. Keep raw recordings private.
+2. Disconnect headsets and run the [audio-only test](PDM_MICROPHONE.md)
+   first. Close the recording tab, wait for the microphone indicator to
+   disappear and allow another 15 seconds for a HAL snapshot.
+3. Check a screenshot in Photos. With the recording microphone off, record
+   10 seconds of scrolling on a non-sensitive screen. Stop, wait 15 seconds
+   and look for a playable clip in Recents and Screen Recordings. On a restart,
+   stop and collect the log. Otherwise time [Bluetooth discovery](BLUETOOTH_BRINGUP.md)
+   after checking the clip.
+4. Upload one boot with `/log`, or two consecutive boots with `/logs` after
+   the [matched mic comparison](PDM_MICROPHONE.md#matched-controls-on-one-esp).
+   Report the last successful action. Keep raw recordings private.
 
 | Last evidence in the same boot | What to check |
 | --- | --- |

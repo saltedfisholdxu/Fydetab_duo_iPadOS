@@ -41,3 +41,5 @@ fydetab-capture-exit.patch
 fydetab-bt-bootstrap.patch
 # Mode 2 only. Hide kern.hv_vmm_present from bluetoothd so 21H461 takes the real H4 path.
 fydetab-bt-vmm-hide.patch
+# Filtered PDM tracing only. Observe recording and photo library operations without logging paths.
+fydetab-photo-import.patch
