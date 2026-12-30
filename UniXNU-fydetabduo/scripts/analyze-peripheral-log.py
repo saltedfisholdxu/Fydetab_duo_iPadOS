@@ -60,6 +60,16 @@ MIC_COUNTERS = re.compile(
     r"(?:running|hardware off): reads_seen=\d+ starts=\d+ stops=\d+ frames=\d+ failures=\d+ active=[01])")
 MIX = re.compile(r"fydetab: audio: plug-in: \d+ writes \(\d+ frames/io, \d+ total\); "
                  r"ahead -?\d+\.\.-?\d+ behind -?\d+\.\.-?\d+; (mix peak \d+);")
+WIFI_LINK = re.compile(r"fydetab-wifi: connected (?:[0-9a-f]{2}:){5}[0-9a-f]{2} on (\d{3,5} MHz, -?\d{1,3} dBm)")
+WIFI_RSSI = re.compile(
+    r"fydetab: wifi-net: (rssi event=39 n=\d{1,10} dbm=-?\d{1,3} tx=\d{1,10} rx=\d{1,10} rc=-?\d{1,10})")
+WIFI_QUERY = re.compile(r"fydetab: wifi-net: req \d{1,10}: (type (?:16|386) get len \d{1,10}) val -?\d{1,10} (-> -?\d{1,10})")
+WIFI_NET = re.compile(
+    r"fydetab: wifi-net: en0 ip (?:none|(?:\d{1,3}\.){3}\d{1,3}), "
+    r"(in \d{1,20} out \d{1,20} \(rx ok \d{1,10} err \d{1,10}, tx drop \d{1,10}\))")
+TL_SYNC = re.compile(r"mali: user: tl sync (\d{1,18})")
+STOP = re.compile(r"fydetab-venc: stopped frames=[1-9]\d{0,9}")
+RENAME = re.compile(r"fydetab: photo proc=assets pid=\d{1,10} op=rename kind=movie err=0")
 BT_STATUS = "|".join("""
     ok unavailable map-failed bt-in-use bt-reset-high bt-enable gpio-level gpio-restore gpio-setup
     gpio3-unavailable mux-in-use clock-restore uart-clock uart-divisor-in-use uart-dlab uart-held-reset
@@ -96,10 +106,37 @@ EVENT = re.compile(
     r"op=(?:exec|exit|open|rename|link|clone|unlink) kind=(?:none|movie|db) err=\d+(?: signal=\d+ code=\d+)?$"
     r"|fydetab: audio: request [23] \((?:start in(?: \(pdm armed\))?|stop in)\)"
     r"|fydetab: capture-exit (?:backboardd|SpringBoard|replayd|audiomxd|mediaserverd|VTEncoderXPCService|mediaplaybackd|tccd)"
-    r" pid=\d+ signal=\d+ code=\d+"
+    r" pid=\d{1,10} signal=\d{1,3} code=\d{1,3}(?= |$)"
+    r"(?: reason=\d{1,10}/0x[0-9a-f]{1,16}(?= desc=|$))?"
     r"|fydetab: capture-stack pid=\d+ (?:depth=\d+(?: stop=(?:limit|misaligned-fp|fp-range|unreadable|"
     r"invalid-lr|nonascending|end|no-fp))?|unavailable=(?:not-current|no-registers)|cache=unavailable)"
     r"|mali: (?:backboardd|SpringBoard|MobileSafari) closes its connection")
+
+
+def movie_gap(lines):
+    # Only two unambiguous log events. No paths or file identities are known.
+    # Device timeline markers normally arrive about every two seconds.
+    clocks, stops, renames = [], [], []
+    for i, line in enumerate(lines, 1):
+        if line.startswith("mali: user: tl sync"):
+            sync = TL_SYNC.fullmatch(line)
+            if not sync:
+                return
+            clocks.append(int(sync[1]))
+        elif STOP.fullmatch(line):
+            stops.append((i, len(clocks)))
+        elif RENAME.fullmatch(line):
+            renames.append((i, len(clocks)))
+    if len(stops) != 1 or len(renames) != 1:
+        return
+    (start, a), (end, b) = stops[0], renames[0]
+    if start >= end or not 0 < a <= b < len(clocks):
+        return
+    if any(not 0 < clocks[j] - clocks[j-1] <= 5_000_000 for j in range(a, b+1)):
+        return
+    low = max(0, clocks[b-1] - clocks[a]) // 1000
+    high = (clocks[b] - clocks[a-1] + 999) // 1000
+    return end, f"VENC stop L{start} to assets movie rename event gap={low}..{high} ms (file identity unknown)"
 
 
 def report(raw):
@@ -114,13 +151,25 @@ def report(raw):
     rows, counters = [], {}
     shutdown = False
     disconnected = False
-    for i, line in enumerate(log.splitlines(), 1):
+    safari = None
+    lines = log.splitlines()
+    runtime = len(lines)
+    for i, line in enumerate(lines, 1):
         # A final PDM1 hardware-off report and the next 5 s HAL sample may
         # arrive during shutdown. Keep them without counting daemon teardown.
         if mic := MIC_COUNTERS.fullmatch(line):
             if not shutdown or "PDM1 running:" not in line:
                 key = "HAL" if "HAL totals" in line else "PDM"
                 counters[key] = (i, mic.group().partition(": ")[2])
+                if safari and not shutdown:
+                    if key == "HAL":
+                        reports += 1
+                        zeros += not re.search(r"=[0-9]*[1-9]", line)
+                        if reports == 1:
+                            rows.append(counters[key])
+                        last_hal = counters[key]
+                    elif line.endswith(" active=1"):
+                        active += 1
             continue
         if shutdown:
             # A final H4 report follows the transport disconnect on boot-73.
@@ -132,7 +181,16 @@ def report(raw):
             continue
         if "System shutdown initiated by:" in line or "shutdown UNINITIALIZED ->" in line:
             rows.append((i, "shutdown"))
+            runtime = i - 1
             shutdown = True
+        elif link := WIFI_LINK.fullmatch(line):
+            rows.append((i, "wifi: connected " + link[1]))
+        elif rssi := WIFI_RSSI.fullmatch(line):
+            rows.append((i, "wifi: " + rssi[1]))
+        elif query := WIFI_QUERY.fullmatch(line):
+            rows.append((i, f"wifi: {query[1]} {query[2]}"))
+        elif net := WIFI_NET.fullmatch(line):
+            counters["net"] = (i, "wifi: en0 " + net[1])
         elif snapshot := BT_COUNTERS.fullmatch(line):
             counters[snapshot[1]] = (i, snapshot.group().partition(": ")[2])
         elif inquiry := INQUIRY.fullmatch(line):
@@ -153,13 +211,27 @@ def report(raw):
             counters[disc[1]] = row
         elif line == "mali: connection opened by MobileSafari":
             # A GPU connection is only a time marker, not a microphone request.
+            if not safari:
+                safari = i
+                reports = zeros = active = 0
             if "HAL" in counters:
                 rows.append(counters["HAL"])
             rows.append((i, "connection opened by MobileSafari"))
         elif mix := MIX.match(line):
             counters["mix"] = (i, "audio: " + mix[1])
         elif match := EVENT.match(line):
-            rows.append((i, match.group().partition(": ")[2]))
+            event = match.group().partition(": ")[2]
+            if event.startswith("capture-exit ") and re.search(r" signal=9 code=\d+ reason=1/0x7$", event):
+                event += " (Jetsam per-process limit)"
+            if safari and event == "MobileSafari closes its connection":
+                if reports:
+                    rows.append(last_hal)
+                rows.append((i, f"Safari GPU L{safari}..L{i} HAL reports={reports} allZero={zeros} "
+                                f"PDM active reports={active} (device-wide)"))
+                safari = None
+            rows.append((i, event))
+    if gap := movie_gap(lines[:runtime]):
+        rows.append(gap)
     rows.extend(counters.values())
     return "\n".join([f"iPadOS {state} {options(log)}", *(f"L{i} {s}" for i, s in sorted(set(rows)))])
 

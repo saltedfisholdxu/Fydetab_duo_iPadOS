@@ -12,6 +12,68 @@ NOTICE = b"com.apple.xpc.launchd|date <Notice>: boot-args = "
 
 
 class PeripheralLog(unittest.TestCase):
+    def test_wifi_rssi_bounded_events(self):
+        sample = b"fydetab: wifi-net: rssi event=39 n=%d dbm=-57 tx=200 rx=400 rc=%d\n"
+        ok = sample % (1, 0)
+        result = report(IPAD + ok + sample % (2, -3) + sample % (3, 1) +
+                        ok.replace(b"n=1", b"n=12345678901") + ok.replace(b"39", b"40") +
+                        ok.replace(b"-57", b"-1234") + ok[:-1] + b" private\n" + ok[:-1])
+        self.assertEqual(result.count("rssi event=39"), 3)
+        self.assertIn("n=1 dbm=-57 tx=200 rx=400 rc=0", result)
+        self.assertIn("rc=-3", result)
+        self.assertIn("rc=1", result)
+        self.assertNotIn("private", result)
+        self.assertNotIn("bars", result)
+
+    def test_only_runtime_jetsam_with_exact_reason(self):
+        line = b"fydetab: capture-exit mediaplaybackd pid=13 signal=9 code=0 reason=1/0x7"
+        result = report(IPAD + line + b" desc=private\n" + line + b"1\n" +
+                        line.replace(b"signal=9", b"signal=6") + b"\n" +
+                        line.replace(b"1/0x7", b"2/0x7") + b"\n" +
+                        b"System shutdown initiated by: private\n" + line + b"\n")
+        self.assertEqual(result.count("reason=1/0x7 (Jetsam per-process limit)"), 1)
+        self.assertEqual(result.count("capture-exit"), 4)
+        self.assertNotIn("private", result)
+
+    def test_movie_clock_brackets_and_invalid_samples(self):
+        clock = b"mali: user: tl sync %d\n"
+        stop = b"fydetab-venc: stopped frames=3\n"
+        rename = b"fydetab: photo proc=assets pid=12 op=rename kind=movie err=0\n"
+        first = IPAD + clock % 1000000 + stop + clock % 2000000
+        last = clock % 4300000 + rename + clock % 5900000
+        self.assertIn("event gap=2300..4900 ms", report(first + last))
+        for data in (IPAD + stop + last, first + last[:-1], first + stop + last,
+                     first + clock % 1900000 + last, first + clock % 19000000 + rename + clock % 20000000,
+                     first + b"mali: user: tl sync private\n" + last,
+                     first + last.replace(b"err=0", b"err=9"), first + b"shutdown UNINITIALIZED ->\n" + last):
+            self.assertNotIn("event gap=", report(data))
+
+    def test_safari_gpu_window_samples_only(self):
+        start = b"mali: connection opened by MobileSafari\n"
+        end = b"mali: MobileSafari closes its connection: private\n"
+        sample = b"fydetab: audio: PDM1 HAL totals: before=0 hit=%d after=0 invalid=0 nonzero=0\n"
+        data = IPAD + start * 2 + sample % 0 + sample % 0 + end + sample % 20
+        result = report(data)
+        self.assertIn("Safari GPU L2..L6 HAL reports=2 allZero=2 PDM active reports=0", result)
+        self.assertNotIn("private", result)
+        self.assertNotIn("Safari GPU", report(IPAD + start + sample % 1))
+        self.assertIn("HAL reports=0 allZero=0", report(IPAD + start + end))
+        active = b"fydetab: audio: PDM1 running: reads_seen=2 starts=1 stops=0 frames=128 failures=0 active=1\n"
+        self.assertIn("HAL reports=1 allZero=0 PDM active reports=1", report(IPAD + start + sample % 5 + active + end))
+
+    def test_wifi_keeps_only_radio_fields_queries_and_last_counters(self):
+        radio = b"fydetab-wifi: connected 02:00:00:00:00:01 on 5180 MHz, -56 dBm\n"
+        stats = b"fydetab: wifi-net: en0 ip 192.0.2.10, in %d out 4 (rx ok 2 err 1, tx drop 3)\n"
+        req = b"fydetab: wifi-net: req 3: type %d get len %d val 98765 -> %d\n"
+        text = report(IPAD + radio + radio.replace(b"-56 dBm", b"-35 dBm private") +
+                      req % (16, 52, 2) + req % (386, 5536, 0) + req % (7, 333, 0) +
+                      stats % 17 + stats % 23 + b"fydetab: wifi-net: scan result 2: 5180 MHz, -20 dBm, private\n")
+        for wanted in ("5180 MHz, -56 dBm", "type 16 get len 52 -> 2", "type 386 get len 5536 -> 0",
+                       "en0 in 23 out 4 (rx ok 2 err 1, tx drop 3)"):
+            self.assertIn(wanted, text)
+        for secret in ("02:00", "192.0", "private", "in 17", "type 7", "98765", "-35", "-20", "bars"):
+            self.assertNotIn(secret, text)
+
     def test_route_and_import_events_stay_ordered_and_private(self):
         data = IPAD + PROFILE + (
             b"fydetab: audio: PDM1 HAL totals: before=0 hit=0 after=0 invalid=0 nonzero=0\n"
