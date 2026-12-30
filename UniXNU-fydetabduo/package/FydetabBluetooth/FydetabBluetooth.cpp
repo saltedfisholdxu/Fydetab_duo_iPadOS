@@ -155,7 +155,7 @@ const char *bootController(Port &uart, Report &report) {
   return err;
 }
 
-void logStream(const H4Pump &link) {
+void logStream(const H4Pump &link, uint64_t nowUs) {
   const auto &c = link.counts;
   printf("fydetab-bt: sk session=%u tx=%u rx=%u events=%u discovery=%u links=%u auth=%u ssp=%u failures=%u op=%#x status=%#x lostSync=%u\n",
          link.session, link.txCount, link.rxCount, c.events, c.discovery, c.connections,
@@ -172,6 +172,13 @@ void logStream(const H4Pump &link) {
     printf("fydetab-bt: disc session=%u inqCmd=%u inqRes=%u eir=%u inqDone=%u rnr=%u/%u/%u leScanCmd=%u leAdv=%u connCmd=%u maxRx=%u failOps=%s\n",
            link.session, c.inqCmd, c.inqRes, c.eir, c.inqDone, c.rnrCmd, c.rnrOk, c.rnrFail,
            c.leScanCmd, c.leAdv, c.connCmd, link.maxRxBurst, ops);
+  }
+  if (c.inqCmd || c.inqAccepted || c.inqRejected || c.inqCancel || c.inqDone || c.txUnknown) {
+    printf("fydetab-bt: inquiry session=%u sent=%u accepted=%u rejected=%u cancel=%u cancelOK=%u cancelFail=%u "
+           "done=%u doneFail=%u reqMs=%u maxResp=%u leOn=%u leOff=%u leDup=%u txLost=%u upMs=%llu\n",
+           link.session, c.inqCmd, c.inqAccepted, c.inqRejected, c.inqCancel, c.inqCancelOK, c.inqCancelFail,
+           c.inqDone, c.inqDoneFail, c.inqRequestMs, c.inqMaxResponses, c.leOn, c.leOff, c.leDup,
+           c.txUnknown ? 1u : 0u, static_cast<unsigned long long>(nowUs / 1000));
   }
   if (c.encrypted || c.linkErrors)
     printf("fydetab-bt: link session=%u encrypted=%u failures=%u event=%#x status=%#x\n",
@@ -199,7 +206,7 @@ const char *serve(Port &uart, Report &report) {
     uint32_t session = fydetab_sk_session();
     if (link.session != session) {
       if (link.session) {
-        logStream(link);
+        logStream(link, uart.nowUs());
         // A truncated command or pending ACL bytes must not be delivered to
         // a different connection. Hold new connects/BlueTool until the
         // controller finishes resetting and reloading PatchRAM.
@@ -219,11 +226,12 @@ const char *serve(Port &uart, Report &report) {
         session = fydetab_sk_session();
       }
       printf("fydetab-bt: channel generation=%u\n", session);
+      nextLog = uart.nowUs() + 5000000;
     }
     if (const char *err = link.drain(uart, pipe, session, uart.io)) return err;
     uint64_t now = uart.nowUs();
-    if (now >= nextLog) {
-      logStream(link);
+    if (link.inquiryChanged() || now >= nextLog) {
+      logStream(link, now);
       nextLog = now + (session ? 10000000 : 60000000);
     }
     IOSleep(session ? 1 : 20);

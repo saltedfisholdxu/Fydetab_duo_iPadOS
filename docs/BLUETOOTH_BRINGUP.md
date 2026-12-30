@@ -14,7 +14,17 @@
 3. **`boot-73` verified hardware evidence**:
    - PatchRAM download dropped from `4,039 ms` to **`1,391 ms`** (`508` records, `BCM4362A2 rev=3f9 sub=1111`, `1500000` baud).
    - `UART.SK` session transferred `tx=13,658 B`, `rx=508,948 B` (`maxRx=305`, `rx_dropped=0`, `lostSync=0`), discovered `24` Classic EIRs + `12,336` LE advertisements, and completed phone pairing & encrypted link setup (**`links=1 auth=1 ssp=1 encrypted=1 failures=0`**).
-   - **Remaining tuning**: in a dense BLE office (~90 adv/s, `10,958` advs in ~2 min), the first Classic `HCI_Inquiry` did not surface nearby Classic phones until a second inquiry (`inqCmd=2..4`) ran alongside rejected Apple-proprietary Broadcom VSCs (`0xfce9`/`0xfce2` returning `0x1`). Discovery scheduling tuning and Bluetooth audio (`BTAudioHALPlugin`) remain open follow-ups.
+   - **First inquiry remains unresolved.** From lines 2990 to 4848 of `boot-73`, the LE advertising event count rose by 10,958 with one Classic inquiry counted and no result. By line 4994, the count reached two and the first EIR appeared. At line 8404 there were 14 inquiry commands, six completions and 24 EIR events. The old counters missed cancellations. They cannot establish that dense LE traffic or the vendor command failures caused the delay.
+
+### Discovery and audio checks
+
+The new `inquiry` line separates complete requests sent to the UART, Command Status acceptance/rejection, cancel requests, successful/failed cancellation, and Inquiry Complete events (including failures). A successful cancellation can end a query without a completion event. `reqMs` and `maxResp` describe the last request. `leOn`, `leOff` and `leDup` describe requested scan settings. Check `txLost` and `lostSync` before using these counters. The H4 pump forwards the original traffic without modifying scan parameters or retrying vendor commands.
+
+The worker records the first occurrence of each discovery event after a drain, adding at most nine snapshots per session. `upMs` is the sampling time in milliseconds since boot. Multiple events can arrive in one drain. Use a sample with `sent=1` to identify a first-round outcome. Later cumulative counts alone cannot assign an outcome to that round. A new channel starts its own five-second reporting timer.
+
+For a timing comparison, make the same phone discoverable before entering Bluetooth settings and note the time to the first visible result. Compare this interval with the first Classic result. In the log analyzer, `final` marks discovery totals sampled after shutdown and transport disconnect. On `boot-73` the last running sample had 13 commands and 22 EIRs, and the final sample had 14 and 24.
+
+Pairing is separate from audio. The same `BTAudioHALPlugin` fixup was applied in both `boot-64` and `boot-73`. Loading the plug-in alone cannot establish the active audio route. After the built-in microphone comparison, test selecting an audio accessory, playing a short sound through it and returning to the speaker after disconnecting it.
 
 On `boot-64`, the 878-byte arguments at line 537 matched entry 1 exactly.
 That entry selected neither the worker nor the BlueTool overlay. The

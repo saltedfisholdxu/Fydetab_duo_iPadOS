@@ -109,6 +109,72 @@ static void testEvents() {
   assert(!d.txUnknown && !d.txType && d.inqCmd == 1 && d.rnrCmd == 1 && d.leScanCmd == 2 && d.connCmd == 1);
 }
 
+static void testInquiry() {
+  H4Pump pump{};
+  Port uart;
+  Pipe pipe;
+  pipe.input = {1, 1, 4, 5, 0x33, 0x8b, 0x9e, 8, 3};
+  uart.room = pipe.input.size() - 1;
+  assert(!pump.step(uart, pipe, 1));
+  const auto &c = pump.counts;
+  assert(!c.inqCmd); // Last command byte not yet sent due to UART backpressure.
+  assert(!pump.inquiryChanged());
+  uart.room = 1;
+  assert(!pump.step(uart, pipe, 1));
+  assert(c.inqCmd == 1 && c.inqRequestMs == 10240 && c.inqMaxResponses == 3);
+  assert(pump.inquiryChanged() && !pump.inquiryChanged());
+  assert(uart.output == pipe.input);
+
+  // A cancelled Inquiry need not generate an Inquiry Complete event.
+  event(uart.input, 0x0f, 4, {0, 1, 1, 4}); // Inquiry accepted
+  pipe.input.insert(pipe.input.end(), {1, 2, 4, 0});
+  uart.room = pipe.room = 512;
+  assert(!pump.step(uart, pipe, 1));
+  assert(c.inqAccepted == 1 && c.inqCancel == 1 && !c.inqCancelOK && !c.inqDone);
+  assert(pump.inquiryChanged());
+  event(uart.input, 0x0e, 4, {1, 2, 4, 0}); // Inquiry Cancel succeeded
+  assert(!pump.step(uart, pipe, 1));
+  assert(c.inqCancelOK == 1 && !c.inqCancelFail && !c.inqDone && !c.errors);
+  assert(pump.inquiryChanged());
+
+  event(uart.input, 0x0f, 4, {0x0c, 1, 1, 4}); // Inquiry rejected
+  event(uart.input, 0x0e, 4, {1, 2, 4, 0x0c}); // Cancel failed
+  event(uart.input, 0x01, 1, {0});
+  event(uart.input, 0x01, 1, {0x03});
+  event(uart.input, 0x0e, 5, {1, 2, 4, 0}); // malformed length
+  event(uart.input, 0x0f, 3, {0, 1, 1});
+  event(uart.input, 0x01, 2, {0});
+  pipe.input.insert(pipe.input.end(), {
+    1, 1, 4, 4, 0, 0, 0, 9,                 // short Inquiry
+    1, 2, 4, 1, 0,                          // oversized Cancel
+    2, 1, 0, 4, 0, 1, 2, 4, 0,              // ACL containing a fake Cancel
+    1, 0x0c, 0x20, 2, 1, 1,                 // legacy enable
+    1, 0x42, 0x20, 6, 1, 2, 0, 0, 0, 0,     // extended enable with periodic filter
+    1, 0x42, 0x20, 6, 0, 0, 0, 0, 0, 0,     // disable
+    1, 0x0c, 0x20, 1, 1,                    // malformed enable
+    1, 0x0c, 0x20, 2, 1,                    // truncated enable
+  });
+  assert(!pump.step(uart, pipe, 1));
+  assert(c.inqCmd == 1 && c.inqRequestMs == 10240 && c.inqMaxResponses == 3);
+  assert(c.inqAccepted == 1 && c.inqRejected == 1);
+  assert(c.inqCancel == 1 && c.inqCancelOK == 1 && c.inqCancelFail == 1);
+  assert(c.inqDone == 2 && c.inqDoneFail == 1);
+  assert(c.errors == 2 && c.lastFailedOpcode == 0x0402);
+  assert(c.leScanCmd == 3 && c.leOn == 2 && c.leOff == 1 && c.leDup == 2);
+  assert(uart.output == pipe.input && pipe.output == uart.input);
+  assert(pump.inquiryChanged());
+  ++pump.counts.leAdv;
+  ++pump.counts.inqCmd;
+  assert(!pump.inquiryChanged()); // No per-advertisement or per-command logging.
+  ++pump.counts.inqRes;
+  assert(pump.inquiryChanged());
+  assert(!pump.step(uart, pipe, 2));
+  assert(!c.inqCmd && !c.inqRequestMs && !c.inqCancelOK && !c.leOn && !c.leDup && !c.txType);
+  assert(!pump.inquiryChanged());
+  ++pump.counts.inqCmd;
+  assert(pump.inquiryChanged());
+}
+
 struct BurstIo {
   uint64_t us = 0;
   unsigned delays = 0;
@@ -168,6 +234,7 @@ static void testDrainBurst() {
 
 int main() {
   testEvents();
+  testInquiry();
   testDrainBurst();
   H4Pump pump{};
   Port uart;

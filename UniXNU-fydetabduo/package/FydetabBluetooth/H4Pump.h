@@ -5,7 +5,7 @@
 
 namespace fydetab_bt {
 
-// Observe only event types, counts, command opcodes and status, never addresses,
+// Observe only event types, counts, opcodes, status and discovery settings, never addresses,
 // link keys, PINs, advertisement contents, ACL, SCO or ISO payloads. This
 // parser is diagnostic only. The pipe always carries the unmodified H4 stream.
 struct FailedOp {
@@ -18,10 +18,16 @@ struct EventCounts {
   static constexpr unsigned kMaxFailedOps = 6;
   uint32_t events = 0, discovery = 0, connections = 0, auth = 0, paired = 0, errors = 0;
   uint32_t encrypted = 0, linkErrors = 0;
-  // Split discovery & TX command counters (privacy-safe: counts/opcodes only).
+  // Session totals. Requested settings do not imply controller acceptance.
   uint32_t inqCmd = 0, inqRes = 0, inqDone = 0, eir = 0;
+  uint32_t inqAccepted = 0, inqRejected = 0, inqDoneFail = 0;
+  uint32_t inqCancel = 0, inqCancelOK = 0, inqCancelFail = 0;
+  uint32_t inqRequestMs = 0;
+  uint8_t inqMaxResponses = 0;
   uint32_t rnrCmd = 0, rnrOk = 0, rnrFail = 0;
   uint32_t leScanCmd = 0, leAdv = 0, connCmd = 0;
+  uint32_t leOn = 0, leOff = 0;
+  uint8_t leDup = 0;
   FailedOp failOps[kMaxFailedOps] = {};
   uint16_t lastFailedOpcode = 0;
   uint8_t lastStatus = 0, lastLinkEvent = 0, lastLinkStatus = 0;
@@ -34,10 +40,20 @@ struct EventCounts {
   uint8_t txType = 0, txHdr = 0;
   uint16_t txOpcode = 0;
   uint32_t txSize = 0, txSeen = 0;
+  uint8_t txInquiryLength = 0, txScanEnable = 0, txScanDup = 0;
 
   // The controller can reject asynchronous HCI commands via Command Status
   // without a subsequent Command Complete. Their byte layouts differ.
   void commandResult(uint8_t code) {
+    // Inquiry is asynchronous (Command Status). A successful Inquiry Cancel
+    // ends it via Command Complete without an Inquiry Complete event.
+    if (event == 0x0f && opcode == 0x0401) {
+      if (code) ++inqRejected;
+      else ++inqAccepted;
+    } else if (event == 0x0e && size == 4 && opcode == 0x0402) {
+      if (code) ++inqCancelFail;
+      else ++inqCancelOK;
+    }
     if (code) {
       ++errors;
       lastFailedOpcode = opcode;
@@ -83,8 +99,8 @@ struct EventCounts {
         commandResult(status);
       }
     } else if (event == 0x01 && size == 1) {
-      if (!seen) status = b;
-      if (end) ++inqDone;
+      ++inqDone;
+      if (b) ++inqDoneFail;
     } else if (event == 0x3e) { // LE Meta, the first byte is a subevent.
       if (!seen) sub = b;
       if ((sub == 1 && size == 19) || (sub == 0x0a && size == 31)) {
@@ -166,14 +182,34 @@ struct EventCounts {
       }
       if (!--txHdr) {
         if (txType == 1) {
-          if (txOpcode == 0x0401) ++inqCmd;
+          if (txOpcode == 0x0402 && !txSize) ++inqCancel;
           else if (txOpcode == 0x0419) ++rnrCmd;
-          else if (txOpcode == 0x200c || txOpcode == 0x2042) ++leScanCmd;
           else if (txOpcode == 0x0405 || txOpcode == 0x200d || txOpcode == 0x2043) ++connCmd;
         }
         if (!txSize) txType = 0;
       }
       return;
+    }
+    // Commit settings only after the entire command reached the UART.
+    if (txType == 1 && txOpcode == 0x0401 && txSize == 5) {
+      if (txSeen == 3) txInquiryLength = b;
+      if (txSeen == 4) {
+        ++inqCmd;
+        inqRequestMs = 1280u * txInquiryLength;
+        inqMaxResponses = b;
+      }
+    } else if (txType == 1 && ((txOpcode == 0x200c && txSize == 2) ||
+                               (txOpcode == 0x2042 && txSize == 6))) {
+      if (!txSeen) txScanEnable = b;
+      if (txSeen == 1) txScanDup = b;
+      if (txSeen + 1 == txSize) {
+        ++leScanCmd;
+        if (txScanEnable == 0) ++leOff;
+        if (txScanEnable == 1) {
+          ++leOn;
+          leDup = txScanDup;
+        }
+      }
     }
     if (++txSeen == txSize) txType = 0;
   }
@@ -191,6 +227,19 @@ struct H4Pump {
   uint32_t txAt = 0, txSize = 0, rxAt = 0, rxSize = 0;
   uint8_t tx[256] = {}, rx[256] = {};
   EventCounts counts;
+  unsigned reportedSteps = 0;
+
+  // Sample the first occurrence of each event after a drain. Counters are
+  // cumulative within a generation, so this adds at most nine reports.
+  bool inquiryChanged() {
+    const auto &c = counts;
+    unsigned steps = (c.inqCmd != 0) + (c.inqAccepted != 0) + (c.inqRejected != 0) +
+                     (c.inqCancel != 0) + (c.inqCancelOK != 0) + (c.inqCancelFail != 0) +
+                     (c.inqRes != 0) + (c.inqDone != 0) + (c.inqDoneFail != 0);
+    if (steps <= reportedSteps) return false;
+    reportedSteps = steps;
+    return true;
+  }
 
   template <class Port, class Pipe>
   const char *step(Port &uart, Pipe &pipe, uint32_t generation) {
