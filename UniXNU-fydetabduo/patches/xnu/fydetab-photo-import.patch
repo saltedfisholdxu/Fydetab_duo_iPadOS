@@ -17,17 +17,65 @@
  	if (p->p_pptr && (p->p_lflag & P_LPPWAIT)) {
  		proc_lock(p);
  		p->p_lflag &= ~P_LPPWAIT;
-@@ -9555,6 +9558,7 @@
+@@ -9543,3 +9546,44 @@
++/* FYDE_KILL_BEGIN */
++/* build_signal_reason stores current_proc at reason creation. This
++ * identifies the sending context, not necessarily the policy owner. */
++static void
++fyde_playback_kill(proc_t p, os_reason_t reason)
++{
++	if (reason == OS_REASON_NULL || reason->osr_namespace != OS_REASON_SIGNAL ||
++	    reason->osr_code != SIGKILL || (reason->osr_flags & OS_REASON_FLAG_FROM_USERSPACE) ||
++	    !reason->osr_kcd_buf || !reason->osr_bufsize ||
++	    reason->osr_bufsize > OS_REASON_BUFFER_MAX_SIZE) return;
++
++	kcdata_iter_t it = kcdata_iter(reason->osr_kcd_buf, reason->osr_bufsize);
++	if (!kcdata_iter_valid(it) || kcdata_iter_type(it) != KCDATA_BUFFER_BEGIN_OS_REASON) return;
++	pid_t sender = -1;
++	const char *name = NULL;
++	KCDATA_ITER_FOREACH(it) {
++		if (kcdata_iter_type(it) == KCDATA_TYPE_PID) {
++			if (sender != -1 || kcdata_iter_size(it) != sizeof(sender)) return;
++			memcpy(&sender, kcdata_iter_payload(it), sizeof(sender));
++			if (sender < 0) return;
++		} else if (kcdata_iter_type(it) == KCDATA_TYPE_PROCNAME) {
++			if (name || kcdata_iter_size(it) != sizeof(p->p_name)) return;
++			name = kcdata_iter_string(it, 0);
++			if (!name) return;
++		}
++	}
++	if (KCDATA_ITER_FOREACH_FAILED(it) || sender < 0 || !name) return;
++	static const char *const roles[] = {
++		"launchd", "kernel_task", "runningboardd", "watchdogd", "SpringBoard",
++		"MobileSlideShow", "mediaserverd", "mediaplaybackd", "replayd", "assetsd", NULL
++	};
++	const char *role = "other";
++	for (unsigned i = 0; roles[i]; ++i) {
++		if (!strcmp(name, roles[i])) {
++			role = roles[i];
++			break;
++		}
++	}
++	printf("fydetab: playback-kill pid=%d sender=%d role=%s\n", proc_getpid(p), sender, role);
++}
++/* FYDE_KILL_END */
+ /* Called from exit_with_reason() (evb10-exit-trace.patch) just before the process is torn down. */
+ static int fyde_bt_enabled(void);
+ void evb10_exit_trace(proc_t p, int rv);
+@@ -9555,6 +9599,10 @@
  	 * including exit reason description and user crash site on fatal signals
  	 * (SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGTRAP) without a full process table dump. */
  	if (evb10_trace_exits == 2) {
 +		fydetab_photo_lifecycle(p, WTERMSIG(rv), WEXITSTATUS(rv));
++		if (WTERMSIG(rv) == SIGKILL && !strcmp(p->p_name, "mediaplaybackd")) {
++			fyde_playback_kill(p, reason);
++		}
  		if ((!strcmp(p->p_name, "bluetoothd") || !strcmp(p->p_name, "BlueTool")) && fyde_bt_enabled()) {
  			printf("fydetab-bt: exit %s pid=%d signal=%d code=%d\n", p->p_name, proc_getpid(p),
  			    WTERMSIG(rv), WEXITSTATUS(rv));
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -4561,6 +4561,117 @@
+@@ -4561,6 +4561,123 @@
  	kfree_type(struct fd_vn_data, fvdata);
  }
  
@@ -36,7 +84,7 @@
 + * Counts are per role, operation, kind and outcome to preserve failure slots. */
 +extern volatile int evb10_trace_exits;
 +enum { FY_NONE, FY_MOVIE, FY_DB };
-+enum { FY_OPEN, FY_RENAME, FY_LINK, FY_CLONE, FY_UNLINK };
++enum { FY_OPEN, FY_RENAME, FY_LINK, FY_CLONE, FY_UNLINK, FY_READ_OPEN, FY_OPS };
 +static const char *const fyde_roles[] = { NULL, "replay", "writer", "assets", "library", "viewer" };
 +
 +static unsigned
@@ -72,8 +120,8 @@
 +static void
 +fyde_photo_result(unsigned op, int kind, int error)
 +{
-+	static unsigned seen[6][5][3][2];
-+	static const char *const ops[] = { "open", "rename", "link", "clone", "unlink" };
++	static unsigned seen[6][FY_OPS][3][2];
++	static const char *const ops[] = { "open", "rename", "link", "clone", "unlink", "read-open" };
 +	if (!kind) return;
 +	proc_t p = current_proc();
 +	unsigned role = fyde_photo_role(p);
@@ -114,15 +162,21 @@
 +	return fyde_photo_basename(cn->cn_nameptr, (size_t)cn->cn_namelen);
 +}
 +
++static bool
++fyde_photo_write(int flags)
++{
++	return (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0;
++}
++
 +static int
 +fyde_photo_open(vnode_t vp, int flags)
 +{
-+	if (!(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) ||
-+	    !fyde_photo_role(current_proc())) return FY_NONE;
++	if ((flags & (O_EVTONLY | O_EXEC)) || !fyde_photo_role(current_proc())) return FY_NONE;
 +	const char *name = vnode_getname(vp);
 +	if (!name) return FY_NONE;
 +	int kind = fyde_photo_basename(name, strlen(name));
 +	vnode_putname(name);
++	if (!fyde_photo_write(flags) && kind != FY_MOVIE) return FY_NONE;
 +	return kind;
 +}
 +
@@ -145,41 +199,42 @@
  /*
   * Check permissions, allocate an open file structure,
   * and call the device open routine if any.
-@@ -4654,6 +4765,9 @@
+@@ -4654,6 +4771,9 @@
  			error = EINTR;
  		}
  		fp_free(p, indx, fp);
-+		if (uflags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) {
++		if (fyde_photo_write(uflags)) {
 +			fyde_photo_result(FY_OPEN, fyde_photo_miss(ndp->ni_dirp, ndp->ni_segflg), error);
 +		}
  		return error;
  	}
  
-@@ -4663,6 +4777,7 @@
+@@ -4663,6 +4783,8 @@
  
  	uu->uu_dupfd = 0;
  	vp = ndp->ni_vp;
 +	int photo_kind = fyde_photo_open(vp, uflags);
++	unsigned photo_op = fyde_photo_write(uflags) ? FY_OPEN : FY_READ_OPEN;
  
  	fp->fp_glob->fg_flag = flags & (FMASK | O_EVTONLY | FENCRYPTED | FUNENCRYPTED);
  	fp->fp_glob->fg_ops = &vnops;
-@@ -4857,6 +4972,7 @@
+@@ -4857,6 +4979,7 @@
  	proc_fdunlock(p);
  
  	*retval = indx;
-+	fyde_photo_result(FY_OPEN, photo_kind, 0);
++	fyde_photo_result(photo_op, photo_kind, 0);
  
  	return 0;
  bad:
-@@ -4877,6 +4993,7 @@
+@@ -4877,6 +5000,7 @@
  	vn_close(vp, fp->fp_glob->fg_flag, &context);
  	vnode_put(vp);
  	fp_free(p, indx, fp);
-+	fyde_photo_result(FY_OPEN, photo_kind, error);
++	fyde_photo_result(photo_op, photo_kind, error);
  
  	return error;
  }
-@@ -5634,8 +5751,11 @@
+@@ -5634,8 +5758,11 @@
  
  	error = nameiat(&nd, fd1);
  	if (error) {
@@ -191,7 +246,7 @@
  	vp = nd.ni_vp;
  
  	nameidone(&nd);
-@@ -5674,8 +5794,12 @@
+@@ -5674,8 +5801,12 @@
  	nd.ni_dirp = link;
  	error = nameiat(&nd, fd2);
  	if (error != 0) {
@@ -204,7 +259,7 @@
  	dvp = nd.ni_dvp;
  	lvp = nd.ni_vp;
  
-@@ -5819,6 +5943,10 @@
+@@ -5819,6 +5950,10 @@
  		vnode_put(dvp);
  	}
  	vnode_put(vp);
@@ -215,7 +270,7 @@
  	return error;
  }
  
-@@ -6088,6 +6216,7 @@
+@@ -6088,6 +6223,7 @@
  	cn_flags |= CN_ALLOWRSRCFORK;
  #endif
  
@@ -223,7 +278,7 @@
  	__unlink_data = kalloc_type(typeof(*__unlink_data), Z_WAITOK);
  	ndp = &__unlink_data->nd;
  #if CONFIG_FSE
-@@ -6118,6 +6247,7 @@
+@@ -6118,6 +6254,7 @@
  	dvp = ndp->ni_dvp;
  	vp = ndp->ni_vp;
  
@@ -231,7 +286,7 @@
  	/* With Carbon delete semantics, busy files cannot be deleted */
  	if (unlink_flags & VNODE_REMOVE_NODELETEBUSY) {
  		flags |= VNODE_REMOVE_NODELETEBUSY;
-@@ -6323,6 +6453,10 @@
+@@ -6323,6 +6460,10 @@
  
  early_out:
  	kfree_type(typeof(*__unlink_data), __unlink_data);
@@ -242,7 +297,7 @@
  	return error;
  }
  
-@@ -8657,8 +8791,10 @@
+@@ -8657,8 +8798,10 @@
  	NDINIT(&tond, CREATE, OP_LINK, follow | WANTPARENT | AUDITVNPATH2,
  	    UIO_USERSPACE, dst, ctx);
  	if ((error = nameiat(&tond, dst_dirfd))) {
@@ -253,7 +308,7 @@
  	cnp = &tond.ni_cnd;
  	tdvp = tond.ni_dvp;
  	tvp = tond.ni_vp;
-@@ -8841,6 +8977,7 @@
+@@ -8841,6 +8984,7 @@
  		vnode_put(tvp);
  	}
  	vnode_put(tdvp);
@@ -261,7 +316,7 @@
  	return error;
  }
  
-@@ -8869,6 +9006,7 @@
+@@ -8869,6 +9013,7 @@
  	NDINIT(&fromnd, LOOKUP, OP_COPYFILE, follow | AUDITVNPATH1,
  	    UIO_USERSPACE, uap->src, ctx);
  	if ((error = nameiat(&fromnd, uap->src_dirfd))) {
@@ -269,7 +324,7 @@
  		return error;
  	}
  
-@@ -8998,6 +9136,7 @@
+@@ -8998,6 +9143,7 @@
  		struct vnode_attr fv_attr, tv_attr;
  	} * __rename_data;
  
@@ -277,7 +332,7 @@
  	__rename_data = kalloc_type(typeof(*__rename_data), Z_WAITOK);
  	fromnd = &__rename_data->from_node;
  	tond = &__rename_data->to_node;
-@@ -9029,6 +9168,7 @@
+@@ -9029,6 +9175,7 @@
  		if ((error = nameiat(fromnd, fromfd))) {
  			goto out1;
  		}
@@ -285,7 +340,7 @@
  		fdvp = fromnd->ni_dvp;
  		fvp  = fromnd->ni_vp;
  
-@@ -9047,6 +9187,9 @@
+@@ -9047,6 +9194,9 @@
  			}
  			goto out1;
  		}
@@ -295,7 +350,7 @@
  		tdvp = tond->ni_dvp;
  		tvp  = tond->ni_vp;
  	}
-@@ -9704,6 +9847,13 @@
+@@ -9704,6 +9854,13 @@
  	}
  
  	kfree_type(typeof(*__rename_data), __rename_data);

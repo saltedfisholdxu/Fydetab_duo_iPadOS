@@ -1,6 +1,7 @@
 """Exercise the actual filtered XNU photo telemetry with host sanitizers."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -22,9 +23,26 @@ class PhotoImport(unittest.TestCase):
         self.assertIn("vnode_put(vp);\n+\tif (photo_target_missed) {\n+\t\tphoto_kind = fyde_photo_miss(link, segflg);", patch)
         self.assertIn("if ((error = nameiat(&fromnd, uap->src_dirfd))) {\n+\t\tfyde_photo_result(FY_CLONE, fyde_photo_miss(uap->src, UIO_USERSPACE), error);", patch)
         added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+"))
-        self.assertEqual(added.count("printf("), 3)
+        self.assertIn("fyde_playback_kill(p, reason);", added)
+        self.assertIn("fyde_photo_result(photo_op, photo_kind, 0);", added)
+        self.assertEqual(added.count("printf("), 4)
         self.assertNotIn("return error", added)
         self.assertNotIn("copyout(", added)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires the Darwin kcdata iterators")
+    def test_signal_context(self):
+        block = PATCH.read_text().split("+/* FYDE_KILL_BEGIN */", 1)[1].split("+/* FYDE_KILL_END */", 1)[0]
+        helper = "\n".join(line[1:] for line in block.splitlines() if line.startswith("+"))
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "signal"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                            "-x", "c", "-", "-o", exe], text=True, check=True,
+                           input=SIGNAL_TEST.replace("/* insert */", helper))
+            lines = subprocess.check_output([exe], text=True).splitlines()
+        self.assertEqual(lines, ["fydetab: playback-kill pid=55 sender=1 role=launchd",
+                                 "fydetab: playback-kill pid=55 sender=1 role=other",
+                                 "fydetab: playback-kill pid=55 sender=0 role=kernel_task"])
 
     def test_privacy_scope_and_limits(self):
         text = PATCH.read_text()
@@ -47,7 +65,9 @@ class PhotoImport(unittest.TestCase):
             "fydetab: photo proc=assets pid=21 op=link kind=movie err=13",
             "fydetab: photo proc=assets pid=21 op=clone kind=movie err=2",
             "fydetab: photo proc=assets pid=21 op=exit kind=none err=0 signal=6 code=0"])
-        self.assertEqual(lines[9:-1], [
+        self.assertEqual(lines[9:17], [
+            "fydetab: photo proc=viewer pid=21 op=read-open kind=movie err=0"] * 8)
+        self.assertEqual(lines[17:-1], [
             "fydetab: photo proc=assets pid=21 op=open kind=db err=0"] * 8)
         self.assertEqual(lines[-1], "fydetab: photo proc=assets pid=21 op=open kind=db err=28")
 
@@ -59,6 +79,13 @@ PREAMBLE = r"""
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+// Darwin-only open flags for hosts with a different fcntl.h.
+#ifndef O_EVTONLY
+#define O_EVTONLY 0x00008000
+#endif
+#ifndef O_EXEC
+#define O_EXEC 0x40000000
+#endif
 typedef struct proc {const char *p_name;} *proc_t;
 static struct proc current;
 static int proc_getpid(proc_t p) {assert(p == &current); return 21;}
@@ -119,7 +146,10 @@ int main(void) {
     assert(fyde_photo_basename("Photos.sqlite", 13) == FY_DB);
     assert(fyde_photo_component(&cn) == FY_MOVIE);
     current.p_name = "mediaplaybackd";
-    assert(!fyde_photo_open("private.mp4", O_RDONLY));
+    assert(fyde_photo_open("private.mp4", O_RDONLY) == FY_MOVIE);
+    assert(!fyde_photo_open("private.mp4", O_EVTONLY));
+    assert(!fyde_photo_open("private.mp4", O_EXEC));
+    assert(!fyde_photo_open("Photos.sqlite", O_RDONLY));
     assert(!fyde_photo_open(NULL, O_CREAT));
     fyde_photo_result(FY_OPEN, fyde_photo_open("private.mp4", O_RDWR), 0);
     current.p_name = "assetsd";
@@ -133,8 +163,57 @@ int main(void) {
     fyde_photo_result(FY_LINK, fyde_photo_miss("/redacted/target.MOV", UIO_USERSPACE), 13);
     fyde_photo_result(FY_CLONE, fyde_photo_miss("/redacted/source.mp4", UIO_USERSPACE), 2);
     fydetab_photo_lifecycle(&current, 6, 0);
+    current.p_name = "MobileSlideShow";
+    for (int i = 0; i < 12; ++i)
+        fyde_photo_result(FY_READ_OPEN, fyde_photo_open("private.MOV", O_RDONLY), 0);
+    current.p_name = "assetsd";
     for (int i = 0; i < 10000; ++i) fyde_photo_result(FY_OPEN, FY_DB, 0);
     fyde_photo_result(FY_OPEN, FY_DB, 28);
+}
+"""
+
+SIGNAL_TEST = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <signal.h>
+#include <kern/kcdata.h>
+#define OS_REASON_SIGNAL 2
+#define OS_REASON_FLAG_FROM_USERSPACE 4
+#define OS_REASON_BUFFER_MAX_SIZE 5120
+#define OS_REASON_NULL NULL
+typedef struct reason {
+    unsigned osr_namespace, osr_code, osr_flags, osr_bufsize;
+    void *osr_kcd_buf;
+} *os_reason_t;
+typedef struct proc {char p_name[33];} *proc_t;
+static int proc_getpid(proc_t p) { (void)p; return 55; }
+/* insert */
+int main(void) {
+    struct proc p = {"mediaplaybackd"};
+    // 16-byte alignment, padded PID and process name, then spare capacity.
+    uint64_t buf[20] = {KCDATA_BUFFER_BEGIN_OS_REASON, 0,
+        KCDATA_TYPE_PID | (16ull << 32), 12, 1, 0,
+        KCDATA_TYPE_PROCNAME | (48ull << 32), 15, 0, 0, 0, 0, 0, 0,
+        KCDATA_TYPE_BUFFER_END, 0};
+    struct reason r = {OS_REASON_SIGNAL, SIGKILL, 0, sizeof(buf), buf};
+    char *name = (char *)&buf[8];
+    strcpy(name, "launchd");
+    fyde_playback_kill(&p, NULL);
+    r.osr_flags = OS_REASON_FLAG_FROM_USERSPACE; fyde_playback_kill(&p, &r);
+    r.osr_flags = 0; r.osr_namespace = 1; fyde_playback_kill(&p, &r);
+    r.osr_namespace = OS_REASON_SIGNAL; r.osr_code = 7; fyde_playback_kill(&p, &r);
+    r.osr_code = SIGKILL;
+    for (unsigned n = 0; n < 128; ++n) {
+        r.osr_bufsize = n; fyde_playback_kill(&p, &r);
+    }
+    r.osr_bufsize = sizeof(buf);
+    buf[3] = 13; fyde_playback_kill(&p, &r); buf[3] = 12;
+    buf[7] = 14; fyde_playback_kill(&p, &r); buf[7] = 15;
+    fyde_playback_kill(&p, &r);
+    strcpy(name, "launchd-private"); fyde_playback_kill(&p, &r);
+    memset(name, 'a', 33); fyde_playback_kill(&p, &r);
+    buf[4] = 0; strcpy(name, "kernel_task"); fyde_playback_kill(&p, &r);
 }
 """
 
