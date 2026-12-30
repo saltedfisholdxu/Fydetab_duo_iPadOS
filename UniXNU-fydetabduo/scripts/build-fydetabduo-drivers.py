@@ -15,6 +15,10 @@ COMPONENTS = {
     'FydetabUsb': (('kits/fydetabduo/FydetabUsb/NativeUsb.cpp',), 'fydetab-usb', ('build/fydetab-usb',), 'object'),
     'FydetabPower': (('kits/fydetabduo/FydetabPower/FydetabPower.cpp',), 'fydetab-power', ('build/fydetab-power',), 'object'),
     'FydetabWifi': (('kits/fydetabduo/FydetabWifi/FydetabWifi.cpp',), 'fydetab-wifi', (), False),
+    'FydetabWifiNet': (('kits/fydetabduo/FydetabWifi/WifiNet.cpp',), 'fydetab-wifinet', (), 'object'),
+    'FydetabBluetooth': (('kits/fydetabduo/FydetabBluetooth/FydetabBluetooth.cpp',
+                          'kits/fydetabduo/FydetabBluetooth/UartSkywalk.c'),
+                         'fydetab-bluetooth', ('build/fydetab-bluetooth',), False),
     'FydetabAudio': (('kits/fydetabduo/FydetabAudio/FydetabAudio.cpp',), 'fydetab-audio', (), False),
     'Mali': (('kits/fydetabduo/Mali/Mali.cpp',), 'mali', (), False),
     'NativeLegacyDisplay': (('kits/fydetabduo/FydetabDisplay/NativeLegacyDisplay.cpp',), 'native-legacy-display',
@@ -30,6 +34,7 @@ FORCE_INCLUDE = {
 }
 
 RECORD = 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+BSD_RECORD = 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/if_utun.o.json'
 MACHO = (0xfeedfacf, 0x100000c, 0, 1)
 LC_BUILD_VERSION = 0x32
 DEPLOYMENT = (2, 0x110000)
@@ -56,6 +61,10 @@ def compiler_command(record, source, destination, includes=(), force_include=Non
         '-I', str(ROOT / '.cache/xnu-work/osfmk'),
         '-Wno-error=unknown-warning-option',
     ])
+    # Preserve the XNU record's exception for designated kernel struct
+    # initializers (including the IOKit typed allocator declarations).
+    if '-Wno-missing-designated-field-initializers' in arguments:
+        command.append('-Wno-missing-designated-field-initializers')
     for include in includes:
         command.extend(['-I', str(ROOT / include)])
     if force_include:
@@ -98,16 +107,16 @@ def main():
     args = parser.parse_args()
 
     relatives, directory, includes, bound = COMPONENTS[args.component]
-    record_path = ROOT / RECORD
-    if not record_path.is_file():
-        raise SystemExit('%s is missing: run "unixnu build kernel" bootstrap first' % record_path)
-    record = json.loads(record_path.read_text().strip().rstrip(','))
-
     out = ROOT / 'build' / directory
     out.mkdir(parents=True, exist_ok=True)
     objects, commands, logs = [], [], []
     for relative in relatives:
         source = ROOT / relative
+        # The Skywalk provider needs the BSD C headers and build defines.
+        record_path = ROOT / (BSD_RECORD if source.suffix == '.c' else RECORD)
+        if not record_path.is_file():
+            raise SystemExit('%s is missing: run "unixnu build kernel" bootstrap first' % record_path)
+        record = json.loads(record_path.read_text().strip().rstrip(','))
         if not source.is_file():
             raise SystemExit('%s is missing' % source)
         destination = out / (Path(relative).stem + '.o')

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Summarize one FYDELOG2 boot per file. Only print selected driver evidence."""
+import argparse
+from pathlib import Path
+import re
+import tomllib
+
+
+IPAD = "Darwin Kernel Version 23.6.0:"
+MAC = "Darwin Kernel Version 25.5.0:"
+SLOT_BYTES = 4 * 1024 * 1024
+PROFILE = re.compile(r"^fydetab: profile bt=(\d) trace=(\d) venc=(\d)$", re.M)
+NOTICE = re.compile(r"com\.apple\.xpc\.launchd\|[^\n]{0,120}<Notice>: boot-args = ([^\n]{1,999})\n")
+SWITCH = {"0": "off", "1": "on"}
+BT = {"0": "off", "1": "probe", "2": "resident"}
+
+
+def options(log):
+    profiles = PROFILE.findall(log)
+    if profiles:
+        if len(profiles) != 1:
+            return "args unknown"
+        b, c, v = profiles[0]
+        return f"kernel BT={BT.get(b, 'unknown')} trace={SWITCH.get(c, 'unknown')} VENC={SWITCH.get(v, 'unknown')}"
+    rows = NOTICE.findall(log)
+    if len(rows) != 1:
+        return "args unknown"
+    # Console truncation can remove tail flags even from a newline-terminated
+    # notice. Only infer absent options when the entire base entry matches.
+    with (Path(__file__).resolve().parents[1] / "board.toml").open("rb") as f:
+        base = " ".join(tomllib.load(f)["payload"]["kernel_args"])
+    tokens = rows[0].split()
+
+    def flag(key, modes):
+        hits = [t.partition("=")[2] for t in tokens if t.partition("=")[0] == key]
+        if not hits and rows[0] == base:
+            return "off"
+        return modes.get(hits[0], "unknown") if len(hits) == 1 else "unknown"
+
+    trace = "unknown" if any(t.startswith("evb10-ps=") for t in tokens) else flag("fydetab-pdm", SWITCH)
+    return f"launchd BT={flag('fydetab-bt', BT)} trace={trace} VENC={flag('fydetab-venc', SWITCH)}"
+
+
+# Never echo boot arguments, device addresses, exit descriptions or backtraces.
+# The last snapshot of a cumulative counter supersedes earlier samples.
+BT_COUNTERS = re.compile(
+    r"fydetab-bt: ((?:sk|link) session=\d+)(?: (?:tx|rx|events|discovery|links|auth|ssp|encrypted|"
+    r"failures|op|status|event|lostSync)=(?:0x[0-9a-f]+|\d+))+")
+MIC_COUNTERS = re.compile(
+    r"fydetab: audio: PDM1 (?:HAL totals: before=\d+ hit=\d+ after=\d+ invalid=\d+ nonzero=\d+|"
+    r"(?:running|hardware off): reads_seen=\d+ starts=\d+ stops=\d+ frames=\d+ failures=\d+ active=[01])")
+MIX = re.compile(r"fydetab: audio: plug-in: \d+ writes \(\d+ frames/io, \d+ total\); "
+                 r"ahead -?\d+\.\.-?\d+ behind -?\d+\.\.-?\d+; (mix peak \d+);")
+BT_STATUS = "|".join("""
+    ok unavailable map-failed bt-in-use bt-reset-high bt-enable gpio-level gpio-restore gpio-setup
+    gpio3-unavailable mux-in-use clock-restore uart-clock uart-divisor-in-use uart-dlab uart-held-reset
+    uart-id uart-in-use uart-mux uart-pins-in-use uart-pull uart-restore uart-rts uart-setup
+    tx-timeout rx-failed command-failed command-rejected no-command-credit hardware-error unexpected-h4-type
+    missing-parameters missing-status bad-bdaddr-length bad-complete-length bad-reset-length
+    bad-status-length bad-vendor-length bad-version-length hcd-boot-baud hcd-fast-baud hcd-format
+    hcd-missing hcd-timeout hcd-wrong-rom hcd-wrong-version bdaddr-wrong-rom bdaddr-no-source
+    bdaddr-readback bdaddr-derived-invalid sk-register sk-registry h4-line h4-tx-size h4-tx h4-rx-size
+""".split())
+EVENT = re.compile(
+    r"fydetab-bt: (?:HYM8563 CLKOUT (?:32768-(?:inherited|enabled)|other-rate-preserved|read-failed|"
+    r"readback-(?:failed|mismatch)|write-failed)"
+    r"|init stage=(?:rom|patch|baud|wifi|address) ms=\d+ status=(?:" + BT_STATUS + r")$"
+    r"|(?:" + BT_STATUS + r") opcode=(?:0x[0-9a-f]+|0)(?: (?:status|lsr|msr|live_msr|reset|tx|rx|off_ms)=(?:0x[0-9a-f]+|-?\d+))*"
+    r"|(?:ROM|probe) manufacturer=(?:0x[0-9a-f]+|0) sub=(?:0x[0-9a-f]+|0)"
+    r"(?: rev=(?:0x[0-9a-f]+|0)(?: reset=\d+ tx=\d+ rx=\d+(?: off_ms=\d+)?| addressRead=[01]))?"
+    r"|patch records=\d+(?: ROM=(?:0x[0-9a-f]+|0) current=(?:0x[0-9a-f]+|0) status=(?:" + BT_STATUS + r")\b)?"
+    r"|worker-start-failed"
+    r"|UART9 H4 ready speed=\d+ address=verified|prelaunch status=\d+ wait_ms=\d+ age_ms=\d+"
+    r"|bootstrap overlay verified=\d+ stage=\d+ status=-?\d+ controller=\d+|bootstrap status=-?\d+ wait=\d+"
+    r"|sk connect unit=\d+|sk connect rejected pid=\d+ err=\d+(?: boot=-?\d+ conn=[01])?"
+    r"|sk channel spec buf=\d+ slots=\d+/\d+ pid=\d+ error=\d+|channel generation=\d+"
+    r"|vmm-present hidden for bluetoothd pid=\d+ hits=\d+|reinit attempt=\d+ failed=(?:" + BT_STATUS + r")"
+    r"|sk TIOCSETA cflag=(?:0x[0-9a-f]+|0) speed=\d+/\d+ (?:accepted|unsupported)"
+    r"|sk disconnect unit=\d+ rx_dropped=\d+|ctl_register error=\d+"
+    r"|exit (?:bluetoothd|BlueTool) pid=\d+ signal=\d+ code=\d+)"
+    r"|fydetab-venc: (?:EFI DMA verified|DMA window unverified, disabled|AVE2 ready|open session=\d+ codec=(?:HEVC|AVC)"
+    r"|frame=\d+ size=\d+x\d+ bytes=\d+(?: idr=[01] us=\d+)?|stopped frames=\d+|selector=\d+ status=(?:0x[0-9a-f]+|0)"
+    r"|bus unavailable|unsupported (?:id|format)|mmu\d not idle|encoder busy or reset failed|cannot map DMA window"
+    r"|worker failed|startup failed|cannot register AVE2|no surface root|preflight failed"
+    r"|job failed status=(?:0x[0-9a-f]+|0)(?: reset=[01] disabled)?)"
+    r"|fydetab: capture-exit (?:backboardd|SpringBoard|replayd|audiomxd|mediaserverd|VTEncoderXPCService)"
+    r" pid=\d+ signal=\d+ code=\d+"
+    r"|fydetab: capture-stack pid=\d+ (?:depth=\d+(?: stop=(?:limit|misaligned-fp|fp-range|unreadable|"
+    r"invalid-lr|nonascending|end|no-fp))?|unavailable=(?:not-current|no-registers)|cache=unavailable)"
+    r"|mali: (?:backboardd|SpringBoard) closes its connection")
+
+
+def report(raw):
+    text = raw.replace(b"\0", b"").decode("ascii", errors="replace").replace("\r\n", "\n")
+    panic = "panic(cpu " in text or "fydetab: panic halted on screen" in text
+    state = "panic=yes" if panic else "panic=no"
+    if len(re.findall(r"^Darwin Kernel Version ", text, re.M)) != 1:
+        return "unknown or mixed boot"
+    if not text.startswith(IPAD):
+        return ("macOS " if text.startswith(MAC) else "unknown ") + state
+    log = text[:text.rfind("\n") + 1]
+    rows, counters = [], {}
+    shutdown = False
+    for i, line in enumerate(log.splitlines(), 1):
+        # A final PDM1 hardware-off report and the next 5 s HAL sample may
+        # arrive during shutdown. Keep them without counting daemon teardown.
+        if mic := MIC_COUNTERS.fullmatch(line):
+            if not shutdown or "PDM1 running:" not in line:
+                key = "HAL" if "HAL totals" in line else "PDM"
+                counters[key] = (i, mic.group().partition(": ")[2])
+            continue
+        if shutdown:
+            continue
+        if "System shutdown initiated by:" in line or "shutdown UNINITIALIZED ->" in line:
+            rows.append((i, "shutdown"))
+            shutdown = True
+        elif snapshot := BT_COUNTERS.fullmatch(line):
+            counters[snapshot[1]] = (i, snapshot.group().partition(": ")[2])
+        elif mix := MIX.match(line):
+            counters["mix"] = (i, "audio: " + mix[1])
+        elif match := EVENT.match(line):
+            rows.append((i, match.group().partition(": ")[2]))
+    rows.extend(counters.values())
+    return "\n".join([f"iPadOS {state} {options(log)}", *(f"L{i} {s}" for i, s in sorted(rows))])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("logs", type=Path, nargs="+")
+    for path in parser.parse_args().logs:
+        with path.open("rb") as f:
+            raw = f.read(SLOT_BYTES + 1)
+        if len(raw) > SLOT_BYTES:
+            parser.error("input exceeds one 4 MiB FYDELOG2 slot")
+        label = path.name if re.fullmatch(r"boot-\d+\.log|latest\.log", path.name) else "log"
+        print(label, report(raw))

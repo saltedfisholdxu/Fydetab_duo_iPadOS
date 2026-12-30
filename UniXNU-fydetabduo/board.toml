@@ -45,32 +45,42 @@ archives = [
   "build-fydetabduo-power.py",
   "build-fydetabduo-display.py",
   "build-rk3588-dvfs.py kits/fydetabduo/Rk3588DvfsBoard.cpp",
+  "build-wifi-firmware.py",
   "build-fydetabduo-drivers.py FydetabWifi",
+  "build-fydetabduo-wifinet.py",
   "build-fydetabduo-drivers.py FydetabAudio",
+  "build-bluetooth-firmware.py --require",
+  "build-fydetabduo-drivers.py FydetabBluetooth",
+  "build-fydetabduo-venc.py",
 ]
 
 [payload]
 volume = "FYDEESP"
 size_mib = 256
 loader = "firmware"
-title = "UniXNU Fydetab Duo"
+title = "iPadOS (BT Off)"
 dram_size = "0xF8000000"
 panic_screen = false
 trust_cache_sha256 = [
   "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
-  "81c9ee6e13573045dfbf9bdb69979d1bb850dd44af5d6bc767f80075dc2083ef",
+  "f2641748d3216fdbef4cef1e974f83c7342291ecad5ccd2ac160d5d150dea5d1",
 ]
 # Preserve all 4 ipados-17.7.11-21H461 profile text_fixups (profiles.py replaces lists rather than appending),
-# plus 4 UIKitCore keyboard fixups for Fydetab Duo's 16:10 800x1280 pt portrait screen:
+# plus the classic Wildcat keyboard selection and docked-width checks below.
 #   1. 0x18a1a1330 (_UIKeyboardComputeKeyboardIdiomFromScreenTraits): idiom 24 -> 26 (iPad 9.7"/Mini)
 #   2. 0x18a2af574 (_UIKeyboardGetDerivedKeyboardForSpecificOrientation): nop the 1280>1210 && !enableProKeyboard
 #      trap (which previously jumped to dead 12.9"-non-Pro fallback 0x18a2af694 and bypassed idiom=26 completely!)
 #      so execution reaches Apple's real idiom=26 branch 0x18a2afb40 (Wildcat-Portrait, basis 800x258).
 #   3. 0x18a239d44 (-[UIKeyboardPreferencesController crescendoEnabled]): return NO
 #   4. 0x18a2394cc (-[UIKeyboardPreferencesController inputModeSupportsCrescendo:]): return NO
-#      Routes keyboard rendering cleanly from Crescendo TUIKeyplaneView (whose AutoLayout over-widened keys to
-#      834 pt and clipped delete/done/shift/kbd on the right) to classic UIKBKeyplaneView (Wildcat-Portrait 768 pt
-#      stretched by 800/768 = 1.041667 from origin.x=0 across 0..800 pt).
+#      Use UIKBKeyplaneView for the classic Wildcat layouts. Their original
+#      coordinate spaces are 768 x 258 pt portrait and 1024 x 343 pt landscape.
+# plus 2 CoreMotion.framework fixups for J120 (hwType=62) native auto-rotation with LIS2DW12 accelerometer (no AOP/Gyro):
+#   5. dyld_shared_cache_arm64.05 @ 0x63e6334 (VA 0x193e7e334, CLPlatformInfo::queryMotionCaps J120):
+#      mov w19, #0x30fa -> mov w19, #0x30ba (clears bit 6 = AOP SPU orientation so CLOrientationNotifier opens
+#      CLAccelerometer 0xFF00:0x0003 instead of waiting forever for AppleSPUHIDDevice 0x20:0x8a).
+#   6. dyld_shared_cache_arm64.05 @ 0x67482f4 (VA 0x1941e02f4, CLOrientationNotifier::CLOrientationNotifier J120):
+#      mov w8, #0xe -> mov w8, #0x0 (fFormFactor=0 -> Apple's native 10 Hz accel-only CLOrientationDetector, no CLGyro).
 text_fixups = [
   "dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9",
   "dyld_shared_cache_arm64.13,1b05bec,44008052,24008052",
@@ -80,11 +90,41 @@ text_fixups = [
   "dyld_shared_cache_arm64.03,3503574,08090036a802160a,1f2003d5a802160a",
   "dyld_shared_cache_arm64.03,348dd44,20008052c0035fd6,00008052c0035fd6",
   "dyld_shared_cache_arm64.03,348d4cc,ffc301d1f65704a9,00008052c0035fd6",
+  # 21H461 -[UIKeyboardLayoutStar stretchKeyboardToFitKeyplane:] compares
+  # the keyboard tree width (d8) with screenTraits.keyboardWidth (d0).
+  # boot-43 still showed a centered inset AND full-width key shapes. Keep
+  # the native hit and drawing rectangles for 768 -> 800 and 1024 -> 1280.
+  # The four consecutive records after the disabled Crescendo method's RET
+  # hold the width check at 0x18a2394d4. The branch at 0x18a4af094 preserves
+  # the FCMP flags. Equal widths and the two pairs take the existing NO exit
+  # at 0x18a4af0ec. All other cases resume at 0x18a4af098. See the assembly
+  # and the original-byte checks in tests/test-keyboard-layout.py.
+  "dyld_shared_cache_arm64.03,348d4d4,f44f05a9fd7b06a9fd8301918c46e194,c00100540801669e0912e8d21f0109eb",
+  "dyld_shared_cache_arm64.03,348d4e4,f30300aab53435d0a86e44f9680400b5,c00000540911e8d21f0109eb01010054",
+  "dyld_shared_cache_arm64.03,348d4f4,f1c2f6970849fcf0015910912446e194,2911e8d2020000148912e8d20800669e",
+  "dyld_shared_cache_arm64.03,348d504,a0000036ecc2f697b5885a94db45e194,1f0109eb41000054f8d60914e2d60914",
+  "dyld_shared_cache_arm64.03,3703094,c0020054,1029f617",
+  "dyld_shared_cache_arm64.05,63e6334,531f8652,53178652",
+  "dyld_shared_cache_arm64.05,67482f4,c8018052,08008052",
+  # 21H461 QuartzCore display cloning (screen recording via replayd/FigVirtualDisplay):
+  # RK3588S has no AppleM2ScalerCSCDriver (IOSurfaceAccelerator), so create_new_iosa_manager()
+  # aborts backboardd unless the built-in Metal GPU clone path (rgb_to_420f compute shader)
+  # is selected. Setting ChipID=0xfe00 globally breaks BGRA scanout (forces RGhA) and ASTC;
+  # patch the 3 CADeviceIsVirtualized loads (ldrb w8, [x8, #0xa11] -> mov w8, #1) plus the
+  # transform/rotation GPU-disable in IOMFBDisplay::copy_surface (mov w22, #0 -> nop):
+  #   1. 0x1896dc090 (IOMFBDisplay::clone_update)          -> sets flags |= 0x800 for GPU clone
+  #   2. 0x1896e5f40 (IOMFBDisplay::copy_surface)          -> keeps GPU copy enabled when rotated/transformed (landscape)
+  #   3. 0x1896e5f84 (IOMFBDisplay::copy_surface)          -> skips IOSA / copy_iosurface abort
+  #   4. 0x1894cb7e4 (CA::OGL::MetalContext::copy_surface) -> enables rgb_to_420f for 420f (500)
+  "dyld_shared_cache_arm64.03,2930090,08456839,28008052",
+  "dyld_shared_cache_arm64.03,2939f40,16008052,1f2003d5",
+  "dyld_shared_cache_arm64.03,2939f84,08456839,28008052",
+  "dyld_shared_cache_arm64.03,271f7e4,08456839,28008052",
 ]
 
 # Phase 3 default boot arguments (under 1000-byte limit):
 #   console  : -v serial=3 vc_mirror=1 (auto hands screen to UI when NativeLegacyDisplay starts)
-#   storage  : sdmmc=4 persistent 2048 MiB Data window on microSD (internal eMMC disabled in DTS)
+#   storage  : sdmmc=4 persistent 32 GiB Data window on microSD (DBRDISK1 packed seed; internal eMMC disabled in DTS)
 #   cpu      : smp=1 (4x Cortex-A76 + boot A55), wdt-kick=1800
 #   display  : NativeLegacyDisplay on native 1600x2560 CSOT panel (@2x = 800x1280 pt), auto-detected VOP2 direct scanout
 #   input    : IOHIDFamily + NativeHidInput (keyboard + touchpad mouse pointer) fed by FydetabUsb (GL852G + 1c4f:007c)
@@ -93,14 +133,14 @@ kernel_args = [
   "-v",
   "serial=3",
   "vc_mirror=1",
-  "debug=0x144",
+  "debug=324",  # 0x144
   "cs_integrity_skip=1",
+  "no-lc=1",
   "sdmmc=4",
   "offline-apfs-load=1",
   "sdmmc-root-trust=1",
   "emmc-systemos-union=1",
   "emmc-data-mount=1",
-  "sdmmc-data-size=2048",
   "sdmmc-data-persist=1",
   "smp=1",
   "armcpu-self-ipi=1",
@@ -117,7 +157,7 @@ kernel_args = [
   "offline-legacy-pm=1",
   "offline-legacy-validate=1",
   "offline-legacy-transfer=1",
-  "offline-legacy-cpu-present=1",
+  "offline-legacy-retire=1",  # same retirement gate for direct and copied frames
   "offline-key-events=1",
   "sheng-aks=1",
   "sheng-vsync=60",
@@ -125,12 +165,14 @@ kernel_args = [
   "fydetab-hid=1",
   "fydetab-hid-input=1",
   "sheng-touch-hid=1",
-  "fydetab-usb=5",
+  # NativeUsb defaults to mode 5.
   "mali=8",
   "mali-metal=1",
+  "mali-grant=ALL",
+  "mali-plugin-grant=ALL",
   "evb10-gpu-addon=1",
   "evb10-audio-hal=1",
-  "mali-sched-wait=2",
+  "mali-sched-wait=1",
   "mali-ycbcr-filter=device",
   "mali-aflush=1",
   "mali-pll=3",
@@ -146,7 +188,11 @@ kernel_args = [
 chip_id = "0x1"
 unique_chip_id = "required"
 owned_memory_size = "0xF8000000"
-packed_data_ramdisk = false
+# DarwinBoot fills the first table from the final EFI map. The second
+# identifies the USB/SD and RKVENC0 pools if an OS later adopts low RAM.
+owned_memory_outside_ranges = 8
+owned_memory_outside_reserved = ["0x62000000:0x200000", "0x6a000000:0x3000000"]
+packed_data_ramdisk = true
 # APFS OS volume UUID of iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw
 root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 
@@ -169,6 +215,9 @@ vmm-present = 1
 
 [adt.product.string]
 model = "fyde,fydetab-duo"
+# Prevent iPadOS 17 WebKit/Safari from requesting 10-bit P3 BGR10_XR IOSurfaces (w30r), which
+# would mismatch WebKit.GPU gNarrowXR=true (BGRA8Unorm) vs backboardd gNarrowXR=false (BGR10_XR).
+artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
 thin-bezel = 1
@@ -184,3 +233,7 @@ button-names = ["hold", "voldown", "volup"]
 
 [adt.buttons.u32]
 home-button-type = 2
+# MobileGestalt's hall-effect-sensor capability is true only with aop-smart-cover or this property; without it backboardd never
+# creates BKSmartCoverHIDEventProcessor and the lid's Smart Cover usage (0xFF09:0x0001 from NativeHidInput) is dropped.
+# AppleM68Buttons only walks button-names, so the extra property is inert for the kernel.
+function-button_halleffect = 1

@@ -1,0 +1,141 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9401,6 +9401,86 @@
+ extern int evb10_user_context(thread_t thread, uint64_t out[20]);
+ extern int evb10_shared_region(task_t task, uint64_t out[3]);
+ 
++/* The 21H461 capture daemons are 64-bit ARM processes. Restrict the
++ * filtered trace to aligned user code addresses above their 4 GiB pagezero.
++ * Do not log register contents or try to interpret any application object. */
++static uint64_t
++fydetab_capture_address(uint64_t pc)
++{
++	return (pc >= 0x100000000ULL && pc < MACH_VM_MAX_ADDRESS && !(pc & 3)) ? pc : 0;
++}
++
++static void
++fydetab_capture_stack(proc_t p, int sig)
++{
++	enum { max_frames = 20, per_line = 6 };
++	uint64_t ctx[20], sr[3], frame[2], chain[max_frames];
++	unsigned depth = 0;
++	int pid = proc_getpid(p);
++
++	if (p != current_proc()) {
++		printf("fydetab: capture-stack pid=%d unavailable=not-current\n", pid);
++		return;
++	}
++	if (evb10_user_context(current_thread(), ctx) != 0) {
++		printf("fydetab: capture-stack pid=%d unavailable=no-registers\n", pid);
++		return;
++	}
++	/* Emit the trap site and cache information before any fallible frame
++	 * reads. A missing cache must not look like a valid zero slide. */
++	printf("fydetab: capture-stack pid=%d signal=%d pc=0x%llx lr=0x%llx\n", pid, sig,
++	    (unsigned long long)fydetab_capture_address(ctx[0]),
++	    (unsigned long long)fydetab_capture_address(ctx[1]));
++	if (evb10_shared_region(proc_task(p), sr) == 0) {
++		printf("fydetab: capture-stack pid=%d base=0x%llx slide=0x%llx\n", pid,
++		    (unsigned long long)sr[0], (unsigned long long)sr[2]);
++	} else {
++		printf("fydetab: capture-stack pid=%d cache=unavailable\n", pid);
++	}
++
++	/* Follow only forward frame records within 8 MiB of the saved SP. */
++	uint64_t fp = ctx[3];
++	const char *stop = "limit";
++	while (fp && depth < max_frames) {
++		if (fp & 7) {
++			stop = "misaligned-fp";
++			break;
++		}
++		if (ctx[2] < 0x100000000ULL || fp < ctx[2] ||
++		    fp - ctx[2] > 8 * 1024 * 1024 - sizeof(frame) ||
++		    fp > MACH_VM_MAX_ADDRESS - sizeof(frame)) {
++			stop = "fp-range";
++			break;
++		}
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			stop = "unreadable";
++			break;
++		}
++		if (!fydetab_capture_address(frame[1])) {
++			stop = "invalid-lr";
++			break;
++		}
++		chain[depth++] = frame[1];
++		if (frame[0] && frame[0] <= fp) {
++			stop = "nonascending";
++			break;
++		}
++		fp = frame[0];
++	}
++	if (!fp) {
++		stop = depth ? "end" : "no-fp";
++	}
++	for (unsigned i = 0; i < depth; i += per_line) {
++		char text[per_line * 19 + 1]; /* space, 0x and up to 16 hex digits */
++		size_t n = 0;
++		for (unsigned j = i; j < depth && j < i + per_line; j++) {
++			n += snprintf(text + n, sizeof(text) - n, " 0x%llx", (unsigned long long)chain[j]);
++		}
++		printf("fydetab: capture-stack pid=%d up=%u%s\n", pid, i, text);
++	}
++	printf("fydetab: capture-stack pid=%d depth=%u stop=%s\n", pid, depth, stop);
++}
++
+ static void
+ evb10_crash_site(proc_t p, int sig)
+ {
+@@ -9470,6 +9550,40 @@
+ 		return;
+ 	}
+ 	os_reason_t reason = p->p_exit_reason;
++	/* The combined diagnostic entry traces display/capture daemon exits,
++	 * including exit reason description and user crash site on fatal signals
++	 * (SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGTRAP) without a full process table dump. */
++	if (evb10_trace_exits == 2) {
++		if (strcmp(p->p_name, "backboardd") == 0 || strcmp(p->p_name, "SpringBoard") == 0 ||
++		    strcmp(p->p_name, "replayd") == 0 || strcmp(p->p_name, "audiomxd") == 0 ||
++		    strcmp(p->p_name, "mediaserverd") == 0 || strcmp(p->p_name, "VTEncoderXPCService") == 0 ||
++		    strcmp(p->p_name, "mediaplaybackd") == 0 || strcmp(p->p_name, "tccd") == 0) {
++			char *desc = reason != OS_REASON_NULL ? exit_reason_get_string_desc(reason) : NULL;
++			int len = 0;
++			while (desc && len < 80 && desc[len] && desc[len] != '\r' && desc[len] != '\n') {
++				len++;
++			}
++			printf("fydetab: capture-exit %s pid=%d signal=%d code=%d reason=%u/0x%llx%s%.*s\n",
++			    p->p_name, proc_getpid(p), WTERMSIG(rv), WEXITSTATUS(rv),
++			    reason != OS_REASON_NULL ? (unsigned)reason->osr_namespace : 0u,
++			    reason != OS_REASON_NULL ? (unsigned long long)reason->osr_code : 0ull,
++			    len ? " desc=" : "", len, len ? desc : "");
++			switch (WTERMSIG(rv)) {
++			case SIGILL:
++			case SIGTRAP:
++			case SIGABRT:
++			case SIGFPE:
++			case SIGBUS:
++			case SIGSEGV:
++			case SIGSYS:
++				fydetab_capture_stack(p, WTERMSIG(rv));
++				break;
++			default:
++				break;
++			}
++		}
++		return;
++	}
+ 	char *description = reason != OS_REASON_NULL ? exit_reason_get_string_desc(reason) : NULL;
+ 
+ 	printf("evb10: exit pid %d ppid %d (%s) status 0x%x signal %d code %d reason %u/0x%llx %.120s\n", proc_getpid(p), proc_ppid(p),
+@@ -10949,6 +11063,10 @@
+ 			}
+ 		}
+ 	}
++	char mic_arg[8] = {};
++	if (PE_parse_boot_arg_str("fydetab-pdm", mic_arg, sizeof(mic_arg)) && mic_arg[0] == '1' && !mic_arg[1]) {
++		evb10_trace_exits = 2;
++	}
+ 	if (PE_parse_boot_argn("evb10-ps", &ps_arg, sizeof(ps_arg)) && ps_arg > 0) {
+ 		thread_t thread = THREAD_NULL;
+ 		evb10_trace_exits = 1;

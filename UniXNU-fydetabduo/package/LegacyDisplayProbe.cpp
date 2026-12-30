@@ -11,6 +11,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
@@ -24,6 +25,7 @@
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include "Evb10Console.h"
+#include "NativeGOPWire.h"
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void pmap_set_cache_attributes(unsigned int pn, unsigned int attributes);
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -41,7 +43,7 @@ extern "C" volatile uint32_t native_legacy_direct[16];
 extern "C" volatile uint32_t evb10_vop_direct_stats[8];
 extern "C" volatile uint32_t native_legacy_direct[16];
 extern "C" volatile uint32_t evb10_vop_direct_stats[8];
-extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height);
+extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
 extern "C" void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
 volatile uint32_t native_legacy_gpu_fallbacks,native_legacy_gpu_last_status;
 static IOService *activeLegacyDisplay;
@@ -336,7 +338,7 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
     }
 }
 bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height) {
-    return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height);
+    return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,NGP_BGRX8888);
 }
 void native_legacy_gpu_fallback_observed(int status) {
     native_legacy_gpu_last_status=(uint32_t)status;native_legacy_gpu_fallbacks=native_legacy_gpu_fallbacks+1;
@@ -384,23 +386,41 @@ void native_legacy_client_enter(task_t task,uint32_t type) {
 // is not touched; only this object's vptr names the copy. XNU's ARM64 vptr points at slot 0 (the original code dispatches with ldr x8,[vptr,#slot*8]).
 enum {kSeenClients=8,kSelectors=96,kRegEvents=8,kVtableSlots=256};
 struct ClientStat {
-    uintptr_t object;int pid;uint32_t calls,fails;uint32_t selector_calls[kSelectors],selector_fails[kSelectors],selector_status[kSelectors];
+    int pid;uint32_t calls,fails;uint32_t selector_calls[kSelectors],selector_fails[kSelectors],selector_status[kSelectors];
     unsigned regs;struct {uint32_t type;uint64_t port;uint32_t ref,status;} reg[kRegEvents];
     uint64_t sel6_first[3],sel6_last[3];uint32_t sel6_distinct;uint64_t sel6_seen[8][3];uint32_t sel6_calls[8],sel6_fails[8],sel6_status[8];
     uint32_t seq_count;struct {uint32_t a,b,c,status,done,presented;} seq[24];
-    uintptr_t original_external,original_register;
+    uintptr_t *original,*instrumented,*powerOnly;
 };
 static ClientStat seenClients[kSeenClients];static unsigned seenClientCount;
+static IOLock *clientInstallLock;
+extern "C" void native_legacy_power_request(void *display,uint32_t on);
 typedef IOReturn (*ExternalFn)(IOUserClient *,uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *);
 typedef IOReturn (*RegisterFn)(IOUserClient *,mach_port_t,UInt32,UInt32);
 static ClientStat *statFor(IOUserClient *client) {
-    for(unsigned i=0;i<seenClientCount;++i)if(seenClients[i].object==(uintptr_t)client)return &seenClients[i];
+    // An object address may belong to a different client after a respring.
+    const auto *table=*reinterpret_cast<uintptr_t **>(client);
+    unsigned count=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
+    for(unsigned i=0;i<count;++i)
+        if(seenClients[i].instrumented==table || seenClients[i].powerOnly==table)return &seenClients[i];
     return nullptr;
 }
 static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExternalMethodArguments *args,IOExternalMethodDispatch *dispatch,OSObject *target,void *ref) {
     ClientStat *stat=statFor(client);
-    IOReturn status=stat?reinterpret_cast<ExternalFn>(stat->original_external)(client,selector,args,dispatch,target,ref):kIOReturnNotAttached;
-    if(stat) {
+    IOReturn status;
+    if(stat && selector==12 && args && args->scalarInput && args->scalarInputCount>=1 && native_legacy_object) {
+        // request_power_change(state): QuartzCore's IOMFBDisplay::update_power_state_locked sends 0 when the display goes dark (lock,
+        // lid close) and 1 when it wakes. The original method refuses with 0xe00002c7 because display+0x8c (written only by the
+        // missing platform subclass) stays 0; setting that byte would make every later swap fail with 0xe00002e3. Serve it here.
+        const uint32_t on=args->scalarInput[0]?1u:0u;
+        if(args->scalarOutput)for(uint32_t k=0;k<args->scalarOutputCount;++k)args->scalarOutput[k]=0;
+        native_legacy_power_request(reinterpret_cast<void *>(native_legacy_object),on);
+        printf("fydetab-display: sel12 power=%u\n",on);
+        status=kIOReturnSuccess;
+    } else {
+        status=stat?reinterpret_cast<ExternalFn>(stat->original[168])(client,selector,args,dispatch,target,ref):kIOReturnNotAttached;
+    }
+    if(stat && stat->instrumented==*reinterpret_cast<uintptr_t **>(client)) {
         if(selector==6 && args && args->scalarInput && args->scalarInputCount>=3) {
             const uint64_t *in=args->scalarInput;
             if(!stat->sel6_distinct && !stat->sel6_first[0] && !stat->sel6_first[1])memcpy(stat->sel6_first,in,sizeof stat->sel6_first);
@@ -422,21 +442,34 @@ static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExterna
 }
 static IOReturn wrappedRegister(IOUserClient *client,mach_port_t port,UInt32 type,UInt32 refCon) {
     ClientStat *stat=statFor(client);
-    IOReturn status=stat?reinterpret_cast<RegisterFn>(stat->original_register)(client,port,type,refCon):kIOReturnNotAttached;
+    IOReturn status=stat?reinterpret_cast<RegisterFn>(stat->original[175])(client,port,type,refCon):kIOReturnNotAttached;
     if(stat && stat->regs<kRegEvents){auto &e=stat->reg[stat->regs++];e.type=type;e.port=(uint64_t)(uintptr_t)port;e.ref=refCon;e.status=(uint32_t)status;}
     return status;
 }
 static void interpose(IOUserClient *client,int pid) {
-    if(seenClientCount>=kSeenClients)return;
-    ClientStat &stat=seenClients[seenClientCount];
-    memset(&stat,0,sizeof stat);
+    if(statFor(client))return;
     uintptr_t *vtable=*reinterpret_cast<uintptr_t **>(client);
-    uintptr_t *copy=static_cast<uintptr_t *>(IOMalloc(kVtableSlots*sizeof(uintptr_t)));
+    unsigned count=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
+    if(count>=kSeenClients) {
+        // Only the diagnostic budget is exhausted. Reuse the immutable
+        // power-only table for this exact class, without charging the old PID.
+        for(auto &stat:seenClients)if(stat.original==vtable) {
+            *reinterpret_cast<uintptr_t **>(client)=stat.powerOnly;
+            break;
+        }
+        return;
+    }
+    ClientStat &stat=seenClients[count];
+    constexpr size_t bytes=kVtableSlots*sizeof(uintptr_t);
+    uintptr_t *copy=static_cast<uintptr_t *>(IOMalloc(2*bytes));
     if(!copy)return;
-    memcpy(copy,vtable,kVtableSlots*sizeof(uintptr_t));
-    stat.object=(uintptr_t)client;stat.pid=pid;stat.original_external=copy[168];stat.original_register=copy[175];
-    copy[168]=(uintptr_t)&wrappedExternal;copy[175]=(uintptr_t)&wrappedRegister;
-    ++seenClientCount;
+    stat.pid=pid;
+    stat.original=vtable;stat.instrumented=copy;stat.powerOnly=copy+kVtableSlots;
+    memcpy(copy,vtable,bytes);
+    copy[168]=(uintptr_t)&wrappedExternal;
+    memcpy(stat.powerOnly,copy,bytes);
+    copy[175]=(uintptr_t)&wrappedRegister;
+    __atomic_store_n(&seenClientCount,count+1,__ATOMIC_RELEASE);
     *reinterpret_cast<uintptr_t **>(client)=copy;
 }
 // The display object's state words the original wait selector tests (offsets 5832..5864, as dwords), for the log.
@@ -450,7 +483,8 @@ extern "C" unsigned native_legacy_state_words(char *out,unsigned cap) {
 }
 extern "C" unsigned native_legacy_clients_dump(char *out,unsigned cap) {
     unsigned at=0;out[0]=0;
-    for(unsigned c=0;c<seenClientCount && at+120<cap;++c) {
+    const unsigned count=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
+    for(unsigned c=0;c<count && at+120<cap;++c) {
         const ClientStat &s=seenClients[c];
         at+=snprintf(out+at,cap-at,"C%u pid=%d calls=%u fails=%u regs=%u",c,s.pid,s.calls,s.fails,s.regs);
         for(unsigned r=0;r<s.regs && r<kRegEvents && at+60<cap;++r)
@@ -472,7 +506,11 @@ extern "C" unsigned native_legacy_clients_dump(char *out,unsigned cap) {
     return at;
 }
 void native_legacy_client_observed(IOReturn status,IOUserClient *client) {
-    if(client && !status)interpose(client,native_legacy_client_pid);
+    if(client && !status && clientInstallLock) {
+        IOLockLock(clientInstallLock);
+        interpose(client,native_legacy_client_pid);
+        IOLockUnlock(clientInstallLock);
+    }
     native_legacy_client_status=status;native_legacy_client_object=(uintptr_t)client;
     if(client)strlcpy(native_legacy_client_class,client->getMetaClass()->getClassName(),sizeof(native_legacy_client_class));
     native_legacy_client_checkpoint();
@@ -566,14 +604,15 @@ static void opi5_display_tick(thread_call_param_t,thread_call_param_t) {
     static char dump[1536];
     const uint32_t beat=++displayReportBeat;
     uint32_t calls=0;
-    for(unsigned c=0;c<seenClientCount;++c)calls+=seenClients[c].calls;
-    const uint32_t signature=calls*3+seenClientCount*5+native_legacy_client_calls*7+native_legacy_swap_accepted_count*11
+    const unsigned tracked=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
+    for(unsigned c=0;c<tracked;++c)calls+=seenClients[c].calls;
+    const uint32_t signature=calls*3+tracked*5+native_legacy_client_calls*7+native_legacy_swap_accepted_count*11
         +native_legacy_swap_rejected_count*13+native_legacy_transfer_calls*17+native_legacy_retirement_calls*19
         +native_legacy_frame_count*23+(uint32_t)native_legacy_copy_n*29+(uint32_t)native_gop_gpu_offers*31+(uint32_t)native_gop_gpu_completions*37+swapClock.n*41+shownClock.n*43;
     const bool moved=signature!=displayReportSignature;
     if(moved || beat%6==0) {
         printf("opi5: display t+%us: opened %u (last pid %d type %u status %x %s) seen %u clients, %u calls\n",beat*5,native_legacy_client_calls,
-            native_legacy_client_pid,native_legacy_client_type,(unsigned)native_legacy_client_status,native_legacy_client_class,seenClientCount,calls);
+            native_legacy_client_pid,native_legacy_client_type,(unsigned)native_legacy_client_status,native_legacy_client_class,tracked,calls);
             printf("opi5: display t+%us: swap ok %u rej %u (reason %u) copy %u (status %x, %llu B, %llu copies) retired %u gen %u/%u frames %u gop %u/%u\n",beat*5,
             native_legacy_swap_accepted_count,native_legacy_swap_rejected_count,native_legacy_rej_reason,native_legacy_transfer_calls,
             (unsigned)native_legacy_transfer_status,(unsigned long long)native_legacy_transfer_bytes,(unsigned long long)native_legacy_copy_n,
@@ -797,6 +836,8 @@ extern "C" void mali_start(void);
 extern "C" void rk3588_dvfs_start(void);
 extern "C" void fydetab_wifi_start(void);
 extern "C" void fydetab_audio_start(void);
+extern "C" void fydetab_bluetooth_start(void);
+extern "C" void rk3588_venc_start(void);
 void native_legacy_display_late_probe(void);
 extern void native_keystore_probe(void);
 static void legacy_late_probe_body(void);
@@ -804,7 +845,18 @@ void native_legacy_display_late_probe(void) {
     legacy_late_probe_body();
     opi5_display_report("late");
 }
+// Record the actual options early, including the fallback entry. launchd's
+// longer notice can lose the trailing flags on the persistent console.
+static unsigned profileOption(const char *name) {
+    char value[8]={};
+    if(!PE_parse_boot_arg_str(name,value,sizeof(value)))return 0;
+    return value[0]>='0' && value[0]<='2' && !value[1] ? unsigned(value[0]-'0') : 9u;
+}
 static void legacy_late_probe_body(void) {
+    int sampler=0;
+    const bool sampled=PE_parse_boot_argn("evb10-ps",&sampler,sizeof(sampler)) && sampler>0;
+    printf("fydetab: profile bt=%u trace=%u venc=%u\n",profileOption("fydetab-bt"),
+           sampled ? 9u : profileOption("fydetab-pdm"),profileOption("fydetab-venc"));
     native_keystore_probe();
     opi5_hid_load();
     fydetab_usb_start();
@@ -813,11 +865,14 @@ static void legacy_late_probe_body(void) {
     rk3588_dvfs_start();
     fydetab_wifi_start();
     fydetab_audio_start();
+    fydetab_bluetooth_start();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
+    clientInstallLock=IOLockAlloc();
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");
     IOService *surface=matching?IOService::waitForMatchingService(matching,5000000000ULL):nullptr;
     native_legacy_surface_found=surface!=nullptr;OSSafeReleaseNULL(surface);OSSafeReleaseNULL(matching);
+    if(!native_legacy_surface_status && native_legacy_surface_found)rk3588_venc_start();
     PE_Video video={};
     if(!native_legacy_surface_status && native_legacy_surface_found && !PE_current_console(&video)
         && video.v_baseAddr && video.v_width && video.v_height && video.v_depth==32

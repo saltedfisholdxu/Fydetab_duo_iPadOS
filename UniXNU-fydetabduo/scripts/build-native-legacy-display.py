@@ -93,12 +93,16 @@ public:
 for i in range(168,358):
     if i==184:header+=' virtual bool isMainDisplay();\n'
     elif i==188:header+=' virtual IOReturn getDotPitch(uint32_t *);\n'
+    elif i==206:header+=' virtual IOReturn get_color_remap_mode(uint32_t *);\n'
+    elif i==207:header+=' virtual IOReturn set_color_remap_mode(uint32_t);\n'
     elif i==213:header+=' virtual IOReturn supportedFrameInfo(uint32_t,uint32_t *,char *,uint32_t *)=0;\n'
     elif i==249:header+=' virtual void getDisplayDimensions(uint32_t *,uint32_t *);\n'
     elif i==290:header+=' virtual void kickSwapQueue();\n'
     elif i==296:header+=' virtual bool validateSwap(const OriginalLegacySwapRequest *);\n'
     elif i==295:header+=' virtual void completeCurrentSwap();\n'
     elif i==337:header+=' virtual IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0;\n'
+    elif i==345:header+=' virtual bool timingsEnabled()=0;\n'
+    elif i==346:header+=' virtual void clear_up_swap_queue_gated();\n'
     elif i==288:header+=' virtual bool startHardware();\n'
     elif i==301:header+=' virtual bool getRefreshAttributes(uint64_t *,bool);\n'
     elif i in pure:header+=f' virtual __attribute__((noreturn)) void opaque{i}()=0;\n'
@@ -129,6 +133,39 @@ old=candidate.read_bytes();old_image=macho(old)
 names={n:v for v,group in exports(old,old_image).items() for n in group}
 def read(va,n):
     at=backed_offset(old_image['segments'],va,n,len(old));return old[at:at+n]
+# 21H461 reads slot 345 for TimingEnable in swap_wait_gated and in
+# disp_has_no_clients_gated. Both latter calls branch on bit zero.
+require(345 in pure and compiled[345]=='__ZN19NativeLegacyDisplay14timingsEnabledEv' and
+        read(0xfffffff00578b63c,16)==bytes.fromhex('080040f9086545f900013fd6e0050036') and
+        read(0xfffffff00578b778,16)==bytes.fromhex('080040f9086545f900013fd680040036') and
+        read(0xfffffff00578c1c0,12)==bytes.fromhex('080040f9086545f900013fd6') and
+        read(0xfffffff00578c21c,8)==bytes.fromhex('eb0300aa6b014092') and
+        b'TimingEnable = %d' in read(0xfffffff0045fc80c,150),
+        'Original slot 345 boolean timing query')
+# The following slot actually clears the queue. Both timeout and retry
+# exhaustion call it with self only, then ignore the return register.
+clear_queue = int(methods[346]['address'],16)
+require(clear_queue==0xfffffff00578a428 and compiled[346]=='__ZN19NativeLegacyDisplay25clear_up_swap_queue_gatedEv' and
+        read(0xfffffff0045fc648,68)==b'virtual void IOMobileFramebufferLegacy::clear_up_swap_queue_gated()\0' and
+        all(read(pc,16)==bytes.fromhex('a08354f8080040f9086945f900013fd6') for pc in (0xfffffff00578c2b0,0xfffffff00578c328)) and
+        read(clear_queue,16)==bytes.fromhex('ff8301d1fd7b05a9fd430191a0831ff8') and
+        read(clear_queue+0x30,16)==bytes.fromhex('08b54af9080100f1e8179f1a48240037') and
+        read(clear_queue+0x538,12)==bytes.fromhex('fd7b45a9ff830191c0035fd6'),
+        'Original slot 346 gated queue cleanup')
+# 21H461 IOMobileFramebufferUserClient selector 0x39 calls slot 206
+# (get_color_remap_mode); the generic base writes mode=6 and returns
+# kIOReturnUnsupported, which forces QuartzCore's IOMFBDisplay::copy_surface
+# to reject Metal GPU cloning. Slot 207 is set_color_remap_mode.
+require(int(methods[206]['address'],16)==0xfffffff005795d78 and
+        compiled[206]=='__ZN19NativeLegacyDisplay20get_color_remap_modeEPj' and
+        read(0xfffffff005795d78,16)==bytes.fromhex('ffc300d1fd7b02a9fd830091a0831ff8') and
+        read(0xfffffff005795da0,12)==bytes.fromhex('e90b40f9c8008052280100b9') and
+        int(methods[207]['address'],16)==0xfffffff005795de4 and
+        compiled[207]=='__ZN19NativeLegacyDisplay20set_color_remap_modeEj' and
+        read(0xfffffff005795de4,28)==bytes.fromhex('ff4300d1e00700f9e10700b9e05880520000bc72ff430091c0035fd6'),
+        'Original slots 206/207 get/set_color_remap_mode')
+# Darwin KEXT dispatch loads even a qualified base call from the original
+# vtable symbol, at offset 16 + 346 * 8. There is no separate method import.
 bindings={'__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass':0xfffffff0057865cc,
           '__ZN25IOMobileFramebufferLegacyD2Ev':0xfffffff005786618,
           '__ZN25IOMobileFramebufferLegacy10gMetaClassE':0xfffffff006b35940,
@@ -137,12 +174,12 @@ owned=[];native=[]
 for i,name in enumerate(compiled):
     expected=int(methods[i]['address'],16)
     if name.startswith(('__ZN19NativeLegacyDisplay','__ZNK19NativeLegacyDisplay')):
-        owned.append(i);require(i in (0,1,7,14,84,86,87,141,155,184,188,288,290,296,301) or i in pure,'Only qualified own methods and guarded leaves override')
+        owned.append(i);require(i in (0,1,7,14,84,86,87,141,155,184,188,206,207,288,290,296,301,346) or i in pure,'Only qualified own methods and guarded leaves override')
     elif '25IOMobileFramebufferLegacy' in name:
         require(i not in pure,'No unresolved original abstract backend target');bindings[name]=expected
     else:
         require(i<168 and names.get(name)==expected,'Actual inherited native base symbol '+str(i));native.append(i)
-require(owned==sorted([0,1,7,14,84,86,87,141,155,184,188,288,290,296,301]+pure),'Exact owned method set')
+require(owned==sorted([0,1,7,14,84,86,87,141,155,184,188,206,207,288,290,296,301,346]+pure),'Exact owned method set')
 undefined={n for n,_,k in symbols if k==1 and 'IOMobileFramebufferLegacy' in n}
 require(undefined==set(bindings),'All and only actual original-class imports qualified')
 # Exact original IOSurface getters, independently observed through the real
@@ -274,7 +311,7 @@ while i<len(args):
     elif not value.startswith('-W'):cmd.append(value)
     i+=1
 cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unnecessary-virtual-specifier','-Wno-c99-designator','-Wno-reorder-init-list',
-      '-Wno-deprecated-enum-enum-conversion','-I',str(ROOT/'.cache/xnu-work/osfmk')]
+      '-Wno-deprecated-enum-enum-conversion','-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(ROOT/'drivers/GopFramebuffer')]
 run(cmd,cwd=r['directory'])
 keystore_source=ROOT/'kits/fydetabduo/KeyStoreProbe.cpp'
 keystore_obj=OUT/'KeyStoreProbe.o'
@@ -305,5 +342,5 @@ sources.extend([ROOT/'drivers/GopFramebuffer/NativeGOPPresenter.cpp',ROOT/'drive
     original_candidate_sha256=sha(candidate),original_audit_sha256=sha(ROOT/'build/display-analysis/mobile-graphics-legacy-abi.json'),
     compiled_object_sha256=sha(obj),late_object_sha256=sha(late),archive_sha256=sha(archive),
     bindings={n:hex(v) for n,v in bindings.items()},virtual_entries=358,owned_entries=owned,inherited_native_entries=native,
-    guarded_backend_leaves=[i for i in pure if i not in (213,337)],original_instructions_modified=False,driver_initialized=False,display_presented=False,desktop=False),indent=2)+'\n')
-print('Built genuine original Legacy inheritance/dispatch; seven backend leaves still guarded, runtime lifecycle unqualified')
+    guarded_backend_leaves=[i for i in pure if i not in (213,337,345)],original_instructions_modified=False,driver_initialized=False,display_presented=False,desktop=False),indent=2)+'\n')
+print('Built Legacy dispatch with slot 345 timing query, slot 346 cleanup and six guarded backend leaves')

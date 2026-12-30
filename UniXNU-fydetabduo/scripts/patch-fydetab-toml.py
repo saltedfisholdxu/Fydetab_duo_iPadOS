@@ -10,14 +10,59 @@ import tempfile
 MTOOLS = os.environ.get("MTOOLS_BIN", "")
 TOML = "::/EFI/UniXNU/unixnu.toml"
 
+# The landscape menu is full. Keep one diagnostic slot and preserve every
+# boot ID and the macOS ordering. PDM1 + 16x gain is now enabled by default in
+# FydetabAudio; xnu-gui-log carries the combined hardware verification args
+# (capture-exit tracing via fydetab-pdm=1 + resident H4 via fydetab-bt=2 + RKVENC0),
+# while xnu-diag keeps isolated fallback/comparison profiles.
+DIAGNOSTICS = {
+    "pdm": ("iPadOS (PDM Raw 1x)", {"fydetab-pdm": "1", "fydetab-mic-gain": "1"}),
+    "uart9": ("iPadOS (BT UART Test)", {"fydetab-bt": "1"}),
+    "audio": ("iPadOS (Diag Audio)", {"evb10-ps": "15", "evb10-bt": "audiomxd"}),
+}
+profile = os.environ.get("FYDETAB_DIAG", "pdm")
+if profile not in DIAGNOSTICS:
+    raise SystemExit("FYDETAB_DIAG must be one of " + ", ".join(DIAGNOSTICS))
+diag_title, diag_args = DIAGNOSTICS[profile]
+
 VARIANTS = (
-    ("xnu-gui-log", "iPadOS (GUI + Log)", {"fydetab-vc-keep": "1"}),
-    ("xnu-diag", "iPadOS (Diag Audio)", {"fydetab-vc-keep": "1", "evb10-ps": "15", "evb10-bt": "audiomxd"}),
+    # Restrict the encoder's DMA proof to conventional memory in the final EFI map.
+    ("xnu-gui-log", "iPadOS (GUI + Log)", {"fydetab-vc-keep": "1", "mali-timeline": "1",
+        "fydetab-pdm": "1", "fydetab-bt": "2", "fydetab-venc": "1",
+        "outside-bs": "0", "outside-splash-tail": "0"}),
+    ("xnu-diag", diag_title, {"fydetab-vc-keep": "1", **diag_args}),
     ("xnu-audio-test", "iPadOS (Audio Tone)", {"fydetab-vc-keep": "1", "evb10-audio-selftest": "5"}),
     ("xnu-cpu-fb", "iPadOS (CPU FB)", {"rk3588-vop-direct": "0"}),
     ("xnu-ram", "iPadOS (RAM Data)", {"sdmmc-data-persist": "0", "sdmmc-data-size": "512"}),
     ("xnu-console", "Console + Kbd", {"offline-legacy-register": "0", "fydetab-vc-keep": "1", "fydetab-usb-echo": "1", "evb10-ps": "15"}),
 )
+
+
+def check_diagnostics(config):
+    # Check the menu read from FAT, including duplicate arguments and stale
+    # variants left in a reused template. Never run a diagnostic fallback by timeout.
+    entries = config["entry"]
+    if sum(entry["id"] == "xnu-diag" for entry in entries) != 1:
+        raise ValueError("expected exactly one diagnostic entry")
+    if config["boot"]["default"] == "xnu-diag" and profile != "audio":
+        raise ValueError("diagnostic fallback entries require explicit selection at boot")
+    keys = {"fydetab-pdm", "fydetab-mic-gain", "fydetab-bt", "fydetab-venc",
+            "outside-bs", "outside-splash-tail"}
+    gui_log_expected = ["fydetab-pdm=1", "fydetab-bt=2", "fydetab-venc=1",
+                        "outside-bs=0", "outside-splash-tail=0"]
+    for entry in entries:
+        tokens = entry.get("args", "").split()
+        trial = [t for t in tokens if t.split("=", 1)[0] in keys]
+        if entry["id"] == "xnu-diag":
+            expected = [f"{k}={v}" for k, v in diag_args.items() if k in keys]
+            if trial != expected or entry.get("title") != diag_title:
+                raise ValueError(f"{entry['id']} has incorrect diagnostic profile or arguments")
+        elif entry["id"] == "xnu-gui-log":
+            if trial != gui_log_expected:
+                raise ValueError(f"{entry['id']} has incorrect combined verification arguments: {trial!r}")
+        else:
+            if trial:
+                raise ValueError(f"{entry['id']} has unexpected diagnostic arguments: {trial!r}")
 
 
 def mt(tool, *args, **kw):
@@ -54,6 +99,29 @@ def add_variants(text):
         added.append(block)
     at = ids.index("xnu") + 1
     return head + "".join(blocks[:at] + added + blocks[at:]), len(added)
+
+
+UI_BLOCK = (
+    "[ui]\n"
+    'theme = "oc-like"\n'
+    'layout = "auto"\n'
+    "scale = 5\n"
+    "logo = true\n"
+)
+
+
+def set_ui(text):
+    head, sep, rest = text.partition("[[entry]]")
+    m_ui = re.search(r"(?ms)^\[ui\]\s*\n.*?(?=^\[|\Z)", head)
+    if m_ui:
+        head = head[:m_ui.start()] + UI_BLOCK + ("\n" if head[m_ui.end():].startswith("[") else "") + head[m_ui.end():]
+    else:
+        m_boot = re.search(r"(?ms)^\[boot\]\s*\n.*?(?=^\[|\Z)", head)
+        if m_boot:
+            head = head[:m_boot.end()].rstrip("\n") + "\n\n" + UI_BLOCK + "\n" + head[m_boot.end():].lstrip("\n")
+        else:
+            head = head.rstrip("\n") + "\n\n" + UI_BLOCK + "\n"
+    return head + sep + rest
 
 
 def set_boot(text, default=None, timeout=None):
@@ -95,6 +163,7 @@ def main():
     text = mt("mtype", "-i", image, TOML, capture_output=True).stdout.decode()
     new, added = add_variants(text)
     new = set_boot(new, want_default, want_timeout)
+    new = set_ui(new)
     if new != text:
         with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as handle:
             handle.write(new)

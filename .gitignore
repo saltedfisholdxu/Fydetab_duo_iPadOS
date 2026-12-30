@@ -5,7 +5,7 @@ build/
 build-launcher/
 .cache/
 **/.cache/
-.alma-snapshots/
+.alma-snapshots
 PLAN.md
 
 # Local machine environment and symlinks
@@ -20,6 +20,9 @@ uefi-fydetabduo/out
 UniXNU-fydetabduo/package/Mali/
 **/mali_csffw.inc
 **/gpu_files.inc
+**/wifi_fw.inc
+**/bluetooth_fw.inc
+*.hcd
 
 # Large binary images and Apple IPSW files
 *.ipsw

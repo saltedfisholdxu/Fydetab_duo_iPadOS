@@ -12,6 +12,12 @@ IPSW="${UNIXNU_IPSW:?Set UNIXNU_IPSW to iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw
 JOBS="${JOBS:-8}"
 DISPLAY_BUILD="${DISPLAY_BUILD:-1}"
 
+# The SoC builder checks a local copy against core/mpp.lock before use.
+MPP_CACHE="$WS/.cache/mpp/9b56348cc61393c84662e6d6dd78feae67773a36"
+if [ -z "${MPP:-}" ] && [ -d "$MPP_CACHE" ]; then
+    export MPP="$MPP_CACHE"
+fi
+
 # Reject ';' inside inline assembly: Darwin Mach-O treats ';' as a comment delimiter.
 semicolon='(__asm__|[^_[:alnum:]]asm)[[:space:]]*(volatile)?[[:space:]]*\([[:space:]]*"[^"]*;'
 bad="$( { grep -nE "^\\+.*$semicolon" "$DEVICE"/patches/xnu/*.patch 2>/dev/null || true; \
@@ -40,10 +46,23 @@ build_pass() {
         mkdir -p "$out/tree/.cache/sources" "$out/tree/.cache/firmware"
         cp -n "$OUT_A/tree/.cache/sources"/xnu-*.json "$out/tree/.cache/sources/" 2>/dev/null || true
     fi
-    if [ -f "$DEVICE/.cache/firmware/mali_csffw.bin" ]; then
-        mkdir -p "$out/tree/.cache/firmware"
-        cp -f "$DEVICE/.cache/firmware/mali_csffw.bin" "$out/tree/.cache/firmware/mali_csffw.bin"
+    mkdir -p "$out/tree/.cache/firmware"
+    # Never let a previous build silently supply a missing board patch.
+    local hcd=BCM4362A2.hcd
+    if [ -n "${FYDETAB_FW_DIR:-}" ]; then
+        test -s "$FYDETAB_FW_DIR/$hcd" || { echo "Missing $hcd in FYDETAB_FW_DIR" >&2; exit 1; }
+    elif [ -f "$DEVICE/.cache/firmware/$hcd" ]; then
+        cp -f "$DEVICE/.cache/firmware/$hcd" "$out/tree/.cache/firmware/$hcd"
+    else
+        cp -f "$WS/.cache/firmware/$hcd" "$out/tree/.cache/firmware/$hcd"
     fi
+    for fw in mali_csffw.bin fw_bcm43752a2_pcie_ag.bin nvram_AP6275P.txt nvram_ap6275p.txt clm_bcm43752a2_pcie_ag.blob join.txt; do
+        if [ -f "$DEVICE/.cache/firmware/$fw" ]; then
+            cp -f "$DEVICE/.cache/firmware/$fw" "$out/tree/.cache/firmware/$fw"
+        elif [ -f "$WS/.cache/firmware/$fw" ]; then
+            cp -f "$WS/.cache/firmware/$fw" "$out/tree/.cache/firmware/$fw"
+        fi
+    done
     # Force relink when force-loaded archives change
     rm -f "$out/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
     echo "== build kernel ($cfg, JOBS=$JOBS)"

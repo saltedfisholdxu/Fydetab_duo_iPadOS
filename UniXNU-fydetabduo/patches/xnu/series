@@ -29,3 +29,15 @@ fydetab-default-timezone.patch
 # Disable com.apple.fairplayd.A2 in launchd disabled.plist so its status-0 exit loop does not
 # deadlock lockdownd (SetDeviceName UI freeze) and AppleMediaServices FairPlay clients.
 fydetab-disable-fairplayd.patch
+# Support "*" wildcard token in NativeSandboxGrantProcess so MaliService/AGXAccelerator
+# can serve sandboxed apps & extensions (MobileSafari, com.apple.WebKit.GPU, Photos, InputUI).
+fydetab-sandbox-grant-wildcard.patch
+# Allow sandboxed Metal clients (com.apple.WebKit.GPU) on granted IOUserClients to execute
+# IOConnectMapMemory64/Unmap (MIG 2863/2864), self-task mach_vm_* RPCs, and read-only HW_PAGESIZE/HW_MEMSIZE.
+fydetab-gpu-webkit-sandbox.patch
+# PDM diagnostic entry only. Trace display and capture process exits without a full process dump.
+fydetab-capture-exit.patch
+# Mode 2 only. Supply the board's AP6275P bootstrap to the system H4 host.
+fydetab-bt-bootstrap.patch
+# Mode 2 only. Hide kern.hv_vmm_present from bluetoothd so 21H461 takes the real H4 path.
+fydetab-bt-vmm-hide.patch

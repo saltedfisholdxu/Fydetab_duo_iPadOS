@@ -12,6 +12,8 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -88,6 +90,9 @@ extern "C" void native_legacy_vsync_notify(void *display,uint64_t timestamp,uint
 extern "C" bool native_legacy_set_refresh_properties(void *display);
 extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz);
 extern "C" uint64_t mach_continuous_time(void);
+extern "C" void fydetab_backlight_set_blank(bool blank) __attribute__((weak_import));
+extern "C" volatile uint32_t native_lid_closed __attribute__((weak_import));
+extern "C" {volatile uint32_t native_display_blanked = 0;}
 // 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows
 // either way (no compression is implemented), so the bytes are the same.
 static inline bool nativeBgra(uint32_t format,uint32_t planes) {
@@ -101,6 +106,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool primary=false;
     bool logicalPM=false;
     bool transferred=false;
+    uint32_t colorRemapMode=0;
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
     // (int-131: swap 3 was validated during swap 2's GPU copy and one remembered pointer lost swap 2, which then never retired and left
     // every wait on it busy), so more than one can be pending.
@@ -121,12 +127,25 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool gpuBypass=false;
     // The swap of the frame the GPU client is copying already retired (boot-arg sheng-early-retire, default 1).
     bool gpuRetired=false;
+    // GOP completions carry no request ID. After cancellation a delayed
+    // callback must drain before the presenter can be offered another frame.
+    bool gpuDraining=false;
+    bool clearingQueue=false,superseded=false;
+    unsigned orphanedTransfers=0,queueClears=0;
     // The refresh tick runs on the family's work loop, the loop of the command gate that registers and removes the vsync clients, so the
     // client queue at +5592 never changes while the sender walks it.
     IOTimerEventSource *vsyncTimer=nullptr;
     uint64_t vsyncInterval=0,vsyncNext=0;
     unsigned vsyncHz=0;
     bool vsyncArmed=false;
+    // Delayed PWM14 backlight blanking: filters the single transient blank swap at BKBootUIPresenter -> SpringBoard
+    // handoff (16-50 ms) while shutting PWM14 off cleanly on real lock/lid-close blanking and restoring on wake.
+    IOTimerEventSource *blankTimer=nullptr;
+    bool blankPending=false,displayBlanked=false;
+    // Set by IOMFBUserClient selector 12 (request_power_change(0)), which QuartzCore sends right after set_all_layers_to_null when
+    // the screen locks or the lid closes; cleared by request_power_change(1). While set, stray swaps (notifications, the last frames of
+    // the lock animation) must not light the backlight again.
+    bool powerOffRequested=false;
     // Direct scanout state, used on the work loop only. VOP2's window on video port 3 (esmart 3; package/LegacyDisplayProbe.cpp sets it up for
     // the boot framebuffer): the frame's base address and stride change, VOP_CTRL's config-done latches them at the next frame start. The
     // base is an address in the VOP IOMMU's space, where the compositor's surfaces are mapped four slots of 16 MiB each, and where the boot
@@ -159,6 +178,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     FenceSnap *fenceSnapFor(const OriginalLegacySwapRequest *request) {
         for(auto &snap: fenceSnaps)if(snap.request==request)return &snap;
         return nullptr;
+    }
+    // IOMFB may recycle a request address across clients even before a
+    // pending flip completes. The new validation owns a fresh fence.
+    void beginValidation(const OriginalLegacySwapRequest *request) {
+        if(!request)return;
+        if(request==latchRequest || (request==gpuRequest && !gpuRetired))superseded=true;
+        if(request==fenceRequest){fenceRequest=nullptr;fenceCount=0;}
+        if(auto *snap=fenceSnapFor(request))snap->request=nullptr;
+    }
+    bool endSupersededTransfer() {
+        if(!superseded)return false;
+        superseded=false;transferred=false;
+        kickSwapQueue();
+        return true;
     }
     void fenceNote(const OriginalLegacySwapRequest *request) {
         if(!fenceOn || !request || fenceSnapFor(request))return;
@@ -269,6 +302,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_direct[5]=native_legacy_direct[5]+us;
         shownSlot=pendingSlot;pendingSlot=-1;
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+        if(endSupersededTransfer())return;
         native_legacy_transfer_observed(kIOReturnSuccess,request,latchLength);
         finishTransfer(request,true);
     }
@@ -321,7 +355,72 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
         OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
     }
+    static void blankFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->blankTick();}
+    void blankTick() {
+        if(!blankPending || displayBlanked)return;
+        displayBlanked=true;
+        __atomic_store_n(&native_display_blanked,1u,__ATOMIC_RELEASE);
+        if(&fydetab_backlight_set_blank)fydetab_backlight_set_blank(true);
+    }
+    void startBlankTimer() {
+        if(!primary || blankTimer)return;
+        IOWorkLoop *loop=getWorkLoop();
+        if(!loop)return;
+        IOTimerEventSource *t=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::blankFired);
+        if(!t)return;
+        if(loop->addEventSource(t)!=kIOReturnSuccess){t->release();return;}
+        blankTimer=t;
+    }
+    void stopBlankTimer() {
+        blankPending=false;
+        if(!blankTimer)return;
+        blankTimer->cancelTimeout();
+        if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(blankTimer);
+        OSSafeReleaseNULL(blankTimer);
+    }
+    void scheduleBlank() {
+        if(!primary)return;
+        // Repeated black frames must not postpone the timer indefinitely.
+        if(blankPending || displayBlanked)return;
+        blankPending=true;
+        const bool lidClosed=(&native_lid_closed!=nullptr) && (__atomic_load_n(&native_lid_closed,__ATOMIC_ACQUIRE)!=0u);
+        if(blankTimer)blankTimer->setTimeoutMS(lidClosed?15u:150u);
+        else blankTick();
+    }
+    void cancelBlankAndUnblank() {
+        // Hot path: every presented frame lands here. Nothing pending and nothing blanked means the timer is idle (blankTick also
+        // re-checks blankPending), so skip cancelTimeout()'s call-lock round trip.
+        if(!blankPending && !displayBlanked)return;
+        blankPending=false;
+        if(blankTimer)blankTimer->cancelTimeout();
+        if(displayBlanked) {
+            displayBlanked=false;
+            __atomic_store_n(&native_display_blanked,0u,__ATOMIC_RELEASE);
+            if(&fydetab_backlight_set_blank)fydetab_backlight_set_blank(false);
+        }
+    }
+    // A presented frame lights the panel again only while the system wants the display on and the lid is open.
+    void unblankForFrame() {
+        if(!blankPending && !displayBlanked)return;
+        if(powerOffRequested)return;
+        if((&native_lid_closed!=nullptr) && __atomic_load_n(&native_lid_closed,__ATOMIC_ACQUIRE)!=0u)return;
+        cancelBlankAndUnblank();
+    }
+    void applyPowerRequest(uint32_t on) {
+        if(!primary)return;
+        if(!on){powerOffRequested=true;scheduleBlank();}
+        else {powerOffRequested=false;cancelBlankAndUnblank();}
+    }
 public:
+    // IOMFBUserClient selector 12, intercepted in LegacyDisplayProbe (the original refuses it: display+0x8c is never set on this port).
+    void powerRequest(uint32_t on) {
+        struct Args {NativeLegacyDisplay *display;uint32_t on;} args={this,on};
+        IOWorkLoop *loop=getWorkLoop();
+        auto action=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
+            Args *a=static_cast<Args *>(a0);a->display->applyPowerRequest(a->on);return kIOReturnSuccess;
+        };
+        if(loop)loop->runAction(action,this,&args);else applyPowerRequest(on);
+    }
     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
     void gpuComplete(int status) {
         struct Args {NativeLegacyDisplay *display;int status;} args={this,status};
@@ -331,8 +430,9 @@ public:
         };
         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
     }
-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+    void free() override {stopBlankTimer();stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
+        stopBlankTimer();
         stopVsync();
         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
         directToBoot();latchRequest=nullptr;pendingSlot=-1;
@@ -353,9 +453,21 @@ public:
         Setter setter=reinterpret_cast<Setter *>(*reinterpret_cast<void **>(this))[354];
         setter(this,&request,false);
     }
+    // CoreAnimation reads how many hardware overlay planes the display scans out from IOMFBNumLayers (MaxNumLayers).
+    // Without it, QuartzCore detaches full-screen CAMetalLayers (e.g., Photos/MobileSlideShow PXGMetalView) onto a
+    // second hardware layer (state 7 4 0), which single-surface validateSwap rejects (reason 2) at 60 Hz, freezing the
+    // canvas black behind UIKit chrome. Publish MaxNumLayers=1 before IOService::registerService() so backboardd sees it
+    // on initial match (and keep it idempotent in start()).
+    void publishOneLayer() {
+        OSDictionary *layers=OSDictionary::withCapacity(1);
+        OSNumber *count=OSNumber::withNumber(1ULL,32);
+        if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
+        OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
+    }
     bool start(IOService *provider) override {
         if(!startDisplay(provider))return false;
-        startVsync();startDirect();return true;
+        publishOneLayer();
+        startBlankTimer();startVsync();startDirect();return true;
     }
     bool startDisplay(IOService *provider) {
         if(!IOMobileFramebufferLegacy::start(provider))return false;
@@ -384,6 +496,8 @@ public:
         if(!logicalPM)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         if(ordinal>1 || !bootMapping){native_legacy_pm_observed(3,kIOReturnUnsupported,ordinal);return kIOReturnUnsupported;}
         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
+        if(ordinal==0)scheduleBlank();
+        else if(!powerOffRequested)cancelBlankAndUnblank();
         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         native_legacy_pm_observed(4,status,ordinal);return status;
     }
@@ -396,6 +510,7 @@ public:
         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when sheng-vsync asks for more.
         unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));
         if(primary && hz>=60 && hz<=240)native_legacy_set_refresh_properties(this);
+        publishOneLayer();
         IOService::registerService(options);native_legacy_registration_observed(this);
     }
     bool isMainDisplay() override {return primary;}
@@ -421,6 +536,7 @@ public:
     // previous frame until the user touched it again). A retirement inside a kick only asks the running kick to loop.
     bool kicking=false,rekick=false;
     void kickSwapQueue() override {
+        if(clearingQueue)return;
         armVsync();
         if(kicking){rekick=true;return;}
         kicking=true;
@@ -446,6 +562,7 @@ public:
         OSObject *surface=nullptr;
         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+2624,sizeof(surface));
         if(!surface) {
+            if(gpuDraining)return;
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
@@ -467,6 +584,7 @@ public:
             native_legacy_frame_observed(1,0,0,0,0,0);
             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
+            scheduleBlank();
             finishTransfer(request);
             return;
         }
@@ -501,6 +619,7 @@ public:
                 if(directFlush)memory->performOperation(kIOMemoryIncoherentIOFlush,0,memory->getLength());
                 if(fenceCheck && checkedFlips<400) {++checkedFlips;evb10_vop_direct_check(directSlots[slot].iova);}
                 flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
+                unblankForFrame();
                 native_legacy_direct[0]=native_legacy_direct[0]+1;
                 latchLength=length;
                 shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
@@ -509,7 +628,9 @@ public:
             }
             native_legacy_direct[7]=native_legacy_direct[7]+1;
         }
+        if(gpuDraining)return;
         directToBoot();
+        unblankForFrame();
         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);
@@ -580,9 +701,11 @@ public:
     }
     // The GPU client reported its copy (status 0) or lost it. Success retires the swap like a finished copy; anything else uses the CPU copy.
     void finishGpuSwap(int status) {
+        if(gpuDraining){gpuDraining=false;kickSwapQueue();return;}
         const OriginalLegacySwapRequest *request=gpuRequest;
         if(!request)return;
         gpuRequest=nullptr;
+        if(endSupersededTransfer())return;
         if(gpuRetired) {
             // The swap retired when the client took it; its copy ending only releases the next frame. A failed copy loses this frame
             // (the next one takes the CPU copy).
@@ -598,12 +721,16 @@ public:
         native_legacy_gpu_fallback_observed(status);
         transferred=false;gpuBypass=true;kickSwapQueue();
     }
-    // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
-    bool retireSwap(const OriginalLegacySwapRequest *request,bool force) {
+    bool retirementEnabled(bool force) const {
+        if(force)return true;
         unsigned retire=0,cpuPresent=0;
         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
         PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
-        if(!(retire==1 || cpuPresent==1 || force))return false;
+        return retire==1 || cpuPresent==1;
+    }
+    // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
+    bool retireSwap(const OriginalLegacySwapRequest *request,bool force) {
+        if(!retirementEnabled(force))return false;
         if(!activateOnlyPendingSwap(request))return false;
         removeValidated(request);
         IOMobileFramebufferLegacy::completeCurrentSwap();
@@ -614,11 +741,51 @@ public:
     void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false) {
         // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake
         // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.
-        if(!retireSwap(request,force))return;
+        if(!retireSwap(request,force)) {
+            if(!retirementEnabled(force))return;
+            // A terminating client can lose its queue head while VOP2 is
+            // latching. Never dereference that request or complete its
+            // successor on its behalf. A malformed same head waits for
+            // the family's cancellation instead of spinning in kickOnce.
+            const auto *head=pendingSwapRequest();
+            removeValidated(request);
+            transferred=false;
+            if(++orphanedTransfers<=8)
+                printf("fydetab: display: detached transfer #%u head=%u validated=%u\n",
+                       orphanedTransfers,!head?0u:head==request?1u:2u,isValidated(head)?1u:0u);
+            if(head && head!=request && isValidated(head))kickSwapQueue();
+            return;
+        }
         // The unchanged family has retired this generation and released its current reference. Permit the next independently validated
         // single pending frame. Keep the latch set while completion can reenter this method, and whenever retirement remains disabled.
         transferred=false;
         kickSwapQueue();
+    }
+    // Slot 345 also runs in disp_has_no_clients_gated. VOP2 uses firmware
+    // timings and has no IOMFB timing generator or dummy modeset swap.
+    bool timingsEnabled() override {return false;}
+    // Slot 346 runs on the framebuffer gate. Forget backend work before
+    // the original family frees its requests and wakes the waiters.
+    void clear_up_swap_queue_gated() override {
+        if(clearingQueue)return;
+        clearingQueue=true;
+        if(++queueClears<=8)
+            printf("fydetab: display: clear queue #%u busy=%u latch=%u fence=%u gpu=%u\n",
+                   queueClears,unsigned(transferred),unsigned(latchRequest!=nullptr),
+                   unsigned(fenceRequest!=nullptr),unsigned(gpuRequest!=nullptr));
+        if(fenceTimer)fenceTimer->cancelTimeout();
+        if(latchTimer)latchTimer->cancelTimeout();
+        for(auto &entry:validated)entry=nullptr;
+        for(auto &snap:fenceSnaps)snap.request=nullptr;
+        fenceSnapNext=0;fenceRequest=nullptr;fenceCount=0;fenceStart=0;
+        // VOP may already be reading pendingSlot. Keep both it and
+        // shownSlot pinned until the next flip selects a replacement.
+        latchRequest=nullptr;latchLength=0;latchStart=0;
+        if(gpuRequest)gpuDraining=true;
+        gpuRequest=nullptr;gpuLength=0;gpuRetired=false;gpuBypass=false;
+        transferred=false;superseded=false;rekick=false;shadowValid=false;
+        IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
+        clearingQueue=false;
     }
     IOReturn collectCompletionReports(uint32_t,void *,uint32_t *count,uint32_t) override {
         // The original completion helper passes null optional outputs and
@@ -676,6 +843,7 @@ public:
                 reason=5;accepted=true;
             }
         }
+        beginValidation(request);
         if(accepted){addValidated(request);fenceNote(request);}else removeValidated(request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
     }
@@ -690,6 +858,21 @@ public:
         OSData *data=OSDynamicCast(OSData,property);
         if(!data || data->getLength()!=sizeof(*pitch))return kIOReturnBadArgument;
         memcpy(pitch,data->getBytesNoCopy(),sizeof(*pitch));return kIOReturnSuccess;
+    }
+    // Slots 206/207: report colorRemapMode=0 (bypass) so QuartzCore's
+    // IOMFBDisplay::copy_surface keeps Metal GPU display cloning enabled.
+    IOReturn get_color_remap_mode(uint32_t *mode) override {
+        if(!mode)return kIOReturnBadArgument;
+        *mode=colorRemapMode;
+        static unsigned logged=0;
+        if(logged<4){++logged;printf("opi5: display: get_color_remap_mode -> %u\n",colorRemapMode);}
+        return kIOReturnSuccess;
+    }
+    IOReturn set_color_remap_mode(uint32_t mode) override {
+        colorRemapMode=mode;
+        static unsigned logged=0;
+        if(logged<4){++logged;printf("opi5: display: set_color_remap_mode(%u)\n",mode);}
+        return kIOReturnSuccess;
     }
     // Selector 74 enumerates optional frame-info trace keys, not display
     // modes. This backend implements no trace-key subscription contract.
@@ -733,9 +916,9 @@ public:
     LEAF(306)
     LEAF(307)
     LEAF(338)
-    LEAF(345)
 #undef LEAF
 };
 OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
+extern "C" void native_legacy_power_request(void *display,uint32_t on) {if(display)static_cast<NativeLegacyDisplay *>(display)->powerRequest(on);}
