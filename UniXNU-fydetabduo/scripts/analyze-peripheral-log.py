@@ -46,6 +46,15 @@ def options(log):
 BT_COUNTERS = re.compile(
     r"fydetab-bt: ((?:sk|link) session=\d+)(?: (?:tx|rx|events|discovery|links|auth|ssp|encrypted|"
     r"failures|op|status|event|lostSync)=(?:0x[0-9a-f]+|\d+))+")
+INQUIRY = re.compile(
+    r"fydetab-bt: (inquiry session=\d+) sent=\d+ accepted=(\d+) rejected=(\d+) cancel=\d+ cancelOK=(\d+) "
+    r"cancelFail=(\d+) done=(\d+) doneFail=(\d+) reqMs=\d+ maxResp=\d+ leOn=\d+ leOff=\d+ leDup=\d+ "
+    r"txLost=[01](?: upMs=\d{1,20})?")
+FAILED_OP = r"0x[0-9a-f]{1,4}:0x[0-9a-f]{1,2}\*\d{1,10}"
+DISCOVERY = re.compile(
+    r"fydetab-bt: (disc session=\d+) inqCmd=(\d{1,10}) inqRes=(\d{1,10}) eir=\d+ inqDone=\d+ rnr=\d+/\d+/\d+ "
+    r"leScanCmd=\d+ leAdv=\d+ connCmd=\d+ maxRx=\d+"
+    rf"(?: failOps=(?:none|{FAILED_OP}(?:,{FAILED_OP}){{0,5}}))?")
 MIC_COUNTERS = re.compile(
     r"fydetab: audio: PDM1 (?:HAL totals: before=\d+ hit=\d+ after=\d+ invalid=\d+ nonzero=\d+|"
     r"(?:running|hardware off): reads_seen=\d+ starts=\d+ stops=\d+ frames=\d+ failures=\d+ active=[01])")
@@ -83,11 +92,14 @@ EVENT = re.compile(
     r"|bus unavailable|unsupported (?:id|format)|mmu\d not idle|encoder busy or reset failed|cannot map DMA window"
     r"|worker failed|startup failed|cannot register AVE2|no surface root|preflight failed"
     r"|job failed status=(?:0x[0-9a-f]+|0)(?: reset=[01] disabled)?)"
-    r"|fydetab: capture-exit (?:backboardd|SpringBoard|replayd|audiomxd|mediaserverd|VTEncoderXPCService)"
+    r"|fydetab: photo proc=(?:replay|writer|assets|library|viewer) pid=\d+ "
+    r"op=(?:exec|exit|open|rename|link|clone|unlink) kind=(?:none|movie|db) err=\d+(?: signal=\d+ code=\d+)?$"
+    r"|fydetab: audio: request [23] \((?:start in(?: \(pdm armed\))?|stop in)\)"
+    r"|fydetab: capture-exit (?:backboardd|SpringBoard|replayd|audiomxd|mediaserverd|VTEncoderXPCService|mediaplaybackd|tccd)"
     r" pid=\d+ signal=\d+ code=\d+"
     r"|fydetab: capture-stack pid=\d+ (?:depth=\d+(?: stop=(?:limit|misaligned-fp|fp-range|unreadable|"
     r"invalid-lr|nonascending|end|no-fp))?|unavailable=(?:not-current|no-registers)|cache=unavailable)"
-    r"|mali: (?:backboardd|SpringBoard) closes its connection")
+    r"|mali: (?:backboardd|SpringBoard|MobileSafari) closes its connection")
 
 
 def report(raw):
@@ -101,6 +113,7 @@ def report(raw):
     log = text[:text.rfind("\n") + 1]
     rows, counters = [], {}
     shutdown = False
+    disconnected = False
     for i, line in enumerate(log.splitlines(), 1):
         # A final PDM1 hardware-off report and the next 5 s HAL sample may
         # arrive during shutdown. Keep them without counting daemon teardown.
@@ -110,18 +123,45 @@ def report(raw):
                 counters[key] = (i, mic.group().partition(": ")[2])
             continue
         if shutdown:
+            # A final H4 report follows the transport disconnect on boot-73.
+            # Keep discovery totals distinct from pre-shutdown activity.
+            if re.fullmatch(r"fydetab-bt: sk disconnect unit=\d+ rx_dropped=\d+", line):
+                disconnected = True
+            elif disconnected and (final := DISCOVERY.match(line) or INQUIRY.fullmatch(line)):
+                counters["final " + final[1]] = (i, "final " + final.group().partition(": ")[2])
             continue
         if "System shutdown initiated by:" in line or "shutdown UNINITIALIZED ->" in line:
             rows.append((i, "shutdown"))
             shutdown = True
         elif snapshot := BT_COUNTERS.fullmatch(line):
             counters[snapshot[1]] = (i, snapshot.group().partition(": ")[2])
+        elif inquiry := INQUIRY.fullmatch(line):
+            row = (i, inquiry.group().partition(": ")[2])
+            counters.setdefault("first " + inquiry[1], row)
+            # The response to the first asynchronous command can arrive
+            # between the initial and final snapshots. Keep each first outcome.
+            for field, value in enumerate(inquiry.groups()[1:]):
+                if value.strip("0"):
+                    counters.setdefault((inquiry[1], field), row)
+            counters[inquiry[1]] = row
+        elif disc := DISCOVERY.match(line):
+            row = (i, disc.group().partition(": ")[2])
+            if int(disc[2]):
+                counters.setdefault("start " + disc[1], row)
+            if int(disc[3]):
+                counters.setdefault("result " + disc[1], row)
+            counters[disc[1]] = row
+        elif line == "mali: connection opened by MobileSafari":
+            # A GPU connection is only a time marker, not a microphone request.
+            if "HAL" in counters:
+                rows.append(counters["HAL"])
+            rows.append((i, "connection opened by MobileSafari"))
         elif mix := MIX.match(line):
             counters["mix"] = (i, "audio: " + mix[1])
         elif match := EVENT.match(line):
             rows.append((i, match.group().partition(": ")[2]))
     rows.extend(counters.values())
-    return "\n".join([f"iPadOS {state} {options(log)}", *(f"L{i} {s}" for i, s in sorted(rows))])
+    return "\n".join([f"iPadOS {state} {options(log)}", *(f"L{i} {s}" for i, s in sorted(set(rows)))])
 
 
 if __name__ == "__main__":

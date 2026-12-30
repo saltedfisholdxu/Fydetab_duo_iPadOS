@@ -12,6 +12,66 @@ NOTICE = b"com.apple.xpc.launchd|date <Notice>: boot-args = "
 
 
 class PeripheralLog(unittest.TestCase):
+    def test_route_and_import_events_stay_ordered_and_private(self):
+        data = IPAD + PROFILE + (
+            b"fydetab: audio: PDM1 HAL totals: before=0 hit=0 after=0 invalid=0 nonzero=0\n"
+            b"mali: connection opened by MobileSafari\n"
+            b"fydetab: audio: request 2 (start in (pdm armed)), want=0x3\n"
+            b"fydetab: audio: PDM1 HAL totals: before=0 hit=32 after=0 invalid=0 nonzero=5\n"
+            b"fydetab: photo proc=writer pid=11 op=open kind=movie err=0\n"
+            b"fydetab: photo proc=assets pid=12 op=rename kind=movie err=28\n"
+            b"fydetab: photo proc=library pid=13 op=exit kind=none err=0 signal=0 code=0\n"
+            b"fydetab: photo proc=private pid=1 op=open kind=db err=0\n"
+            b"fydetab: capture-exit mediaplaybackd pid=11 signal=6 code=0 desc=private\n"
+            b"fydetab: capture-exit tccd pid=9 signal=0 code=0\n"
+            b"System shutdown initiated by: SpringBoard\n"
+            b"fydetab: photo proc=assets pid=12 op=exit kind=none err=0 signal=9 code=0\n")
+        result = report(data)
+        for item in ("L3 audio:", "L4 connection opened by MobileSafari", "L5 audio: request 2",
+                     "L6 audio:", "L7 photo proc=writer", "op=rename kind=movie err=28",
+                     "signal=0 code=0", "capture-exit mediaplaybackd", "capture-exit tccd"):
+            self.assertIn(item, result)
+        for item in ("private", "signal=9", "saved"):
+            self.assertNotIn(item, result)
+
+    def test_inquiry_keeps_first_and_last_results(self):
+        sample = (b"fydetab-bt: inquiry session=1 sent=%d accepted=%d rejected=0 cancel=1 cancelOK=1 "
+                  b"cancelFail=0 done=0 doneFail=0 reqMs=10240 maxResp=0 leOn=1 leOff=1 leDup=0 txLost=0\n")
+        text = report(IPAD + PROFILE + sample % (1, 1) + sample % (1, 1) + sample % (4, 4))
+        self.assertEqual(text.count("inquiry session="), 2)
+        self.assertIn("L3 inquiry session=1 sent=1", text)
+        self.assertIn("L5 inquiry session=1 sent=4", text)
+        self.assertIn("cancelOK=1", text)
+
+    def test_discovery_bounds_and_first_inquiry_transition(self):
+        disc = (b"fydetab-bt: disc session=1 inqCmd=%s inqRes=0 eir=0 inqDone=0 rnr=0/0/0 "
+                b"leScanCmd=12 leAdv=400 connCmd=0 maxRx=52 failOps=0xfce9:0x1*2,0xfce2:0x1*1 private\n")
+        sample = (b"fydetab-bt: inquiry session=1 sent=%d accepted=1 rejected=0 cancel=%d cancelOK=%d "
+                  b"cancelFail=0 done=0 doneFail=0 reqMs=10240 maxResp=0 leOn=1 leOff=1 leDup=0 txLost=0\n")
+        result = report(IPAD + PROFILE + disc % (b"9" * 5000) + disc % b"1" +
+                        sample % (1, 0, 0) + sample % (1, 1, 1) + sample % (2, 1, 1))
+        self.assertIn("L4 disc session=1 inqCmd=1", result)
+        self.assertIn("failOps=0xfce9:0x1*2,0xfce2:0x1*1", result)
+        self.assertIn("L6 inquiry session=1 sent=1 accepted=1 rejected=0 cancel=1 cancelOK=1", result)
+        for forbidden in ("private", "99999999999"):
+            self.assertNotIn(forbidden, result)
+
+    def test_disconnect_totals_are_separate_from_runtime(self):
+        disc = (b"fydetab-bt: disc session=1 inqCmd=%d inqRes=24 eir=24 inqDone=6 rnr=0/0/0 "
+                b"leScanCmd=172 leAdv=12336 connCmd=1 maxRx=305 failOps=none\n")
+        sample = (b"fydetab-bt: inquiry session=1 sent=%d accepted=1 rejected=0 cancel=1 cancelOK=1 "
+                  b"cancelFail=0 done=0 doneFail=0 reqMs=10240 maxResp=0 leOn=1 leOff=1 leDup=0 txLost=0 upMs=%d\n")
+        result = report(IPAD + PROFILE + disc % 13 + sample % (13, 60000) +
+                        b"System shutdown initiated by: SpringBoard\n" + disc % 99 +
+                        b"fydetab-bt: sk disconnect unit=1 rx_dropped=0\n" +
+                        disc % 14 + sample % (14, 61000))
+        self.assertIn("L3 disc session=1 inqCmd=13", result)
+        self.assertIn("L4 inquiry session=1 sent=13", result)
+        self.assertIn("L8 final disc session=1 inqCmd=14", result)
+        self.assertIn("L9 final inquiry session=1 sent=14", result)
+        self.assertIn("upMs=61000", result)
+        self.assertNotIn("inqCmd=99", result)
+
     def test_profile_is_not_hardware_evidence(self):
         data = IPAD + PROFILE + NOTICE + b"-v\n"
         result = report(data)
