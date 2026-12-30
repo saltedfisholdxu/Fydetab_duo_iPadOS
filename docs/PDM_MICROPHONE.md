@@ -6,19 +6,26 @@ PDM1 capture (`gain=16x` with soft limiter) is now enabled **by default** in `Fy
 
 ## Record and play back in Safari
 
-Use **Entry 2, `iPadOS (GUI + Log)`** (`xnu-gui-log`, 16× gain). No Voice Memos app, new certificate, firmware change or screen recording is required. Disconnect headsets to test the built-in microphone and speakers. Set a moderate playback volume.
+After `boot-76`, use the diagnostic ESP with measured Wi-Fi RSSI notifications (event 39). The icon response remains unverified. Select **9 · iPadOS (Mic A/B) → VENC only**. Avoid **6 · Reset Data**. Check whether the earlier recording is now playable in Photos and note the Wi-Fi icon beside the battery. Disconnect headsets and set a moderate speaker volume.
 
 1. Open [MDN Web Dictaphone](https://mdn.github.io/dom-examples/media/web-dictaphone/) in Safari in a quiet place. The page requests the microphone when it loads. Allow microphone access only. If the page asks for camera access or an upload, close it.
 2. Tap **Record**, speak a short, non-sensitive test phrase for 5–10 seconds, then tap **Stop**. Accept the default clip name. Tap **▶** on the new clip and listen for clarity, gaps, distortion or a click. Note whether the playback timer advances. The microphone can start before **Record**, so a clean clip cannot rule out a transient during the initial 200 ms of capture.
-3. **Close the tab** and check that the microphone indicator goes away. **Stop** ends the recorder and **Delete** removes the player. Neither stops the microphone track in the reviewed script. Wait 12–15 seconds for the final counters before shutdown. Return the boot log and listening observations only. If no clip appears, note any Safari error and close the tab.
+3. **Close the tab** and check that the microphone indicator goes away. **Stop** ends the recorder and **Delete** removes the player. Neither stops the microphone track in the reviewed script. If no clip appears, note the permission prompt and any Safari error.
+4. Open the [WebRTC audio meter](https://webrtc.github.io/samples/src/content/getusermedia/volume/) as an independent site check. Press **Start**, allow microphone access and watch **Instant** while gently rustling a tissue near the tablet. Note the meter response, any error and the mic indicator. Press **Stop**, close the tab and wait 15 seconds. Return the boot log and observations only.
 
 The [deployed script](https://mdn.github.io/dom-examples/media/web-dictaphone/scripts/app.js) reviewed on 2026-12-29 (SHA-256 prefix `7e5bea956d12`) requests `audio: true`, lets `MediaRecorder` select the encoding and plays a temporary Blob URL with the recorder's own MIME type. This follows [WebKit's local preview example](https://webkit.org/blog/11353/mediarecorder-api/). The reviewed code has no audio upload or persistent save step. Loading the page contacts GitHub Pages over HTTPS, and its code can change. For an offline trial disconnect networking after loading, keep the tab open without refreshing, then close it before reconnecting. Avoid private speech throughout. Recording and playback in this page still need verification on the port.
 
-For the combined run, check brightness, lock/wake, lid events, charging LEDs, Wi-Fi and [Bluetooth](BLUETOOTH_BRINGUP.md) separately. Leave any [screen recording](SCREEN_RECORDING.md) trial until after closing the microphone tab.
+For the combined run, take a screenshot of a non-sensitive page and check Photos. Turn the screen recorder's microphone off, [record 10 seconds of scrolling](SCREEN_RECORDING.md) and keep the screen awake for **three minutes after Stop**. Check Recents and Screen Recordings for a playable clip. This waiting period covers the delayed file events observed on `boot-76`. It does not guarantee import.
 
-## Open Entry-2 Safari routing regression (`boot-65` – `boot-73`)
+## Open Entry-2 Safari routing regression (`boot-65` – `boot-76`)
 
 On `boot-64`, the plug-in reported 507,334 hits and 484,944 nonzero frames (line 4417). On `boot-73`, PDM1 stopped with zero reads at line 6988. Safari opened a GPU connection later at line 7453. From there to shutdown at line 8345 there was no new audio request or HAL report. The two groups of WebKit matching failures refer to `IOPlatformExpertDevice`. This does not identify why the page failed to record. A playback session can also arm input without requesting samples.
+
+### Boot 76 evidence
+
+On the combined profile, hardware encoding stopped at L4218 before Safari opened its GPU connection at L4609. The last pre-Safari receiver report at L4256 had zero reads. Between L4609 and L6750, seven device-wide HAL reports (L4923–6521) had zero counts in all five fields. No new start request appeared in that interval. In contrast, the matching GPU interval on `boot-64` included two active PDM reports. A GPU connection is a timing marker only. These logs cannot establish whether a page requested or received microphone permission.
+
+The encoder returned 40 frames. The first observed `assetsd` movie rename (L6548) followed the stop by roughly 125–130 seconds. At L6754–6756, `mediaplaybackd` crossed a 25 MiB watermark consistent with its inactive limit and exited under Jetsam. The observations cannot identify the renamed movie or prove a Photos import. Wi-Fi showed one bar despite a successful 5536-byte query (L1899), with the same driver as the full-bar run on `boot-72`.
 
 ### Matched controls on one ESP
 
@@ -32,7 +39,7 @@ Package with `FYDETAB_DIAG=mic` to put **iPadOS (Mic A/B)** at #9. The full menu
 | #9 → BT only | 2 | 0 | Compare with #2 at fixed BT |
 | #9 → VENC only | 0 | 1 | Compare with #2 at fixed VENC |
 
-All three #9 choices keep the GUI + Log timeline, PDM trace, default 16× gain and EFI memory restrictions. Start with #2 and #9 → VENC only to isolate BT while retaining the same encoder settings. If both fail, compare Both off with BT only. If the two single-feature cases work and #2 fails, investigate their interaction. Check the kernel profile in each log before comparing results.
+All three #9 choices keep the GUI + Log timeline, PDM trace, default 16× gain and EFI memory restrictions. Relative to #2, **VENC only** disables Bluetooth alone. Both the kernel and the order of the microphone and recording tests differ from `boot-76`. If capture resumes, repeat #2 on the same new kernel in the same order before attributing the change to Bluetooth. If both fail, compare Both off with BT only. Check each log's kernel profile before comparing results.
 
 With explicit `fydetab-pdm=1`, the existing 5 s reporter repeats unchanged totals after three ticks once the HAL acknowledges the statistics page. An unchanged zero proves only that the counters on that page have not advanced. It cannot prove that the audio service is still running or that Safari asked for input. The analyzer retains the latest HAL snapshot before a Safari GPU connection and the final one. The diagnostics collect no samples.
 

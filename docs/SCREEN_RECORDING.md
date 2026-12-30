@@ -12,9 +12,26 @@
    - The second AVC session on PID 335 encoded **43 frames at 1200×1920**. The first three took 4468, 4462 and 4433 µs. The encoder stopped cleanly at line 6941. There was no reported save error. These counters describe samples delivered to the video client. File persistence and Photos ingestion remain open.
    - Photos opened a GPU connection at line 7047. Shutdown began at 8345, before the exits of `mediaplaybackd` and `replayd` at 8364 and 8368. The old filter did not cover the library services.
 
+## Boot 76 on 21H461
+
+The tester could not find the clip in Photos. The log shows a long gap between the last encoded frame and the first recorded movie rename by the library service.
+
+| Local boot-76.log lines | Observation |
+| --- | --- |
+| 4006, 4015, 4218–4221 | The writer opened a movie, the second AVC session stopped after 40 frames, and the writer opened a movie again. |
+| 4251–4331 | Photos and `assetsd` opened database files successfully. |
+| 6520, 6546–6548 | The writer unlinked a movie. Then `assetsd` opened movies twice and renamed a movie. All four calls returned 0. The probe records file classes only. These events could involve different files. |
+| 6588–6616, 6740, 6754–6756 | After the rename, `mediaplaybackd` opened its first logged Mali connection. Its reported footprint went from 3 to 61 MiB and was 38 MiB at the last sample. Jetsam killed it at the 25 MiB limit, before the shutdown announcement at 6768. |
+
+The `tl sync` uptime samples bracket the stop at 243.600–245.692 seconds (4167, 4222) and the rename at 370.914–373.003 seconds (6531, 6576). This puts the gap at roughly **125–129 seconds**. The cause of the delay, database commit, and final playback remain unverified.
+
+The 21H461 J120, J121, J207 and J208 Jetsam profiles all set a 25 MiB inactive hard limit and a 2500 MiB active soft limit for `mediaplaybackd`. Exit reason `1/0x7` means Jetsam's per-process memory limit. This later kill could affect post-processing. It cannot explain the earlier delay. On boot 73 the writer exited normally after shutdown started.
+
 ## Trace the import on the next hardware boot
 
-Use #2 GUI + Log. Finish any Safari microphone test first and close that tab. Take a screenshot of a non-sensitive screen and check it in Photos as a still-image control. Record about ten seconds of scrolling with the recording microphone off. Stop, wait 15 seconds, then check Recents and Screen Recordings. Try playback, record the outcome and return the boot log. No personal media is needed.
+On the diagnostic ESP with Wi-Fi event 39, select **#9 · iPadOS (Mic A/B) → VENC only**. Avoid **#6 Reset Data**. First check whether the previous clip appeared after reboot and try playing it. Then repeat the [Safari test](PDM_MICROPHONE.md) on the same site and compare the [WebRTC meter](https://webrtc.github.io/samples/src/content/getusermedia/volume/) in a separate tab. Close each microphone tab after use. Allow 15 seconds after the last tab for HAL statistics. Repeat on entry 2 of the same image in the same order before drawing conclusions about Bluetooth.
+
+Take a screenshot of a non-sensitive screen and check that it appears in Photos. Record ten seconds of scrolling with the recording microphone off. After stopping, keep the screen awake for **three minutes** before checking Recents and Screen Recordings. Note when the new clip appears and whether it plays. Return the boot log and observations only.
 
 The [photo diagnostic](../UniXNU-fydetabduo/patches/xnu/fydetab-photo-import.patch) runs only with filtered exit tracing. It labels `replayd` as `replay`, `mediaplaybackd` as `writer`, `assetsd` as `assets`, `photolibraryd` as `library` and `MobileSlideShow` as `viewer`. It logs process start/exit and selected write opens, renames, links, clones and unlinks. Only roles, PIDs, operation, file class and numeric results appear. Each role/operation/class has separate limits of eight successes and eight failures.
 
@@ -115,17 +132,18 @@ synthetic fallback frames, user-memory dumps and stack painting.
 
 ### Hardware test
 
-1. Select **2 · iPadOS (GUI + Log)**. The early log should read
+1. For the combined baseline select **2 · iPadOS (GUI + Log)**. The early log should read
    `fydetab: profile bt=2 trace=1 venc=1`. This confirms the selected
    arguments only. Entry 1 is labeled **iPadOS (BT Off)** and leaves
-   the experimental encoder off.
+   the experimental encoder off. For the [boot 76 comparison](#trace-the-import-on-the-next-hardware-boot)
+   use #9 → VENC only instead and verify that BT is off with VENC on.
 2. Disconnect headsets and run the [audio-only test](PDM_MICROPHONE.md)
    first. Close the recording tab, wait for the microphone indicator to
    disappear and allow another 15 seconds for a HAL snapshot.
 3. Check a screenshot in Photos. With the recording microphone off, record
-   10 seconds of scrolling on a non-sensitive screen. Stop, wait 15 seconds
+   10 seconds of scrolling on a non-sensitive screen. Stop, wait three minutes
    and look for a playable clip in Recents and Screen Recordings. On a restart,
-   stop and collect the log. Otherwise time [Bluetooth discovery](BLUETOOTH_BRINGUP.md)
+   stop and collect the log. On #2 only, time [Bluetooth discovery](BLUETOOTH_BRINGUP.md)
    after checking the clip.
 4. Upload one boot with `/log`, or two consecutive boots with `/logs` after
    the [matched mic comparison](PDM_MICROPHONE.md#matched-controls-on-one-esp).

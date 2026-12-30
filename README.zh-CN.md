@@ -26,10 +26,10 @@
 | **显示与 Mali-G610 Metal GPU** | `FydetabDisplay`、`FydetabVopDirect`、`Mali`、`NativeMaliMetal.addon` | ✅ 已验证 | **稳定进入 iPadOS 17.7.11 主屏幕与设置**，60 Hz VOP2 零拷贝直扫 + Mesa 26.1 PanVK + fat-LTO `metal2vulkan`（8 MiB 独立编译线程栈隔离） |
 | **音频（扬声器与 3.5 mm 耳机）** | `FydetabAudio`（`ES8323` `I2C7 0x11` + `I2S0`）+ `hal/Evb10AudioPlugIn.c` | ✅ 已验证（`boot-22..23`） | 立体声扬声器（`GPIO4_A5`）与 3.5 mm 耳机（`GPIO4_A4`）支持 `GPIO1_C0` 200 ms 去抖热插拔切换，12.288 MHz MCLK，CoreAudio HAL 插件合入 `NativeMaliMetal.addon`，实机零欠载（`boot-23` 50.1 万帧） |
 | **实体音量键、电源、RTC 与 DVFS** | `FydetabPower`（`SARADC` ch1、`I2C5`/`I2C6`、`SPI2` RK806）+ `FydetabHid` + `Rk3588DvfsBoard` | ✅ 已验证（`boot-18..23`） | RK3588 SARADC v2 ch1 实体音量加/减（`16..18 mV` / `415 mV` → HID Consumer `0xE9`/`0xEA` → CoreAudio 实时调音），SBS 电池（`0x0b`）、SC8886 充电状态（`0x6b`）、HYM8563 RTC（`0x51`）、无锁 RK806 `DEV_OFF` 断电、`rk3588-dvfs=6`（A55 + 双 A76 + GPU） |
-| **Wi-Fi** | `FydetabWifi` · AP6275P PCIe Gen1 x1（`WifiLqm.h` ioctl 386/57/18） | ✅ 已验证（`boot-47`、`boot-72`） | 固件 104 ms 启动，双向收发稳定；实现 5536B `APPLE80211_IOC_LQM_SUMMARY` 后状态栏信号格恢复满格 |
+| **Wi-Fi** | `FydetabWifi` · AP6275P PCIe Gen1 x1（`WifiLqm.h` ioctl 386/57/18） | ⚠️ 双向收发已验证，状态栏格数回退 | `boot-72` 满格，`boot-76` 变回一格。期间 Wi-Fi 驱动未改，两次 5536 字节的 LQM 查询均成功。`boot-76` 两次关联采样为 −55、−56 dBm。下一版新增实测 RSSI 通知（事件 39），图标效果待实机验证。 |
 | **自动旋转、合盖与背光** | `LIS2DW12` · 霍尔 `GPIO0_D3` · `PWM14` | ✅ 已验证（`boot-47`、`boot-62`） | 原生 10 Hz 纯加速度计旋屏、横竖屏软键盘完整显示、合盖熄屏/唤醒、防 `512→0` 熄屏锁死与充电亮灭灯 |
-| **内置数字麦克风** | [PDM1 与 CoreAudio](docs/PDM_MICROPHONE.md) | ⚠️ 已验证采集（`boot-56`、`boot-64`） | `boot-56` 在 16× 增益下测得人声比安静时高 14.6 dB。第 2 项的 Safari 录音异常仍待排查。`boot-73` 最后一次零读取报告早于 Safari 建立 GPU 连接。 |
-| **系统录屏** | [RKVENC0 + AppleAVE2Driver + QuartzCore GPU 克隆](docs/SCREEN_RECORDING.md) | ⚠️ 已验证硬件编码（`boot-73`） | 编码器返回 43 帧 1200×1920 H.264，前三帧平均耗时 4.45 ms。文件落盘、「照片」入库和回放均待验证。 |
+| **内置数字麦克风** | [PDM1 与 CoreAudio](docs/PDM_MICROPHONE.md) | ⚠️ 已验证采集（`boot-56`、`boot-64`） | `boot-56` 在 16× 增益下测得人声比安静时高 14.6 dB。第 2 项 Safari 录音仍失败。`boot-76` 的 Safari GPU 连接期间，7 次 HAL 报告的输入帧数全为零。 |
+| **系统录屏** | [RKVENC0 + AppleAVE2Driver + QuartzCore GPU 克隆](docs/SCREEN_RECORDING.md) | ⚠️ 已验证硬件编码，「照片」回放待验证 | `boot-73`、`boot-76` 分别编码 43、40 帧。后者停编约 125–130 秒后，首次看到 `assetsd` 给视频改名。随后 Jetsam 终止了 `mediaplaybackd`，25 MiB 水位与其闲置硬上限相符。尚不能确认改名对象是本次录屏或已入库。 |
 | **蓝牙** | [AP6275P UART9 + BCM4362A2 + UART.SK](docs/BLUETOOTH_BRINGUP.md) | ✅ 已验证手机配对（`boot-73`） | PatchRAM 耗时 1.39 s，认证、SSP 和加密建链成功。14 次 Inquiry 命令和 6 次 Inquiry Complete 事件不足以解释首次发现慢的原因。蓝牙音频尚未验证。 |
 
 ---
@@ -185,7 +185,7 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
    ```
    脚本会强制检查 FAT32 五大非空载荷（Gate 1）、`NGPUADD2` 中 GPU、音频、蓝牙条目及对应的 Owner 哈希（Gate 1b）、`payload.json` 四项 SHA-256（Gate 2）、ADT 板型、Home 键和蓝牙传输参数（Gate 3），并检查计入确认选项后的启动参数总长严格小于 1000 字节（Gate 4）。
 
-   如需做[麦克风对照](docs/PDM_MICROPHONE.md#matched-controls-on-one-esp)，在上述打包命令前加 `FYDETAB_DIAG=mic`。双启动菜单第 9 项会从默认的 **PDM Raw 1x** 换成 **iPadOS (Mic A/B)**。新诊断方案待真机验证。
+   如需做[麦克风对照](docs/PDM_MICROPHONE.md#matched-controls-on-one-esp)，在上述打包命令前加 `FYDETAB_DIAG=mic`。双启动菜单第 9 项会从默认的 **PDM Raw 1x** 换成 **iPadOS (Mic A/B)**。
 
 ---
 
@@ -202,6 +202,7 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
 
 ### 已装双系统的 microSD 联测
 
+本轮使用新增 RSSI 事件 39 的诊断版 ESP。`boot-76` 使用的旧内核还没有这项改动。
 已安装 iPadOS 和 macOS 时，跳过下方首次刷写步骤。在可信局域网中，使用
 [`serve-lan-flash.py --esp-only`](UniXNU-fydetabduo/scripts/serve-lan-flash.py)
 提供的 `/esp`，只更新 microSD 的 256 MiB ESP，保留两套系统的 Data。
@@ -211,10 +212,10 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
 curl -fsS http://<HOST_IP>:18765/esp | sudo bash
 ```
 
-1. 选 **2 · iPadOS (GUI + Log)**，避开 **6 · Reset Data**。断开耳机，先测内置麦克风。用 Safari 打开 [MDN 录音页](https://mdn.github.io/dom-examples/media/web-dictaphone/)，[录制并回听一段不含隐私的简短测试词](docs/PDM_MICROPHONE.md#record-and-play-back-in-safari)。关闭标签页，确认麦克风指示熄灭，再等 15 秒。
-2. 在无隐私内容的页面截一张图，检查「照片」里能否看到。关闭录屏麦克风，[录制 10 秒滚动画面](docs/SCREEN_RECORDING.md#trace-the-import-on-the-next-hardware-boot)。停止后等 15 秒，查看「最近项目」和「屏幕录制」并尝试播放。若系统重启，结束本次测试。
-3. 在「设置」里测试[蓝牙发现和配对](docs/BLUETOOTH_BRINGUP.md#on-device-pairing-test)，记录首次看到设备所用的时间。蓝牙音频单独测试。
-4. 做麦克风对照时，用同一诊断版 ESP 再启动一次，选 **9 · iPadOS (Mic A/B)**。等半秒，从 **Cancel** 向下选 **VENC only**，确认后重复 Safari 测试。与第 2 项相比只关掉了蓝牙。若两次都失败，再分两次启动对比 **Both off** 和 **BT only**。第 1 项还会改变跟踪和 EFI 内存设置。
+1. 选 **9 · iPadOS (Mic A/B)**。等半秒，从 **Cancel** 向下选 **VENC only**。与第 2 项相比只关闭蓝牙。避开 **6 · Reset Data**。先看「照片」里有没有上次录屏，再记下电池旁 Wi-Fi 图标的格数。
+2. 断开耳机。用 Safari 打开上次的 [MDN 录音页](https://mdn.github.io/dom-examples/media/web-dictaphone/)，[录制并回听一段不含隐私的简短测试词](docs/PDM_MICROPHONE.md#record-and-play-back-in-safari)。关闭标签页，再试 [WebRTC 音量计](https://webrtc.github.io/samples/src/content/getusermedia/volume/)，记下权限提示和报错。关掉音量计标签页，确认麦克风指示熄灭，再等 15 秒。
+3. 在无隐私内容的页面截一张图，检查「照片」里能否看到。关闭录屏麦克风，[录制 10 秒滚动画面](docs/SCREEN_RECORDING.md#trace-the-import-on-the-next-hardware-boot)。停止后保持亮屏 **3 分钟**，查看「最近项目」和「屏幕录制」并尝试播放。若系统重启，结束本次测试。
+4. 确认蓝牙是否影响录音前，需要在同版内核上选 **2 · iPadOS (GUI + Log)** 按相同顺序复测。也可在该项单独测试[蓝牙发现和配对](docs/BLUETOOTH_BRINGUP.md#on-device-pairing-test)。第 1 项还会改变跟踪和 EFI 内存设置。
 
 回到 FydeOS 后，单次启动用 `/log`，连续两次测试后用 `/logs` 回传。后者只取最近两次启动，中途启动 macOS 也会占一次。第 2 项的回执 `BT=resident capture-trace=on VENC=on` 只确认启动参数。新增诊断记录计数和选定的进程、文件操作事件，不记录音视频、路径或设备地址。原始日志仅在可信局域网内传输，反馈现象时请勿附配对码或个人音视频。
 

@@ -81,10 +81,15 @@
 - **根本原因**：旧驱动把 `0` 亮度锁存为独立熄屏标志（`gUserDimmedOff`），唤醒和开盖均无法清除。
 - **处理与防再犯红线**：[`FydetabPower.cpp`](../UniXNU-fydetabduo/package/FydetabPower/FydetabPower.cpp) 将亮度下限设为 `1`（范围 `1..1024`），收到 `0` 时保留上次有效亮度与进行中的渐变（`target=0 keep=512 duty=321/600 blank=0`），真正休眠、合盖和关机由独立电源事件熄屏；充电 LED 改为充电亮灯、满电或拔电灭灯。主机回放验证见 [`test-backlight-power.py`](../UniXNU-fydetabduo/tests/test-backlight-power.py)，`boot-62` 实机 539 次翻帧零 panic 验收通过。
 
-### 卡点 14：`AP6275P` Wi-Fi 图标永久 1 格与 `WebKit.GPU` 沙盒拒绝（`boot-47/69 → boot-72` 已解决）
+### 卡点 14：`AP6275P` 信号图标回退与 `WebKit.GPU` 沙盒拒绝
+
+> **`boot-76` 回归**　实机反馈电池旁的 Wi-Fi 图标又只有一格。满格时 `boot-72` 第 1729 行为 −56 dBm，`boot-76` 第 1702、1769 行为 −55、−56 dBm。两轮的 5536 字节 `ioctl 386` 都成功了（各自第 1801、1899 行），未复现 `boot-69` 的错误 102。现有样本无法说明图标为何变成一格，也不能代表整个会话的信号变化。
+
+**待验证的改动**　21H461 的 `wifid` 订阅了 `APPLE80211_M_RSSI_CHANGED`（事件 39）。`IO80211` 的 `__dispatchlqmChangedEvent`（`0x1dfd82fd0`）要求至少 184 字节。旧驱动每 15 秒只更新自己的 RSSI 缓存，通用通知函数也只能复制 112 字节载荷。现在驱动在同一连接上取得有效读数后通知系统，跨重连的读数直接丢弃。内核事件头、接口名和载荷共 `24 + 16 + 184 = 224` 字节，低于本版内核的 288 字节上限。日志记录前四次通知，此后每 16 次记一条。`rc=0` 只证明内核接受了通知，界面格数以实测为准。
+
 - **故障表现**：① Wi-Fi 已正常高速收发包，但状态栏与设置页信号图标始终只显示 1 格；② Safari 打开 WebGL/Canvas 页面时 `com.apple.WebKit.GPU` 触发 `panvk_priv_bo_create` `VK_ERROR_OUT_OF_HOST_MEMORY` 或 `getpagesize()=-1` 拒绝全部 `IOSurface`。
 - **根本原因**：
-  1. `boot-69.log` 实锤 `wifid` 查询 `ioctl 386`（`APPLE80211_IOC_LQM_SUMMARY`，5536 字节）返回 `102`（`EOPNOTSUPP`），iOS 拿不到链路质量摘要就退回 1 格；
+  1. `boot-69.log` 实锤 `wifid` 查询 `ioctl 386`（`APPLE80211_IOC_LQM_SUMMARY`，5536 字节）返回 `102`（`EOPNOTSUPP`），当时链路质量摘要不可用。仅凭这一条无法解释之后的格数变化。
   2. `com.apple.WebKit.GPU` 沙盒的 per-task MIG kobject 过滤表拦截了 `IOConnectMapMemory64/Unmap`（MIG `2863/2864/2819/2853`）、自任务 `mach_vm_*` 与只读 `CTL_HW/{HW_PAGESIZE,HW_MEMSIZE}`。
 - **处理与防再犯红线**：
   1. 反汇编 21H461 `IO80211.framework` 还原 5536 B 结构布局，新增 [`WifiLqm.h`](../UniXNU-fydetabduo/package/FydetabWifi/WifiLqm.h) 并在 [`WifiNet.cpp`](../UniXNU-fydetabduo/package/FydetabWifi/WifiNet.cpp) 实现 `ioctl 386/57/18`（单测 [`test-wifi-lqm.cpp`](../UniXNU-fydetabduo/package/FydetabWifi/tests/test-wifi-lqm.cpp)），`boot-72` 实机信号格恢复满格；
@@ -116,18 +121,23 @@
 - **卡点 B（`QuartzCore` 缺 `AppleM2ScalerCSCDriver` 致 `backboardd` SIGABRT，`boot-65`）及横屏旋转跳过 GPU 克隆（`boot-69`）**：无硬件 IOSA 时 `create_new_iosa_manager()` 直接 `abort()`；不能全局改 `ChipID=0xfe00`（会破坏 BGRA 扫描与 ASTC）。处理：在 [`board.toml`](../UniXNU-fydetabduo/board.toml) 追加 4 条 `dyld_shared_cache_arm64.03` 4 字节 `text_fixups` 启用内置 `rgb_to_420f` Metal GPU 克隆并在旋转态保持启用，并在 [`NativeLegacyDisplay.cpp`](../UniXNU-fydetabduo/package/FydetabDisplay/NativeLegacyDisplay.cpp) 覆写 slot 206/207（`get/set_color_remap_mode`），`boot-69/72/73` 录屏全程 `backboardd` 零崩溃。
 - **卡点 C（`AppleAVE2Driver` 拒绝 `mediaplaybackd` 致“资源写入器无法存储”，`boot-72 → boot-73`）**：21H461 `AVAssetWriter`/`VTCompressionSession` 运行在 `/usr/libexec/mediaplaybackd`（`LC_UUID 4C276E36-...`），原白名单漏放该进程。处理：[`FydetabAve2.cpp`](../UniXNU-fydetabduo/package/FydetabVenc/FydetabAve2.cpp) 白名单与 `NativeSandboxGrantProcess` 补齐 `mediaplaybackd` 与 `avconferenced`（单测 [`test-ave2-service.cpp`](../UniXNU-fydetabduo/package/FydetabVenc/tests/test-ave2-service.cpp) & [`test-screen-recording-fixups.py`](../UniXNU-fydetabduo/tests/test-screen-recording-fixups.py)）。
 - `boot-73` 第 6687–6701 行记录 `mediaplaybackd`（PID 335）打开第二个 AVC 会话，前三帧分别耗时 4468、4462、4433 µs，平均约 4.45 ms。第 6941 行 `stopped frames=43` 确认编码器共返回 43 帧 1200×1920 H.264。用户没有看到保存报错，也没在「照片」中找到成片。日志未记录文件是否落盘、是否入库。
-- 下次实测选第 2 项，先完成麦克风测试并关闭 Safari 录音标签页，再对无隐私内容的页面截图，检查静态图片能否入库。关闭录屏麦克风，录 10 秒滚动画面，停止后等 15 秒，检查「最近项目」和「屏幕录制」并尝试播放。
+- **`boot-76` 实机仍看不到录屏**。第 4218 行硬编停止，共 40 帧。第 4251–4331 行「照片」与 `assetsd` 打开数据库相关文件。第 6520 行写入进程删除一个视频文件，第 6546–6548 行 `assetsd` 两次打开视频并成功重命名。探针无法确认这些操作指向同一文件。按第 4167、4222 行和第 6531、6576 行的 `tl sync` 单调时钟估算，停录与首次记录到的视频重命名相隔约 **125–129 秒**。入库提交与播放均未证实。
+- 第 6588 行记录了 `mediaplaybackd` 首次打开 Mali 连接，第 6740 行内存占用仍为 38 MiB。第 6754–6756 行显示进程触及 25 MiB 限额后被 Jetsam 终止（`1/0x7`）。21H461 四份机型配置对该进程设置的闲置硬上限均为 25 MiB，活跃软上限为 2500 MiB。这次退出发生在重命名之后，无法解释此前两分钟的延迟。`boot-73` 中该进程在系统发起关机后正常退出。详见[录屏时序](SCREEN_RECORDING.md#boot-76-on-21h461)。
 - [入库诊断](../UniXNU-fydetabduo/patches/xnu/fydetab-photo-import.patch)按进程角色、操作、文件类别和成败分别限量统计，记录 PID、操作和数字结果，不输出路径、文件名或媒体内容。`kind=movie` 帮助跟踪视频文件交接，`kind=db` 表示图库数据库相关文件操作。打开数据库不能证明事务已提交。未匹配到的文件名、已打开的描述符和超过配额的事件都可能没有记录。
 
 ### 卡点 19：双启动（iPadOS 17.7.11 + macOS 27.3）ESP 合并与 15 项菜单防退化红线
 - 通过 [`pack-fydetabduo-esp.sh`](../UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh) 打包，由 [`merge-dualboot-esp.py`](../UniXNU-fydetabduo/scripts/merge-dualboot-esp.py) 合并。现有双启动卡通过 [`fydeos-lan-flash-sd.sh`](../UniXNU-fydetabduo/scripts/fydeos-lan-flash-sd.sh) 的 `esp` 模式更新。刷写器先核对 `/sys/block/mmcblk1/device/type == SD`，只写 microSD 第 2 分区，保留第 3 分区 iPadOS、第 4 分区 `FYDELOG2` 和第 5 分区 macOS。绝不触碰 `/dev/mmcblk0`，避开第 6 项 **Reset Data**。
 - 双启动菜单保留 15 项。UniXNU 在基础参数和选中的 `confirm_args` 之间插入一个空格。每种组合都须小于 1000 字节。2026-12-30 的诊断包中，`board.toml` 默认参数为 878 字节，计入第 7 项 macOS 的确认选项后最长 991 字节。第 9 项麦克风菜单的三个组合各为 989 字节。
 
-### 2026-12-30 主机验收记录（实机待测）
+临时打包时显式指定 `PUBLISH_ESP_3B`、`PUBLISH_ESP_P2` 和 `PUBLISH_ESP_DUALBOOT`。旧脚本只指定前两项时，合并文件仍会写到在线目录。打包脚本现按上述顺序取第一个指定文件的父目录，其他未指定的输出也留在该目录。原有三个默认路径在无覆盖时保持不变。
+
+### 2026-12-30 诊断版与复测版验收
 
 用 `FYDETAB_DIAG=mic` 打包，iPadOS 内核为 `351f4dd6fb8f`，单系统 ESP 为 `b3ee588cde41`。合并时保留 macOS 内核 `4f74425a3b86`、其余 4 个载荷及原菜单。双启动镜像 SHA-256 前缀为 `51a293fcc1af`。后续任一系统重新发布都会改变整包哈希。
 
-16 个 C++ 测试程序通过 ASan/UBSan，77 项 Python 测试通过，包含真实 21H461 共享缓存字节检查。Pass B 核验 18 个 IOStorageFamily 地址。四门禁通过后，在临时目录和局域网发布目录分别通过 HTTP 回读完整 256 MiB，逐字节比对两套系统的 10 个载荷。录屏入库、Safari 录音和首轮蓝牙查询均需新实机日志。
+16 个 C++ 测试程序通过 ASan/UBSan，77 项 Python 测试通过，包含真实 21H461 共享缓存字节检查。Pass B 核验 18 个 IOStorageFamily 地址。四门禁通过后，在临时目录和局域网发布目录分别通过 HTTP 回读完整 256 MiB，逐字节比对两套系统的 10 个载荷。见上文 `boot-76` 的实测结果。
+
+**Wi-Fi 复测版**　iPadOS 内核 `d4eaac4f86c0`、单系统 ESP `56c0e0cbfdae`、双启动 ESP `e42d7e0a3788`，macOS 菜单及其 5 个载荷逐字节保持原样。16 组 C++ ASan/UBSan 与 83 项 Python 测试、Pass B 的 18 个存储地址、四道打包门禁均通过。回环和局域网两次 HTTP 下载均核对了 256 MiB 整包、10 个载荷及菜单，最长参数 991 字节。设备端只改了 Wi-Fi 信号通知，未更改录屏和录音实现。实机待测。
 
 ---
 
@@ -135,13 +145,13 @@
 
 ### 已闭环里程碑（`boot-15` ~ `boot-73` ✅）
 - **触控、关机、键盘、时区、音频、实体音量键（`boot-15..23` ✅）**：纯整数 `V0PLL=275.000 MHz` + Himax 400 kHz 触控、0-Panic RK806 滑动关机、竖/横屏软键盘对齐、`Asia/Shanghai` 默认时区、`fairplayd.A2` 禁用、ES8323 扬声器/耳机热插拔音频、SARADC 实体音量键。
-- **`AP6275P` Wi-Fi、自动旋屏、合盖与背光（`boot-43..72` ✅）**：`BCM43752A2` PCIe 固件 104 ms 启动与高速收发、`ioctl 386` 满格信号显示、`LIS2DW12` 自动旋屏、霍尔合盖熄屏/唤醒、PWM14 防零亮度锁死与充电亮灭灯。
+- **`AP6275P` Wi-Fi、自动旋屏、合盖与背光（`boot-43..72` ✅）**：`BCM43752A2` PCIe 固件 104 ms 启动与高速收发、`ioctl 386` 查询成功（格数见卡点 14）、`LIS2DW12` 自动旋屏、霍尔合盖熄屏/唤醒、PWM14 防零亮度锁死与充电亮灭灯。
 - **`boot-73`** 验证了手机配对和硬件编码。手机完成认证、SSP 和加密建链。RKVENC0 返回 43 帧 1200×1920 H.264。蓝牙音频、录屏文件落盘和「照片」入库仍待验证。
 
 ---
 
 ### 当前剩余待办（按优先级）
-1. 在第 2 项完成 Safari 测试后，按[录屏验证步骤](SCREEN_RECORDING.md#trace-the-import-on-the-next-hardware-boot)对照截图和录屏，结合 `replayd`、`mediaplaybackd`、`assetsd` 和 `photolibraryd` 的事件查找文件交接证据。
-2. 复测 **Safari 麦克风**时，先比较第 2 项与第 9 项的 **VENC only**，再按需补测 **Both off** 和 **BT only**。每两次连续启动回传一次 `/logs`，按各自日志的 `profile` 核对条件。
+1. `boot-76` 实机反馈录音仍不正常，第 4521、6942 行的 PDM1 HAL 累计值均为零，单凭这些计数无法判断 Safari 在哪一步停止。用 Wi-Fi 复测版第 9 项 **iPadOS (Mic A/B) → VENC only** 对照，勿选第 6 项。先检查上次录屏能否找到并播放，再断开耳机，在同一网站录音回听，与此前的 [WebRTC 音量计](https://webrtc.github.io/samples/src/content/getusermedia/volume/) 分开测试。关掉最后一个麦克风页面后等 15 秒，留出 HAL 上报时间。要判断蓝牙的影响，还需在同一版内核上按相同顺序对照第 2 项。
+2. 对无隐私内容的页面截图，确认静态图片能否入库。关闭录屏麦克风，录 10 秒滚动画面。停录后保持亮屏 **3 分钟**，再检查「最近项目」和「屏幕录制」并尝试播放。记下 Wi-Fi 图标变化和各项结果，这次只需回传 `/log`。详见[录屏验证步骤](SCREEN_RECORDING.md#trace-the-import-on-the-next-hardware-boot)。
 3. 排查**首次蓝牙发现慢**时，对照 Inquiry 的受理、取消和完成计数，再决定是否调整调度。另用音频配件验证输出设备选择与实际播放，评估 `BTAudioHALPlugin`。
 4. **其余外设与 eMMC 迁移（P2）**：指纹模组（`SPI3`）；在完成 `/dev/mmcblk0` 全盘冷备份后规划 eMMC 迁移。
