@@ -1,7 +1,9 @@
 # Fydetab Duo iPadOS 17.7.11 — 踩坑复盘红线与待克问题工程方案
 
 > 更新日期：2026-12-30
-> 当前真机状态（`boot-73` 验证通过）：UEFI → UniXNU → iPadOS 17.7.11 稳定启动，60 Hz VOP2 直扫 + Mali-G610 Metal 硬件加速（含 `0005`–`0010` 渲染优化）、Himax `HX83121A` 10 指触控（400 kHz / prio 92）、`LIS2DW12` 自动旋屏、霍尔磁吸合盖熄屏/唤醒、竖/横屏软键盘对齐、PWM14 背光与充电亮灭灯、北京时间默认时区、`Settings → Name` 正常修改、滑动关机零 panic 断电（RK806 `DEV_OFF`）、`ES8323` 扬声器/3.5 mm 耳机热插拔音频、RK3588 SARADC 实体音量键、Pogo 键盘/触控板/Home 键、SBS 电池、HYM8563 RTC、`rk3588-dvfs=6`、**`AP6275P` Wi-Fi 满格信号与双向联网**（`boot-47`/`boot-72`）、**`AP6275P` 蓝牙手机配对加密建链**（`boot-73`：`links=1 auth=1 ssp=1 encrypted=1`）、**`RKVENC0` 系统录屏硬件 H.264 编码与无报错保存**（`boot-73`：43 帧 `1200×1920` @ 4.4 ms/帧）均已在真机打通；内置 `PDM1` 麦克风在 Entry 1（`boot-56`/`boot-64`）已实机验收，当前遗留三项收尾：Entry 2 下 Safari 麦克风路由回归、录屏文件在「照片」App 中的入库可见性、以及高密度 BLE 环境下蓝牙首次发现速度优化。
+> 截至 `boot-73`，真机已验证 UEFI → UniXNU → iPadOS 17.7.11 稳定启动，60 Hz VOP2 直扫 + Mali-G610 Metal 硬件加速（含 `0005`–`0010` 渲染优化）、Himax `HX83121A` 10 指触控（400 kHz / prio 92）、`LIS2DW12` 自动旋屏、霍尔磁吸合盖熄屏/唤醒、竖/横屏软键盘对齐、PWM14 背光与充电亮灭灯、北京时间默认时区、`Settings → Name` 正常修改、滑动关机零 panic 断电（RK806 `DEV_OFF`）、`ES8323` 扬声器/3.5 mm 耳机热插拔音频、RK3588 SARADC 实体音量键、Pogo 键盘/触控板/Home 键、SBS 电池、HYM8563 RTC、`rk3588-dvfs=6`、**`AP6275P` Wi-Fi 满格信号与双向联网**（`boot-47`/`boot-72`）。
+>
+> `boot-73` 验证了手机蓝牙配对、加密建链和 43 帧 H.264 硬件编码。文件落盘、「照片」入库与蓝牙音频仍待验证。内置 PDM1 已在 `boot-56` 和 `boot-64` 采到输入，第 2 项 Safari 录音异常和首次蓝牙发现慢仍需对照。
 
 ---
 
@@ -95,26 +97,37 @@
   - 在 [`board.toml`](../UniXNU-fydetabduo/board.toml) 利用被禁用 Crescendo 方法后的空闲区写入 4 条 16B `text_fixups` + 分支跳板放行 `768→800` 与 `1024→1280` 原生尺寸（单测 [`test-keyboard-layout.py`](../UniXNU-fydetabduo/tests/test-keyboard-layout.py)）；
   - 追加 2 条 `dyld_shared_cache_arm64.05` `CoreMotion` `text_fixups` 清除 AOP SPU 位并置 `fFormFactor=0`，走原生 10 Hz 纯加速度计 `CLOrientationDetector`（配 [`FydetabAccelMath.h`](../UniXNU-fydetabduo/package/FydetabPower/FydetabAccelMath.h) 与霍尔合盖 `GPIO0_D3`），`boot-47` 实机全验收。
 
-### 卡点 16：`PDM1` 内置数字麦克风上电瞬态爆音、输入门控与 Entry 2 路由回归（`boot-52..73`）
-- **故障表现**：① 早期 `StartIO` 随系统提示音误启动 PDM1，且 CIC 滤波器上电前 0.36 s 出现 `rms_s16=2767` 瞬态；② `boot-56`/`boot-64`（Entry 1）WebRTC 与 Safari `Web dictaphone` 正常录音后，在开启蓝牙与编码器的 Entry 2（`boot-65/69/72/73`）下 Safari 波形变直线、`reads_seen=0`、停止后提示录音错误。
-- **根因与已落地处理**：
-  - [`FydetabPdm.h`](../UniXNU-fydetabduo/package/FydetabAudio/FydetabPdm.h) + [`Evb10Input.h`](../UniXNU-fydetabduo/hal/Evb10Input.h) 改为按真实 CoreAudio `ReadInput` 时间戳门控（100 ms 无读自动停采并清环），默认 ×16 弱信号软限幅增益 + 200 ms 静音 + 20 ms 线性渐入（`boot-56` 122.9 s 采满 `5,897,342` 帧、人声 +14.6 dB、99.98% 命中；`boot-64` 508,397 帧验证通过）；
-  - `boot-73` 零 boot-arg 探针已排除 PDM1 硬件、`Evb10Audio` 初始化、`WebKit` 3 次 `msgid=2880`（实为 `IOProviderClass,IOPlatformExpertDevice`）以及 `mediaserverd`/`audiomxd`/`tccd`/`mediaplaybackd`/`replayd` 任何 `kobj deny` 或崩溃；问题已被锁定在 Entry 2 打开 `fydetab-bt=2` / `fydetab-venc=1` 后的 `WebKit.GPU` ↔ `MediaExperience` `PlayAndRecord` 会话层，下一步用 Entry 1 vs Entry 2 双启对照即可一锤定音。
+### 卡点 16　PDM1 上电瞬态、输入门控与第 2 项 Safari 录音异常（`boot-52..73`）
 
-### 卡点 17：`AP6275P` 蓝牙（`UART9` + `BCM4362A2`）四连卡点与首次手机配对闭环（`boot-59..73` ✅）
+- 早期系统提示音触发 `StartIO` 时也会启动 PDM1，CIC 滤波器上电后的前 0.36 秒内出现过 `rms_s16=2767` 的瞬态。[`FydetabPdm.h`](../UniXNU-fydetabduo/package/FydetabAudio/FydetabPdm.h) 和 [`Evb10Input.h`](../UniXNU-fydetabduo/hal/Evb10Input.h) 改为按 CoreAudio `ReadInput` 时间戳启动采集，100 ms 无读则停采并清环。默认弱信号增益为 16×，带软限幅、200 ms 静音和 20 ms 线性渐入。
+- `boot-56` 采集 5,897,342 帧，人声比安静时高 14.6 dB，HAL 命中率 99.98%。`boot-64` 第 1 项采集 508,397 帧。第 2 项曾出现 Safari 波形平直、停止后报错。`boot-73` 第 6988 行的 `reads_seen=0` 属于此前的硬件停机报告。第 7453 行 Safari 才建立 GPU 连接，到第 8345 行发起关机前没有新的音频请求或 HAL 报告。WebKit 的 `msgid=2880` 匹配目标是 `IOPlatformExpertDevice`。这些证据不足以确定录音失败的环节。
+- 下一轮对照待真机验证。打包时设置 `FYDETAB_DIAG=mic`，使第 9 项显示 **iPadOS (Mic A/B)**。第 2 项（BT 2、VENC 1）启动后，断开耳机，先测 Safari 录音和回听，再测录屏或配对。下一次启动选第 9 项，等半秒，从 **Cancel** 向下选 **VENC only**（0、1），保持其余条件不变。若两次均失败，再分两次比较 **Both off**（0、0）和 **BT only**（2、0）。第 9 项与第 2 项保留相同的跟踪、增益和 EFI 内存限制，第 1 项还改变跟踪及内存设置。详见[同一 ESP 上的对照步骤](PDM_MICROPHONE.md#matched-controls-on-one-esp)。
+- 诊断模式下，HAL 确认共享统计页后，空闲时约每 15 秒重报一次累计值，不保存音频样本。零值重复只说明该页计数未增长。缺失报告不能当作零，GPU 连接也不能代替录音请求。
+
+### 卡点 17　AP6275P 手机配对与首次发现延迟（`UART9` + `BCM4362A2`，`boot-59..73`）
 - **卡点 A（`GPIO0_D4` 上拉误判与复位时序，`boot-59/60/62`）**：冷上电时 `BT_EN`（`GPIO0_D4`）为外部上拉输入，读 `EXT_PORT` 会误报已占用，关口恢复输入方向又会重新上电。处理：以 UART9 冷态为准，高电平进场强制拉低 2 秒复位、RTSn 拉低 100 ms、恢复自动流控后等 1 秒，关口时保持 `GPIO0_D4` 驱动低电平；共享 `HYM8563 CLKOUT` 32.768 kHz 仅在关闭时启用（[`Hym8563Clkout.h`](../UniXNU-fydetabduo/package/FydetabPower/Hym8563Clkout.h)）。
 - **卡点 B（`kern.hv_vmm_present=1` 锁死 `bluetoothd`，`boot-65 → boot-69`）**：ADT `/defaults/vmm-present=1` 虽是 AMFI/Sandbox/`watchdogd` 必需，但 21H461 `/usr/sbin/bluetoothd` 4 处调 `isVirtualMachine()` 读到 `1` 后直接落入 `CBStackControllerVMStack` 并把 `powerState` 锁死在 `3`，完全不拉 `BlueTool` 和 `UART.SK`。处理：新增 [`fydetab-bt-vmm-hide.patch`](../UniXNU-fydetabduo/patches/xnu/fydetab-bt-vmm-hide.patch) 在 `fydetab-bt=2` 时仅对 `bluetoothd` 返回 `0`（+0 B `boot-args`），并在 [`UartSkywalk.c`](../UniXNU-fydetabduo/package/FydetabBluetooth/UartSkywalk.c) 补 `fydetab_sk_resetting()` 消除断开重刷 PatchRAM 期间的抢跑竞态。
-- **卡点 C（`UART9 FCR=7` + Auto-RTS 导致 300× 限流，`boot-72 → boot-73`）**：[`Uart9Probe.h`](../UniXNU-fydetabduo/package/FydetabBluetooth/Uart9Probe.h) 原写 `FCR=7`（`RT=00` = **1 字节 RX FIFO 触发阈值**），配合 `MCR=0x22` Auto-RTS 每收 1 字节就拉高 `RTSn` 流控，叠加 `IOSleep(1)` 把 1.5 Mbaud 限速 300× 到 `~500 B/s`（PatchRAM 耗 `4,039 ms`，单个 255 B EIR 需 ~500 ms，近处手机被芯片队列丢弃）。处理：改为 Linux `8250_dw` 标准的 `FCR=0x87`（32 字节触发）+ 收发短旋 `16×25 µs` + [`H4Pump.h`](../UniXNU-fydetabduo/package/FydetabBluetooth/H4Pump.h) 有界突发排空 `H4Pump::drain()`（单轮最多 4096 B / 4 ms，`4×25 µs` 续包，满环背压零空转）。
-- **真机验收（`boot-73`）**：PatchRAM 下载由 `4,039 ms` 降至 **`1,391 ms`**，累计接收 **`508,948 B`**（`rx_dropped=0`, `lostSync=0`, `maxRx=305`），**首次真机完成 OP12 手机蓝牙发现、配对、认证、SSP 与加密建链（`links=1 auth=1 ssp=1 encrypted=1 failures=0`）**。注：办公环境高密度 BLE 广播（前 2 分钟 `10,958` 包）叠加 Broadcom 私有 VSC `0xfce9`/`0xfce2` 返回 `0x1` 导致首轮 Classic Inquiry 偏慢，触发第 2 轮 Inquiry 后迅速扫出并配对，后续继续优化扫描调度与蓝牙音频（`BTAudioHALPlugin`）。
+- **UART9 接收受限**时，[`Uart9Probe.h`](../UniXNU-fydetabduo/package/FydetabBluetooth/Uart9Probe.h) 原来用 `FCR=7`，接收 FIFO 每 1 字节触发一次。配合 Auto-RTS 和 `IOSleep(1)` 轮询，`boot-72` 观测到的接收速度约 500 B/s。改为 `FCR=0x87`（32 字节触发），配合收发短轮询 `16×25 µs` 和 [`H4Pump::drain()`](../UniXNU-fydetabduo/package/FydetabBluetooth/H4Pump.h) 有界排空，单轮最多 4096 B / 4 ms。
+- **手机配对已验证**。`boot-73` 的 PatchRAM 下载由 4039 ms 缩短至 1391 ms，累计接收 508,948 B，`rx_dropped=0`、`lostSync=0`、`maxRx=305`。第 8403–8405 行记录 `links=1 auth=1 ssp=1 encrypted=1`。链路失败数为零，控制器命令仍有失败记录。蓝牙音频需要单独回放验证。
+- **首次发现慢仍待定位**。第 2990–4848 行之间 BLE 广播计数增加 10,958，Classic Inquiry 计数保持 1，尚无结果。第 4994 行记录第二次 Inquiry 和首个 EIR。第 8404 行累计 14 次 Inquiry 命令、6 次 Inquiry Complete 事件和 24 个 EIR。旧日志缺少命令受理与取消计数，不能据此把延迟归因于 BLE 广播或 `0xfce9`、`0xfce2` 返回的 `0x1`。本轮只增加[诊断计数](BLUETOOTH_BRINGUP.md#discovery-and-audio-checks)，调度保持不变，待真机复测。
 
-### 卡点 18：iPadOS 17.7.11 系统录屏四连踩坑与 `RKVENC0` 硬件编码闭环（`boot-49..73` ✅）
+### 卡点 18　系统录屏已完成硬件编码，落盘和入库待确认（`boot-49..73`）
 - **卡点 A（`NativeLegacyDisplay` slot 345 误当取消触发 Panic，`boot-49`）**：21H461 slot 345 是无副作用的 `TimingEnable` 查询，slot 346 才是队列清理；修复后恢复正常且不再二次 panic（[`test-swap-recovery.py`](../UniXNU-fydetabduo/tests/test-swap-recovery.py)）。
 - **卡点 B（`QuartzCore` 缺 `AppleM2ScalerCSCDriver` 致 `backboardd` SIGABRT，`boot-65`）及横屏旋转跳过 GPU 克隆（`boot-69`）**：无硬件 IOSA 时 `create_new_iosa_manager()` 直接 `abort()`；不能全局改 `ChipID=0xfe00`（会破坏 BGRA 扫描与 ASTC）。处理：在 [`board.toml`](../UniXNU-fydetabduo/board.toml) 追加 4 条 `dyld_shared_cache_arm64.03` 4 字节 `text_fixups` 启用内置 `rgb_to_420f` Metal GPU 克隆并在旋转态保持启用，并在 [`NativeLegacyDisplay.cpp`](../UniXNU-fydetabduo/package/FydetabDisplay/NativeLegacyDisplay.cpp) 覆写 slot 206/207（`get/set_color_remap_mode`），`boot-69/72/73` 录屏全程 `backboardd` 零崩溃。
 - **卡点 C（`AppleAVE2Driver` 拒绝 `mediaplaybackd` 致“资源写入器无法存储”，`boot-72 → boot-73`）**：21H461 `AVAssetWriter`/`VTCompressionSession` 运行在 `/usr/libexec/mediaplaybackd`（`LC_UUID 4C276E36-...`），原白名单漏放该进程。处理：[`FydetabAve2.cpp`](../UniXNU-fydetabduo/package/FydetabVenc/FydetabAve2.cpp) 白名单与 `NativeSandboxGrantProcess` 补齐 `mediaplaybackd` 与 `avconferenced`（单测 [`test-ave2-service.cpp`](../UniXNU-fydetabduo/package/FydetabVenc/tests/test-ave2-service.cpp) & [`test-screen-recording-fixups.py`](../UniXNU-fydetabduo/tests/test-screen-recording-fixups.py)）。
-- **真机验收（`boot-73`）**：`mediaplaybackd pid=335` 正常打开 `AppleAVE2Driver`（`open session=2 codec=AVC`），**RKVENC0 硬件编码 43 帧 `1200×1920` H.264（4.4 ms/帧，`idr=1 70452 B`，`stopped frames=43`）且无报错保存完成**。剩余收尾：排查录屏文件未出现在「照片」App 的入库链路（`replayd` → `assetsd`/`photolibraryd`）。
+- `boot-73` 第 6687–6701 行记录 `mediaplaybackd`（PID 335）打开第二个 AVC 会话，前三帧分别耗时 4468、4462、4433 µs，平均约 4.45 ms。第 6941 行 `stopped frames=43` 确认编码器共返回 43 帧 1200×1920 H.264。用户没有看到保存报错，也没在「照片」中找到成片。日志未记录文件是否落盘、是否入库。
+- 下次实测选第 2 项，先完成麦克风测试并关闭 Safari 录音标签页，再对无隐私内容的页面截图，检查静态图片能否入库。关闭录屏麦克风，录 10 秒滚动画面，停止后等 15 秒，检查「最近项目」和「屏幕录制」并尝试播放。
+- [入库诊断](../UniXNU-fydetabduo/patches/xnu/fydetab-photo-import.patch)按进程角色、操作、文件类别和成败分别限量统计，记录 PID、操作和数字结果，不输出路径、文件名或媒体内容。`kind=movie` 帮助跟踪视频文件交接，`kind=db` 表示图库数据库相关文件操作。打开数据库不能证明事务已提交。未匹配到的文件名、已打开的描述符和超过配额的事件都可能没有记录。
 
 ### 卡点 19：双启动（iPadOS 17.7.11 + macOS 27.3）ESP 合并与 15 项菜单防退化红线
-- **约束**：统一通过 [`pack-fydetabduo-esp.sh`](../UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh) + [`merge-dualboot-esp.py`](../UniXNU-fydetabduo/scripts/merge-dualboot-esp.py) + [`fydeos-lan-flash-sd.sh`](../UniXNU-fydetabduo/scripts/fydeos-lan-flash-sd.sh) 只刷 microSD Part 2 ESP，强制校验 `type == SD`、绝不触碰 `/dev/mmcblk0`、自动保留 iPadOS Part 3 / `FYDELOG2` Part 4 / macOS 27.3 Part 5 与 15 项菜单顺序（`max_args = 989/999 B`），严禁用户误选第 6 项 `macOS 27.3 (Reset Data)`。
+- 通过 [`pack-fydetabduo-esp.sh`](../UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh) 打包，由 [`merge-dualboot-esp.py`](../UniXNU-fydetabduo/scripts/merge-dualboot-esp.py) 合并。现有双启动卡通过 [`fydeos-lan-flash-sd.sh`](../UniXNU-fydetabduo/scripts/fydeos-lan-flash-sd.sh) 的 `esp` 模式更新。刷写器先核对 `/sys/block/mmcblk1/device/type == SD`，只写 microSD 第 2 分区，保留第 3 分区 iPadOS、第 4 分区 `FYDELOG2` 和第 5 分区 macOS。绝不触碰 `/dev/mmcblk0`，避开第 6 项 **Reset Data**。
+- 双启动菜单保留 15 项。UniXNU 在基础参数和选中的 `confirm_args` 之间插入一个空格。每种组合都须小于 1000 字节。2026-12-30 的诊断包中，`board.toml` 默认参数为 878 字节，计入第 7 项 macOS 的确认选项后最长 991 字节。第 9 项麦克风菜单的三个组合各为 989 字节。
+
+### 2026-12-30 主机验收记录（实机待测）
+
+用 `FYDETAB_DIAG=mic` 打包，iPadOS 内核为 `351f4dd6fb8f`，单系统 ESP 为 `b3ee588cde41`。合并时保留 macOS 内核 `4f74425a3b86`、其余 4 个载荷及原菜单。双启动镜像 SHA-256 前缀为 `51a293fcc1af`。后续任一系统重新发布都会改变整包哈希。
+
+16 个 C++ 测试程序通过 ASan/UBSan，77 项 Python 测试通过，包含真实 21H461 共享缓存字节检查。Pass B 核验 18 个 IOStorageFamily 地址。四门禁通过后，在临时目录和局域网发布目录分别通过 HTTP 回读完整 256 MiB，逐字节比对两套系统的 10 个载荷。录屏入库、Safari 录音和首轮蓝牙查询均需新实机日志。
 
 ---
 
@@ -123,12 +136,12 @@
 ### 已闭环里程碑（`boot-15` ~ `boot-73` ✅）
 - **触控、关机、键盘、时区、音频、实体音量键（`boot-15..23` ✅）**：纯整数 `V0PLL=275.000 MHz` + Himax 400 kHz 触控、0-Panic RK806 滑动关机、竖/横屏软键盘对齐、`Asia/Shanghai` 默认时区、`fairplayd.A2` 禁用、ES8323 扬声器/耳机热插拔音频、SARADC 实体音量键。
 - **`AP6275P` Wi-Fi、自动旋屏、合盖与背光（`boot-43..72` ✅）**：`BCM43752A2` PCIe 固件 104 ms 启动与高速收发、`ioctl 386` 满格信号显示、`LIS2DW12` 自动旋屏、霍尔合盖熄屏/唤醒、PWM14 防零亮度锁死与充电亮灭灯。
-- **`AP6275P` 蓝牙配对与 `RKVENC0` 系统录屏硬件编码（`boot-73` ✅）**：`UART9 FCR=0x87` + `H4Pump::drain()` + `fydetab-bt-vmm-hide.patch` 真机打通手机蓝牙配对加密（`links=1 auth=1 ssp=1 encrypted=1`）；`QuartzCore` 4 条 GPU 克隆补丁 + `AppleAVE2Driver` `mediaplaybackd` 白名单真机打通 43 帧 `1200×1920` H.264 硬件编码（4.4 ms/帧）与无报错保存。
+- **`boot-73`** 验证了手机配对和硬件编码。手机完成认证、SSP 和加密建链。RKVENC0 返回 43 帧 1200×1920 H.264。蓝牙音频、录屏文件落盘和「照片」入库仍待验证。
 
 ---
 
 ### 当前剩余待办（按优先级）
-1. **Safari 麦克风 Entry 2 路由回归（P0）**：Entry 1（`boot-56`/`boot-64`）PDM1 录音正常，Entry 2（`boot-65/69/72/73`）Safari 未调 `audiomxd` `StartIO`；已排除硬件与 `kobj deny`，下一步用 Entry 1 vs Entry 2 双启日志对照隔离 `fydetab-bt=2`（`/usr/sbin` union / `BTAudioHALPlugin` stub）与 `fydetab-venc=1`。
-2. **录屏在「照片」App 入库可见性（P1）**：`boot-73` 硬件编码与无报错保存已通，下一步排查 `replayd` 输出文件交接给 `assetsd`/`photolibraryd` 的落盘与索引链路。
-3. **蓝牙发现速度与蓝牙音频路由（P1）**：分析高密度 BLE 广播及 Broadcom VSC `0xfce9`/`0xfce2` 拒绝时 Classic Inquiry 延迟，并按需放开 `BTAudioHALPlugin` 验证蓝牙耳机音频输出。
+1. 在第 2 项完成 Safari 测试后，按[录屏验证步骤](SCREEN_RECORDING.md#trace-the-import-on-the-next-hardware-boot)对照截图和录屏，结合 `replayd`、`mediaplaybackd`、`assetsd` 和 `photolibraryd` 的事件查找文件交接证据。
+2. 复测 **Safari 麦克风**时，先比较第 2 项与第 9 项的 **VENC only**，再按需补测 **Both off** 和 **BT only**。每两次连续启动回传一次 `/logs`，按各自日志的 `profile` 核对条件。
+3. 排查**首次蓝牙发现慢**时，对照 Inquiry 的受理、取消和完成计数，再决定是否调整调度。另用音频配件验证输出设备选择与实际播放，评估 `BTAudioHALPlugin`。
 4. **其余外设与 eMMC 迁移（P2）**：指纹模组（`SPI3`）；在完成 `/dev/mmcblk0` 全盘冷备份后规划 eMMC 迁移。

@@ -28,9 +28,9 @@
 | **实体音量键、电源、RTC 与 DVFS** | `FydetabPower`（`SARADC` ch1、`I2C5`/`I2C6`、`SPI2` RK806）+ `FydetabHid` + `Rk3588DvfsBoard` | ✅ 已验证（`boot-18..23`） | RK3588 SARADC v2 ch1 实体音量加/减（`16..18 mV` / `415 mV` → HID Consumer `0xE9`/`0xEA` → CoreAudio 实时调音），SBS 电池（`0x0b`）、SC8886 充电状态（`0x6b`）、HYM8563 RTC（`0x51`）、无锁 RK806 `DEV_OFF` 断电、`rk3588-dvfs=6`（A55 + 双 A76 + GPU） |
 | **Wi-Fi** | `FydetabWifi` · AP6275P PCIe Gen1 x1（`WifiLqm.h` ioctl 386/57/18） | ✅ 已验证（`boot-47`、`boot-72`） | 固件 104 ms 启动，双向收发稳定；实现 5536B `APPLE80211_IOC_LQM_SUMMARY` 后状态栏信号格恢复满格 |
 | **自动旋转、合盖与背光** | `LIS2DW12` · 霍尔 `GPIO0_D3` · `PWM14` | ✅ 已验证（`boot-47`、`boot-62`） | 原生 10 Hz 纯加速度计旋屏、横竖屏软键盘完整显示、合盖熄屏/唤醒、防 `512→0` 熄屏锁死与充电亮灭灯 |
-| **内置数字麦克风** | [PDM1 与 CoreAudio](docs/PDM_MICROPHONE.md) | ⚠️ Entry 1 已验证（`boot-56`、`boot-64`） | 16× 增益 + 200 ms/20 ms 启停渐入实机通过（589 万帧、人声 +14.6 dB）；Entry 2（`bt=2 venc=1`）Safari 路由回归排查中（`boot-73` 已排除硬件与 `kobj deny`） |
-| **系统录屏** | [RKVENC0 + AppleAVE2Driver + QuartzCore GPU 克隆](docs/SCREEN_RECORDING.md) | ⚠️ 硬件编码与无报错保存已验证（`boot-73`） | 4 条 QuartzCore `rgb_to_420f` GPU 克隆补丁 + `mediaplaybackd` AVE2 白名单实现 43 帧 `1200×1920` H.264 硬件编码（4.4 ms/帧，零崩溃）；「照片」App 入库可见性待查 |
-| **蓝牙** | [AP6275P UART9 + BCM4362A2 + UART.SK](docs/BLUETOOTH_BRINGUP.md) | ✅ 手机配对已验证（`boot-73`） | `fydetab-bt-vmm-hide.patch` + `FCR=0x87` 32B 触发 + `H4Pump::drain()` 突发排空：PatchRAM 1.39 s，508 KB 零丢包零失步，实机完成手机配对、认证、SSP 与加密建链（`links=1 auth=1 ssp=1 encrypted=1`）；高密度 BLE 扫描速度与蓝牙音频待优化 |
+| **内置数字麦克风** | [PDM1 与 CoreAudio](docs/PDM_MICROPHONE.md) | ⚠️ 已验证采集（`boot-56`、`boot-64`） | `boot-56` 在 16× 增益下测得人声比安静时高 14.6 dB。第 2 项的 Safari 录音异常仍待排查。`boot-73` 最后一次零读取报告早于 Safari 建立 GPU 连接。 |
+| **系统录屏** | [RKVENC0 + AppleAVE2Driver + QuartzCore GPU 克隆](docs/SCREEN_RECORDING.md) | ⚠️ 已验证硬件编码（`boot-73`） | 编码器返回 43 帧 1200×1920 H.264，前三帧平均耗时 4.45 ms。文件落盘、「照片」入库和回放均待验证。 |
+| **蓝牙** | [AP6275P UART9 + BCM4362A2 + UART.SK](docs/BLUETOOTH_BRINGUP.md) | ✅ 已验证手机配对（`boot-73`） | PatchRAM 耗时 1.39 s，认证、SSP 和加密建链成功。14 次 Inquiry 命令和 6 次 Inquiry Complete 事件不足以解释首次发现慢的原因。蓝牙音频尚未验证。 |
 
 ---
 
@@ -183,7 +183,9 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
    ```bash
    UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh --publish
    ```
-   脚本会强制检查 FAT32 五大非空载荷（Gate 1）、`NGPUADD2` 中 GPU、音频、蓝牙条目及对应的 Owner 哈希（Gate 1b）、`payload.json` 四项 SHA-256（Gate 2）、ADT 板型、Home 键和蓝牙传输参数（Gate 3）以及全部启动菜单项 `args < 1000` 字节（Gate 4）。
+   脚本会强制检查 FAT32 五大非空载荷（Gate 1）、`NGPUADD2` 中 GPU、音频、蓝牙条目及对应的 Owner 哈希（Gate 1b）、`payload.json` 四项 SHA-256（Gate 2）、ADT 板型、Home 键和蓝牙传输参数（Gate 3），并检查计入确认选项后的启动参数总长严格小于 1000 字节（Gate 4）。
+
+   如需做[麦克风对照](docs/PDM_MICROPHONE.md#matched-controls-on-one-esp)，在上述打包命令前加 `FYDETAB_DIAG=mic`。双启动菜单第 9 项会从默认的 **PDM Raw 1x** 换成 **iPadOS (Mic A/B)**。新诊断方案待真机验证。
 
 ---
 
@@ -209,12 +211,12 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
 curl -fsS http://<HOST_IP>:18765/esp | sudo bash
 ```
 
-1. 重启按 **2** 进入 **iPadOS (GUI + Log)**。第 1 项关闭蓝牙和实验编码器。避开初始化数据的菜单项。
-2. 在「设置 → 蓝牙」测试自己的键盘或鼠标能否被发现、配对、输入和重连。详见[蓝牙测试](docs/BLUETOOTH_BRINGUP.md#on-device-pairing-test)。
-3. 断开耳机，用 Safari 打开 [MDN 录音页](https://mdn.github.io/dom-examples/media/web-dictaphone/)，点 **Record** 说 5 秒测试词，再点 **Stop**，确认名称后播放。关闭标签页，等麦克风指示熄灭。详见[麦克风回听](docs/PDM_MICROPHONE.md#record-and-play-back-in-safari)。
-4. 关麦[录屏](docs/SCREEN_RECORDING.md#hardware-test) 10 秒，滑动桌面，停止后检查「照片」是否保存了能播放的动态画面。遇到重启就结束本次测试。
+1. 选 **2 · iPadOS (GUI + Log)**，避开 **6 · Reset Data**。断开耳机，先测内置麦克风。用 Safari 打开 [MDN 录音页](https://mdn.github.io/dom-examples/media/web-dictaphone/)，[录制并回听一段不含隐私的简短测试词](docs/PDM_MICROPHONE.md#record-and-play-back-in-safari)。关闭标签页，确认麦克风指示熄灭，再等 15 秒。
+2. 在无隐私内容的页面截一张图，检查「照片」里能否看到。关闭录屏麦克风，[录制 10 秒滚动画面](docs/SCREEN_RECORDING.md#trace-the-import-on-the-next-hardware-boot)。停止后等 15 秒，查看「最近项目」和「屏幕录制」并尝试播放。若系统重启，结束本次测试。
+3. 在「设置」里测试[蓝牙发现和配对](docs/BLUETOOTH_BRINGUP.md#on-device-pairing-test)，记录首次看到设备所用的时间。蓝牙音频单独测试。
+4. 做麦克风对照时，用同一诊断版 ESP 再启动一次，选 **9 · iPadOS (Mic A/B)**。等半秒，从 **Cancel** 向下选 **VENC only**，确认后重复 Safari 测试。与第 2 项相比只关掉了蓝牙。若两次都失败，再分两次启动对比 **Both off** 和 **BT only**。第 1 项还会改变跟踪和 EFI 内存设置。
 
-回到 FydeOS 后执行下列命令。若中途启动过一次 macOS，将 `/log` 改为 `/logs` 回传最近两次启动。回执中的 `BT=resident capture-trace=on VENC=on` 只确认本次的启动参数。反馈实际配对、回听和播放结果即可，请勿发送配对码或音视频。
+回到 FydeOS 后，单次启动用 `/log`，连续两次测试后用 `/logs` 回传。后者只取最近两次启动，中途启动 macOS 也会占一次。第 2 项的回执 `BT=resident capture-trace=on VENC=on` 只确认启动参数。新增诊断记录计数和选定的进程、文件操作事件，不记录音视频、路径或设备地址。原始日志仅在可信局域网内传输，反馈现象时请勿附配对码或个人音视频。
 
 ```bash
 curl -fsS http://<HOST_IP>:18765/log | sudo bash

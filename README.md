@@ -28,9 +28,9 @@ Porting **iPadOS 17.7.11 (21H461, `arm64`, XNU 10063.141.1)** onto the **Fyde In
 | **Hardware Volume Keys, Power, RTC & DVFS** | `FydetabPower` (`SARADC` ch1, `I2C5`/`I2C6`, `SPI2` RK806) + `FydetabHid` + `Rk3588DvfsBoard` | ✅ Verified (`boot-18..23`) | Hardware Vol+/Vol- via RK3588 SARADC v2 ch1 (`16..18 mV` / `415 mV` -> HID Consumer `0xE9`/`0xEA` -> live CoreAudio volume), SBS battery (`0x0b`), SC8886 charger status (`0x6b`), HYM8563 RTC (`0x51`), lock-free RK806 `DEV_OFF` shutdown, and `rk3588-dvfs=6` (A55 + dual-A76 + GPU) |
 | **Wi-Fi** | `FydetabWifi` · AP6275P PCIe Gen1 x1 (`WifiLqm.h` ioctl 386/57/18) | ✅ Verified (`boot-47`, `boot-72`) | Firmware boots in 104 ms, bidirectional TCP/IP verified, full 3-bar status-bar RSSI/LQM icon via 5536B `APPLE80211_IOC_LQM_SUMMARY` |
 | **Rotation, Lid & Backlight** | `LIS2DW12` · Hall `GPIO0_D3` · `PWM14` | ✅ Verified (`boot-47`, `boot-62`) | Native 10 Hz accel-only auto-rotation, full portrait & landscape on-screen keyboards, lid blanking/wake, non-latching zero-brightness guard & charging LED on/off indicator |
-| **Built-in Microphones** | [PDM1 and CoreAudio](docs/PDM_MICROPHONE.md) | ⚠️ Entry 1 verified (`boot-56`, `boot-64`) | 16× gain + 200 ms/20 ms startup ramp verified (`5.89M` frames, `+14.6 dB` speech); Entry 2 (`bt=2 venc=1`) Safari routing regression under investigation (`boot-73` ruled out hardware/`kobj deny`) |
-| **Screen Recording** | [RKVENC0 + AppleAVE2Driver + QuartzCore GPU clone](docs/SCREEN_RECORDING.md) | ⚠️ Hardware encode & save verified (`boot-73`) | 4 QuartzCore `rgb_to_420f` GPU-clone fixups + `mediaplaybackd` AVE2 allowlist encode 43 frames `1200×1920` H.264 @ 4.4 ms/frame with zero errors/crashes; Photos app library visibility (`assetsd`) pending |
-| **Bluetooth** | [AP6275P UART9 + BCM4362A2 + UART.SK](docs/BLUETOOTH_BRINGUP.md) | ✅ Pairing verified (`boot-73`) | `fydetab-bt-vmm-hide.patch` + `FCR=0x87` 32B FIFO trigger + `H4Pump::drain()` burst pump: 1.39 s PatchRAM, 508 KB RX (`rx_dropped=0`, `lostSync=0`), phone paired & encrypted (`links=1 auth=1 ssp=1 encrypted=1`); dense-BLE Classic inquiry latency & BT audio pending |
+| **Built-in microphone** | [PDM1 and CoreAudio](docs/PDM_MICROPHONE.md) | ⚠️ Input verified (`boot-56`, `boot-64`) | With 16× gain, speech rose 14.6 dB above quiet on `boot-56`. The Safari recording issue on entry 2 remains open. On `boot-73` the last zero-read report preceded Safari's GPU connection. |
+| **Screen recording** | [RKVENC0 + AppleAVE2Driver + QuartzCore GPU clone](docs/SCREEN_RECORDING.md) | ⚠️ Hardware encoding verified (`boot-73`) | The encoder returned 43 H.264 frames at 1200×1920. The first three averaged 4.45 ms. File persistence, import into Photos and playback remain unverified. |
+| **Bluetooth** | [AP6275P UART9 + BCM4362A2 + UART.SK](docs/BLUETOOTH_BRINGUP.md) | ✅ Phone pairing verified (`boot-73`) | PatchRAM took 1.39 s. Authentication, SSP and encryption succeeded. The 14 Inquiry commands and six Inquiry Complete events do not explain slow discovery. Bluetooth audio remains unverified. |
 
 ---
 
@@ -183,7 +183,9 @@ UniXNU-fydetabduo/scripts/build-fydetabduo-kernel.sh
    ```bash
    UniXNU-fydetabduo/scripts/pack-fydetabduo-esp.sh --publish
    ```
-   This enforces FAT32 payload completeness (Gate 1), `NGPUADD2` GPU, audio and Bluetooth entries with matching owner hashes (Gate 1b), `payload.json` SHA-256 matches (Gate 2), ADT board, Home button and Bluetooth transport checks (Gate 3), and `unixnu.toml` menu variants under 1000 bytes (Gate 4).
+   This enforces FAT32 payload completeness (Gate 1), `NGPUADD2` GPU, audio and Bluetooth entries with matching owner hashes (Gate 1b), `payload.json` SHA-256 matches (Gate 2), ADT board, Home button and Bluetooth transport checks (Gate 3), and effective command lines under 1000 bytes including confirmation choices (Gate 4).
+
+   For the [microphone comparison](docs/PDM_MICROPHONE.md#matched-controls-on-one-esp), prefix the same command with `FYDETAB_DIAG=mic`. This replaces the default **PDM Raw 1x** diagnostic at entry 9 of the dual-boot menu with **iPadOS (Mic A/B)**. The new diagnostics await hardware testing.
 
 ---
 
@@ -211,15 +213,12 @@ the write and readback checks to pass before rebooting.
 curl -fsS http://<HOST_IP>:18765/esp | sudo bash
 ```
 
-1. Press **2** for **iPadOS (GUI + Log)**. Entry 1 leaves Bluetooth and the experimental encoder off. Avoid the data initialization entry.
-2. In Settings, test [Bluetooth discovery, pairing, input and reconnection](docs/BLUETOOTH_BRINGUP.md#on-device-pairing-test) with your keyboard or mouse.
-3. Disconnect headsets. In Safari, [record and play a short test phrase](docs/PDM_MICROPHONE.md#record-and-play-back-in-safari) using [MDN Web Dictaphone](https://mdn.github.io/dom-examples/media/web-dictaphone/). Close the tab and wait for the microphone indicator to disappear.
-4. With the microphone off, [record 10 seconds](docs/SCREEN_RECORDING.md#hardware-test) while scrolling. Check that Photos saves and plays a moving image. End the test if the system restarts.
+1. Select **2 · iPadOS (GUI + Log)**. Avoid **6 · Reset Data**. Disconnect headsets and test the built-in mic first. Use [MDN Web Dictaphone](https://mdn.github.io/dom-examples/media/web-dictaphone/) in Safari to [record and play a short, non-sensitive phrase](docs/PDM_MICROPHONE.md#record-and-play-back-in-safari). Close the tab, check that the mic indicator goes out and wait 15 seconds.
+2. Take a screenshot of a non-sensitive screen and check whether it appears in Photos. With the recording mic off, [record 10 seconds of scrolling](docs/SCREEN_RECORDING.md#trace-the-import-on-the-next-hardware-boot). Stop, wait 15 seconds, then check Recents and Screen Recordings for a playable clip. Stop testing if the system restarts.
+3. In Settings, check [Bluetooth discovery and pairing](docs/BLUETOOTH_BRINGUP.md#on-device-pairing-test). Note the time to first discovery. Test Bluetooth audio separately.
+4. For a matched mic comparison, boot **9 · iPadOS (Mic A/B)** on the same diagnostic ESP. Wait half a second, move down from **Cancel** to **VENC only**, confirm and repeat the Safari test. This changes only Bluetooth relative to entry 2. If both runs fail, compare **Both off** with **BT only** on two further boots. Entry 1 also changes tracing and EFI memory settings.
 
-Return to FydeOS and upload the latest log. Use `/logs` for the last two
-boots if macOS booted once in between. The receipt
-`BT=resident capture-trace=on VENC=on` confirms the boot flags only.
-Report pairing, listening and playback results. Keep codes and media private.
+In FydeOS, use `/log` for a single boot or `/logs` after each pair of consecutive tests. Only the last two boots are included, even if macOS ran between tests. The entry 2 receipt `BT=resident capture-trace=on VENC=on` confirms the flags only. The new diagnostics record counters and selected process and file events without media, paths or device addresses. Keep raw logs on the trusted LAN. Share observations without pairing codes or personal media.
 
 ```bash
 curl -fsS http://<HOST_IP>:18765/log | sudo bash
