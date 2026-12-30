@@ -42,11 +42,24 @@ class PeripheralLog(unittest.TestCase):
         first = IPAD + clock % 1000000 + stop + clock % 2000000
         last = clock % 4300000 + rename + clock % 5900000
         self.assertIn("event gap=2300..4900 ms", report(first + last))
+        activity = b" y_changed=2 y_major=1 idr=1 bytes=8926"
+        result = report(first.replace(stop, stop[:-1] + activity + b"\n") + last)
+        self.assertIn(activity.decode(), result)
+        self.assertIn("event gap=2300..4900 ms", result)
         for data in (IPAD + stop + last, first + last[:-1], first + stop + last,
                      first + clock % 1900000 + last, first + clock % 19000000 + rename + clock % 20000000,
                      first + b"mali: user: tl sync private\n" + last,
                      first + last.replace(b"err=0", b"err=9"), first + b"shutdown UNINITIALIZED ->\n" + last):
             self.assertNotIn("event gap=", report(data))
+
+    def test_playback_roles_and_shutdown(self):
+        sender = b"fydetab: playback-kill pid=55 sender=1 role=launchd\n"
+        opened = b"fydetab: photo proc=viewer pid=39 op=read-open kind=movie err=0\n"
+        result = report(IPAD + sender + opened + sender.replace(b"launchd", b"private") +
+                        opened[:-1] + b" private\nSystem shutdown initiated by: test\n" + sender)
+        self.assertEqual(result.count("sender=1 role=launchd"), 1)
+        self.assertEqual(result.count("op=read-open kind=movie"), 1)
+        self.assertNotIn("private", result)
 
     def test_safari_gpu_window_samples_only(self):
         start = b"mali: connection opened by MobileSafari\n"

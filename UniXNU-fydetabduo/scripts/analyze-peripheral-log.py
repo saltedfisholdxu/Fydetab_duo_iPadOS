@@ -68,7 +68,8 @@ WIFI_NET = re.compile(
     r"fydetab: wifi-net: en0 ip (?:none|(?:\d{1,3}\.){3}\d{1,3}), "
     r"(in \d{1,20} out \d{1,20} \(rx ok \d{1,10} err \d{1,10}, tx drop \d{1,10}\))")
 TL_SYNC = re.compile(r"mali: user: tl sync (\d{1,18})")
-STOP = re.compile(r"fydetab-venc: stopped frames=[1-9]\d{0,9}")
+ACTIVITY = r"(?: y_changed=\d{1,10} y_major=\d{1,10} idr=\d{1,10} bytes=\d{1,20})?"
+STOP = re.compile(r"fydetab-venc: stopped frames=[1-9]\d{0,9}" + ACTIVITY)
 RENAME = re.compile(r"fydetab: photo proc=assets pid=\d{1,10} op=rename kind=movie err=0")
 BT_STATUS = "|".join("""
     ok unavailable map-failed bt-in-use bt-reset-high bt-enable gpio-level gpio-restore gpio-setup
@@ -98,12 +99,15 @@ EVENT = re.compile(
     r"|sk disconnect unit=\d+ rx_dropped=\d+|ctl_register error=\d+"
     r"|exit (?:bluetoothd|BlueTool) pid=\d+ signal=\d+ code=\d+)"
     r"|fydetab-venc: (?:EFI DMA verified|DMA window unverified, disabled|AVE2 ready|open session=\d+ codec=(?:HEVC|AVC)"
-    r"|frame=\d+ size=\d+x\d+ bytes=\d+(?: idr=[01] us=\d+)?|stopped frames=\d+|selector=\d+ status=(?:0x[0-9a-f]+|0)"
+    r"|frame=\d+ size=\d+x\d+ bytes=\d+(?: idr=[01] us=\d+)?|stopped frames=\d{1,10}" + ACTIVITY + r"$"
+    r"|selector=\d+ status=(?:0x[0-9a-f]+|0)"
     r"|bus unavailable|unsupported (?:id|format)|mmu\d not idle|encoder busy or reset failed|cannot map DMA window"
     r"|worker failed|startup failed|cannot register AVE2|no surface root|preflight failed"
     r"|job failed status=(?:0x[0-9a-f]+|0)(?: reset=[01] disabled)?)"
     r"|fydetab: photo proc=(?:replay|writer|assets|library|viewer) pid=\d+ "
-    r"op=(?:exec|exit|open|rename|link|clone|unlink) kind=(?:none|movie|db) err=\d+(?: signal=\d+ code=\d+)?$"
+    r"op=(?:exec|exit|open|read-open|rename|link|clone|unlink) kind=(?:none|movie|db) err=\d+(?: signal=\d+ code=\d+)?$"
+    r"|fydetab: playback-kill pid=\d{1,10} sender=\d{1,10} role=(?:launchd|kernel_task|runningboardd|watchdogd|"
+    r"SpringBoard|MobileSlideShow|mediaserverd|mediaplaybackd|replayd|assetsd|other)$"
     r"|fydetab: audio: request [23] \((?:start in(?: \(pdm armed\))?|stop in)\)"
     r"|fydetab: capture-exit (?:backboardd|SpringBoard|replayd|audiomxd|mediaserverd|VTEncoderXPCService|mediaplaybackd|tccd)"
     r" pid=\d{1,10} signal=\d{1,3} code=\d{1,3}(?= |$)"
