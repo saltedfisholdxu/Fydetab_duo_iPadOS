@@ -14,6 +14,29 @@ PATCHER = DEVICE / "scripts/patch-fydetab-toml.py"
 
 
 class DiagnosticMenu(unittest.TestCase):
+    def test_partial_publish_overrides_stay_in_staging(self):
+        # Run only the output path assignments. Never build or copy an image.
+        pack = (DEVICE / "scripts/pack-fydetabduo-esp.sh").read_text()
+        paths = pack.split('if [ "$PUBLISH" = "1" ]; then\n', 1)[1].split('  SRC_SHA=', 1)[0]
+        command = paths + '\n printf "%s\\n" "$PUB_3B" "$PUB_P2" "${PUB_DUAL:-}"'
+        names = ("PUBLISH_ESP_3B", "PUBLISH_ESP_P2", "PUBLISH_ESP_DUALBOOT")
+        files = ("esp-phase3b.img", "esp-phase2.img", "esp-dualboot.img")
+        stage = "temporary output/"
+        for mask in range(8):
+            env = {key: stage + "custom-" + files[i]
+                   for i, key in enumerate(names) if mask & (1 << i)}
+            base = stage if mask else "/Volumes/XW-Data/fydetab-unixnu/images/"
+            expected = [env.get(k, base + f) for k, f in zip(names, files)]
+            with self.subTest(mask=mask):
+                self.assertEqual(subprocess.check_output(
+                    ["bash", "-eu", "-c", command], env=dict(env, PATH=os.environ["PATH"]),
+                    text=True).splitlines(), expected)
+        self.assertIn('--output "$PUB_DUAL"', pack)
+        bad = subprocess.run(["bash", "-eu", "-c", command], text=True, capture_output=True,
+                             env=dict(PATH=os.environ["PATH"], PUBLISH_ESP_3B="./esp-dualboot.img"))
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("would overwrite", bad.stderr)
+
     def test_mic_matrix_uses_the_gui_log_controls(self):
         args = " ".join(tomllib.loads((DEVICE / "board.toml").read_text())["payload"]["kernel_args"])
         base = f'[boot]\ndefault = "xnu-gui-log"\n[[entry]]\nid = "xnu"\ntitle = "GUI"\nargs = "{args}"\n'

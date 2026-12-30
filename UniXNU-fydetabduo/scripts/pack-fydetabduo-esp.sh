@@ -309,8 +309,21 @@ print(f"  [PAYLOAD SHA256] {sha256(payload_img)}  {payload_img}")
 PY
 
 if [ "$PUBLISH" = "1" ]; then
-  PUB_3B="${PUBLISH_ESP_3B:-/Volumes/XW-Data/fydetab-unixnu/images/esp-phase3b.img}"
-  PUB_P2="${PUBLISH_ESP_P2:-/Volumes/XW-Data/fydetab-unixnu/images/esp-phase2.img}"
+  # Keep unspecified outputs beside the first explicit target. A staging
+  # build must never fall back to the live ESP for just the merged image.
+  target="${PUBLISH_ESP_3B:-${PUBLISH_ESP_P2:-${PUBLISH_ESP_DUALBOOT:-}}}"
+  pub_dir=/Volumes/XW-Data/fydetab-unixnu/images
+  if [ -n "$target" ]; then pub_dir="$(dirname "$target")"; fi
+  PUB_3B="${PUBLISH_ESP_3B:-$pub_dir/esp-phase3b.img}"
+  PUB_P2="${PUBLISH_ESP_P2:-$pub_dir/esp-phase2.img}"
+  PUB_DUAL="${PUBLISH_ESP_DUALBOOT:-$pub_dir/esp-dualboot.img}"
+  python3 - "$PUB_3B" "$PUB_P2" "$PUB_DUAL" <<'PY'
+from pathlib import Path
+import sys
+single, alias, dual = (Path(p).resolve() for p in sys.argv[1:])
+if dual in (single, alias):
+    sys.exit("FATAL: dual-boot output would overwrite an iPadOS ESP")
+PY
   SRC_SHA="$(shasum -a 256 "$PAYLOAD_IMG" | awk '{print $1}')"
   echo "== Publishing verified ESP to $PUB_3B and $PUB_P2"
   cp -f "$PAYLOAD_IMG" "$PUB_3B"
@@ -326,6 +339,6 @@ if [ "$PUBLISH" = "1" ]; then
   MACOS_DB_DIR="${MACOS_DUALBOOT_DIR:-/Volumes/XW-Data/fydetab-macos/artifacts/dualboot-macos27}"
   if [ -f "$MACOS_DB_DIR/dualboot-entries.toml" ] && [ -f "$DEVICE/scripts/merge-dualboot-esp.py" ]; then
     echo "== Refreshing unified dual-boot ESP (iPadOS 17.7.11 + macOS 27.3)"
-    python3 "$DEVICE/scripts/merge-dualboot-esp.py" --ipados-esp "$PUB_3B" --macos-dir "$MACOS_DB_DIR"
+    python3 "$DEVICE/scripts/merge-dualboot-esp.py" --ipados-esp "$PUB_3B" --macos-dir "$MACOS_DB_DIR" --output "$PUB_DUAL"
   fi
 fi
