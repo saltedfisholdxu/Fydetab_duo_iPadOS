@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "Ave2Host.h"
+#include <cstdarg>
+
+static std::string driverLog;
+static void __attribute__((format(printf, 1, 2))) logLine(const char *fmt, ...) {
+  char line[256];
+  va_list args;
+  va_start(args, fmt);
+  const int n = vsnprintf(line, sizeof(line), fmt, args);
+  va_end(args);
+  assert(n >= 0 && static_cast<size_t>(n) < sizeof(line));
+  driverLog += line;
+  fputs(line, stdout);
+}
+
 #define FYDETAB_AVE2_HOST 1
+#define printf logLine
 #include "../FydetabAve2.cpp"
+#undef printf
 
 using namespace ave_host;
 using namespace fydetab_ave2;
@@ -20,14 +37,23 @@ static const Bytes hevc = {
   0,0,0,1,0x28,1,0xaf,0x78,0xf8,0x5e,0x75,0xff,0xfe,0x51,0xa9,0xc0
 };
 
-int rk3588_venc_core_encode(Rk3588VencCoreStream *core, int64_t, int, Rk3588VencCoreResult *result) {
+static const Bytes pred = {0,0,0,1,0x41,0x9a,0x3b,0x10,0x4b,0xff,0xfe,0xb5,0xc0};
+static const Bytes *expectedInput = nullptr;
+
+int rk3588_venc_core_encode(Rk3588VencCoreStream *core, int64_t pts, int, Rk3588VencCoreResult *result) {
   const auto &s = core->settings;
   assert(s.bitrate == 2000000 && s.fpsNum == 25 && s.fpsDen == 1 && s.gop == 12);
-  for (auto y : core->y) assert(y == 16);
-  for (auto uv : core->uv) assert(uv == 128);
+  if (expectedInput) {
+    assert(!memcmp(core->y, expectedInput->data(), sizeof(core->y)));
+    assert(!memcmp(core->uv, expectedInput->data() + sizeof(core->y), sizeof(core->uv)));
+  } else {
+    for (auto y : core->y) assert(y == 16);
+    for (auto uv : core->uv) assert(uv == 128);
+  }
   if (failEncode) return 0;
-  const auto &payload = s.hevc ? hevc : avc;
-  *result = {payload.data(), malformed ? 5u : static_cast<uint32_t>(payload.size()), 1, 28, 23, 16};
+  const bool predicted = expectedInput && pts != 0;
+  const auto &payload = predicted ? pred : s.hevc ? hevc : avc;
+  *result = {payload.data(), malformed ? 5u : static_cast<uint32_t>(payload.size()), !predicted, 28, 23, 16};
   return 1;
 }
 
@@ -291,6 +317,43 @@ static void stream(bool h265) {
   x.request(3, 0);
 }
 
+static void activity() {
+  Connection x;
+  x.begin();
+  auto &pixels = x.pixels.bytes;
+  expectedInput = &pixels;
+  uint32_t seq = 0;
+  auto request = [&](uint32_t sel, IOReturn status = kIOReturnSuccess) {
+    x.prepare(sel, seq);
+    x.request(sel, seq++, status);
+  };
+  request(4);
+  request(7);                      // first frame establishes the baseline
+  pixels[1024] ^= 64;              // chroma only
+  request(7);
+  memset(pixels.data(), 23, 1024); // all samples changed by just 7
+  request(7);
+  memset(pixels.data(), 15, 64);   // 16 points decreased by 8
+  request(7);
+  request(7);                      // unchanged from previous frame
+  pixels[31 * 32 + 31] = 255;      // one point at the opposite corner
+  request(7);
+  memset(pixels.data(), 255, 1024);
+  malformed = true;                // reject this packet, then auto-stop
+  driverLog.clear();
+  request(7, kIOReturnOverrun);
+  malformed = false;
+  assert(driverLog.find("fydetab-venc: stopped frames=6 y_changed=3 y_major=1 idr=1 bytes=" +
+                        std::to_string(avc.size() + 5 * pred.size()) + "\n") != std::string::npos);
+  request(4);
+  request(7);
+  driverLog.clear();
+  request(5);
+  assert(driverLog.find("fydetab-venc: stopped frames=1 y_changed=0 y_major=0 idr=1 bytes=" +
+                        std::to_string(avc.size()) + "\n") != std::string::npos);
+  expectedInput = nullptr;
+}
+
 static void failures() {
   Connection x;
   x.begin();
@@ -346,6 +409,7 @@ int main() {
   records();
   stream(false);
   stream(true);
+  activity();
   failures();
   assert(surfaces.empty() && objects == 1 && !locks && !callbacks && !cores && !gActive);
   puts("AVE2 service: publish grant, ownership, request ABI, AVC/HEVC, callbacks and cleanup passed");

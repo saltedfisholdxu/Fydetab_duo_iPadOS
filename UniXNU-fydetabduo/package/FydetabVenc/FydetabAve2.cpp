@@ -79,6 +79,36 @@ struct Rates {
   }
 };
 
+// Read the validated IOSurface while the request is still held. The DMA
+// source is write-combined and must not be read back. Keep one 16x16 grid
+// of Y samples in the session only, never in the log.
+struct Activity {
+  uint8_t previous[16][16] = {};
+  uint32_t changed = 0, major = 0, idr = 0;
+  uint64_t bytes = 0;
+
+  void record(const Input &input, const Rk3588VencCoreResult &packet) {
+    unsigned different = 0, large = 0;
+    for (unsigned row = 0; row < 16; ++row) {
+      const auto y = (2 * row + 1) * input.height / 32;
+      const auto *line = input.data + input.luma.offset + y * input.luma.stride;
+      for (unsigned col = 0; col < 16; ++col) {
+        const auto value = line[(2 * col + 1) * input.width / 32];
+        const int delta = value - previous[row][col];
+        different += delta != 0;
+        large += delta >= 8 || delta <= -8;
+        previous[row][col] = value;
+      }
+    }
+    if (bytes) {  // The first nonempty packet establishes the baseline.
+      changed += different != 0;
+      major += large >= 16;
+    }
+    idr += packet.isIdr != 0;
+    bytes += packet.length;
+  }
+};
+
 // Allocate output surfaces only for the active encoder. The plug-in indexes
 // each set separately, with room for 30 IDs per set.
 struct Session {
@@ -87,6 +117,7 @@ struct Session {
   Rk3588VencCoreSource source = {};
   uint32_t width = 0, height = 0;
   SampleWriter writer = {};
+  Activity activity;
   uint32_t count = 0;
   bool started = false;
 
@@ -98,7 +129,11 @@ struct Session {
     writer = {};
     for (auto &set : buffers) for (auto &b : set) b.clear();
     header.clear();
-    printf("fydetab-venc: stopped frames=%u\n", count);
+    printf("fydetab-venc: stopped frames=%u y_changed=%u y_major=%u idr=%u bytes=%llu\n",
+           count, activity.changed, activity.major, activity.idr,
+           static_cast<unsigned long long>(activity.bytes));
+    activity = {};
+    count = 0;
     started = false;
     __atomic_store_n(&gActive, 0u, __ATOMIC_RELEASE);
   }
@@ -107,7 +142,6 @@ struct Session {
     if (!rk3588_venc_ready()) return kIOReturnNotReady;
     if (started || __atomic_exchange_n(&gActive, 1u, __ATOMIC_ACQ_REL)) return kIOReturnBusy;
     started = true;
-    count = 0;
     // A native 1600 x 2560 NV12 packet buffer is 6,144,000 bytes.
     constexpr uint32_t sizes[] = {0x600000, 0x30000, 0x100000};
     constexpr size_t offsets[] = {0x174, 0x1ec, 0x264};
@@ -163,6 +197,7 @@ struct Session {
                       params.length, headers.kva, headers.length, record, kRecord))
       return kIOReturnOverrun;
     memcpy(record + kSlotWord, &slot, sizeof(slot));
+    activity.record(input, result);
     ++count;
     if (count <= 3 || count % 120 == 0)
       printf("fydetab-venc: frame=%u size=%ux%u bytes=%u idr=%d us=%u\n",
