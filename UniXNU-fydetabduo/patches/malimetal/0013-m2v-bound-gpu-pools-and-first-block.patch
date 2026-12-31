@@ -1,0 +1,33 @@
+--- a/crates/metal2vulkan-runtime/src/gpu_pools.rs
++++ b/crates/metal2vulkan-runtime/src/gpu_pools.rs
+@@ -42,6 +42,11 @@
+ /// The share of the largest device-local heap a pool takes: one part in this many.
+ const POOL_SHARE: u64 = 64;
+ 
++/// Cap each GPU pool spare at 1 MiB on unified-memory mobile targets under tight Jetsam
++/// limits (e.g. 20 MiB assetsd / 25 MiB mediaplaybackd on Fydetab Duo iPadOS), matching
++/// upstream's original 1 MiB pool size instead of pinning a 38 MiB idle spare per process.
++const MAX_POOL_BYTES: u64 = 1 << 20;
++
+ /// The bytes of a pool of a device with `properties`' heaps, whose storage bindings reach
+ /// `max_range` bytes and whose allocations `max_allocation`, behind `header` bytes the block
+ /// holds before them: a sixty-fourth of the largest device-local heap, within one binding and
+@@ -60,6 +65,7 @@
+         .max()
+         .unwrap_or(0);
+     (heap / POOL_SHARE)
++        .min(MAX_POOL_BYTES)
+         .min(u64::from(max_range).saturating_sub(header))
+         .min(max_allocation.saturating_sub(header))
+         / 4
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -61,7 +61,7 @@
+ /// wired as it is made (a guest whose GPU imports its pages), a process with a few small resources
+ /// otherwise held a 64 MiB block in each of its pools: 256-640 MiB each, 2 GiB in all at an iPadOS
+ /// guest's home screen.
+-pub(super) const FIRST_BLOCK_BYTES: u64 = 4 << 20;
++pub(super) const FIRST_BLOCK_BYTES: u64 = 512 << 10;
+ 
+ /// What memory a resource needs.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]

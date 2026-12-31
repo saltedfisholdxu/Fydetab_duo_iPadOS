@@ -31,6 +31,7 @@ patches=(
   0004-apple-8mb-compiler-thread-stack.patch
   0008-tile-rotated-bgra-copies.patch
   0009-coalesce-packed-staging-writeback.patch
+  0013-m2v-bound-gpu-pools-and-first-block.patch
 )
 # AdrenoMetal 0022 adds a precision warning. Full test checkouts validate its
 # catalogue entry. Sparse device builds omit the entire docs directory.

@@ -1,0 +1,99 @@
+--- a/src/panfrost/vulkan/panvk_utrace.c
++++ b/src/panfrost/vulkan/panvk_utrace.c
+@@ -9,6 +9,7 @@
+ #include "kmod/pan_kmod.h"
+ #include "util/log.h"
+ #include "util/timespec.h"
++#include "util/u_debug.h"
+ #include "panvk_device.h"
+ #include "panvk_physical_device.h"
+ #include "panvk_priv_bo.h"
+@@ -30,6 +31,21 @@
+    const uint64_t alignment = 0x40;
+ 
+    simple_mtx_lock(&dev->utrace.copy_buf_heap_lock);
++   if (!dev->utrace.copy_buf_heap_bo) {
++      const uint32_t heap_size =
++         (uint32_t)debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE", 0xa00000);
++      VkResult result = panvk_priv_bo_create(dev, heap_size, 0,
++                                             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
++                                             &dev->utrace.copy_buf_heap_bo);
++      if (result != VK_SUCCESS) {
++         simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
++         mesa_loge("Couldn't allocate utrace heap BO (size = 0x%x)", heap_size);
++         return NULL;
++      }
++      util_vma_heap_init(&dev->utrace.copy_buf_heap,
++                         dev->utrace.copy_buf_heap_bo->addr.dev,
++                         dev->utrace.copy_buf_heap_bo->bo->size);
++   }
+    const uint64_t addr_dev =
+       util_vma_heap_alloc(&dev->utrace.copy_buf_heap, size_B, alignment);
+    simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
+@@ -63,7 +79,8 @@
+    struct panvk_utrace_buf *buf = buffer;
+ 
+    simple_mtx_lock(&dev->utrace.copy_buf_heap_lock);
+-   util_vma_heap_free(&dev->utrace.copy_buf_heap, buf->dev, buf->size);
++   if (dev->utrace.copy_buf_heap_bo)
++      util_vma_heap_free(&dev->utrace.copy_buf_heap, buf->dev, buf->size);
+    simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
+ 
+    free(buffer);
+--- a/src/panfrost/vulkan/csf/panvk_vX_utrace.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_utrace.c
+@@ -167,12 +167,6 @@
+                     cs_info->capture_data_wait_for_ts);
+ }
+ 
+-static uint32_t
+-get_utrace_clone_mem_size()
+-{
+-   return debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE", 0xa00000);
+-}
+-
+ VkResult
+ panvk_per_arch(utrace_context_init)(struct panvk_device *dev)
+ {
+@@ -183,22 +177,13 @@
+                         panvk_utrace_capture_data, panvk_utrace_get_data,
+                         panvk_utrace_delete_flush_data);
+ 
+-   VkResult result = panvk_priv_bo_create(dev, get_utrace_clone_mem_size(), 0,
+-                                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
+-                                          &dev->utrace.copy_buf_heap_bo);
+-   if (result != VK_SUCCESS) {
+-      u_trace_context_fini(&dev->utrace.utctx);
+-      return result;
+-   }
+-
++   /* Lazily allocate the 10 MiB Perfetto utrace clone heap BO on first
++    * panvk_utrace_create_buffer() call so idle Vulkan devices under tight
++    * iOS Jetsam ceilings (e.g. 20 MB assetsd, 25 MB mediaplaybackd) do not
++    * pin 10 MiB of unused device memory. */
++   dev->utrace.copy_buf_heap_bo = NULL;
+    simple_mtx_init(&dev->utrace.copy_buf_heap_lock, mtx_plain);
+ 
+-   simple_mtx_lock(&dev->utrace.copy_buf_heap_lock);
+-   util_vma_heap_init(&dev->utrace.copy_buf_heap,
+-                      dev->utrace.copy_buf_heap_bo->addr.dev,
+-                      dev->utrace.copy_buf_heap_bo->bo->size);
+-   simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
+-
+    return VK_SUCCESS;
+ }
+ 
+@@ -208,10 +193,12 @@
+    u_trace_context_fini(&dev->utrace.utctx);
+ 
+    simple_mtx_lock(&dev->utrace.copy_buf_heap_lock);
+-   util_vma_heap_finish(&dev->utrace.copy_buf_heap);
++   if (dev->utrace.copy_buf_heap_bo)
++      util_vma_heap_finish(&dev->utrace.copy_buf_heap);
+    simple_mtx_unlock(&dev->utrace.copy_buf_heap_lock);
+ 
+    panvk_priv_bo_unref(dev->utrace.copy_buf_heap_bo);
++   dev->utrace.copy_buf_heap_bo = NULL;
+ 
+    simple_mtx_destroy(&dev->utrace.copy_buf_heap_lock);
+ }

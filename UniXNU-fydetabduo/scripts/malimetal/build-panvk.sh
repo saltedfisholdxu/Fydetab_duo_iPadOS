@@ -41,8 +41,11 @@ fi
 
 cd "$MESA_BUILD"
 
-# 2b. Apply Fydetab Duo Mesa PanVK patches idempotently (virtual-fd + Darwin sysctl os_misc fix)
-for mp in "$PATCH_DIR/0005-panvk-darwin-virtual-fd.patch" "$PATCH_DIR/0007-mesa-darwin-os-misc-sysctl.patch"; do
+# 2b. Apply Fydetab Duo Mesa PanVK patches idempotently (virtual-fd + Darwin sysctl + lazy utrace BO)
+for mp in \
+  "$PATCH_DIR/0005-panvk-darwin-virtual-fd.patch" \
+  "$PATCH_DIR/0007-mesa-darwin-os-misc-sysctl.patch" \
+  "$PATCH_DIR/0012-panvk-lazy-utrace-clone-bo.patch"; do
   if [ -f "$mp" ]; then
     if patch -d "$MESA_BUILD/src/mesa" -p1 --dry-run -R -s < "$mp" >/dev/null 2>&1; then
       echo "=== Mesa patch already applied: $(basename "$mp") ==="
@@ -90,11 +93,14 @@ echo "=== Cross-compiling staged darwin-drm & libvulkan_panfrost.dylib (arm64-ap
   mkdir -p "$SHIMOUT/pkgconfig" "$SHIM"
   cp -a "$MALIMETAL_ROOT/darwin-drm/." "$SHIM/"
 
-  DRM_PATCH="$PATCH_DIR/0006-darwin-drm-virtual-fd-and-sysinfo-fallback.patch"
-  if [ -f "$DRM_PATCH" ]; then
-    echo "=== Applying darwin-drm patch: $(basename "$DRM_PATCH") ==="
-    patch -d "$SHIM" -p1 < "$DRM_PATCH"
-  fi
+  for drm_patch in \
+    "$PATCH_DIR/0006-darwin-drm-virtual-fd-and-sysinfo-fallback.patch" \
+    "$PATCH_DIR/0011-darwin-drm-refcount-bo-mmap.patch"; do
+    if [ -f "$drm_patch" ]; then
+      echo "=== Applying darwin-drm patch: $(basename "$drm_patch") ==="
+      patch -d "$SHIM" -p1 < "$drm_patch"
+    fi
+  done
 
   "$LLVM20/clang-20" -target arm64-apple-ios17.0 -isysroot "$IOS_SDK" -O2 -Wall -Wextra -fPIC \
     -I"$SHIM/include" -I"$MESA_BUILD/src/mesa/include" -I"$MALI_DIR" \

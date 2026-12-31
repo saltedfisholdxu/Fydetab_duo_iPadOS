@@ -1,0 +1,253 @@
+--- a/drm_darwin.c
++++ b/drm_darwin.c
+@@ -85,8 +85,9 @@
+    struct call_stat *c = &g_call_stat[which];
+    __atomic_fetch_add(&c->n, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->ns, took, __ATOMIC_RELAXED);
+-   if (took > c->max_ns)
+-      c->max_ns = took;
++   uint64_t prev = __atomic_load_n(&c->max_ns, __ATOMIC_RELAXED);
++   while (took > prev && !__atomic_compare_exchange_n(&c->max_ns, &prev, took, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++      ;
+ }
+ 
+ size_t drm_darwin_timing(char *out, size_t cap)
+@@ -675,39 +676,70 @@
+    void *addr;
+    size_t size;
+    uint32_t type;
+-   int used;
++   uint32_t refs;
++   uint8_t busy;   /* 1 while kmap() or IOConnectUnmapMemory64() is in flight without g_lock */
++   uint8_t used;
+ };
+ #define MAX_MAPPINGS 32768   /* one per CPU-mapped BO: the command-stream and descriptor pools are mapped, and a handle table of 16384 can hold that many */
++static pthread_cond_t g_map_cond = PTHREAD_COND_INITIALIZER;
+ static struct mapping *g_mappings;
+ static unsigned g_nmappings;
+ 
+-static int mapping_add(void *addr, size_t size, uint32_t type)
++static int mapping_alloc_slot_locked(unsigned *slot_out)
+ {
+-   pthread_mutex_lock(&g_lock);
+    if (!g_mappings) {
+       g_mappings = calloc(MAX_MAPPINGS, sizeof *g_mappings);
+-      if (!g_mappings) {
+-         pthread_mutex_unlock(&g_lock);
++      if (!g_mappings)
+          return -1;
+-      }
+    }
+    unsigned i = 0;
+    while (i < g_nmappings && g_mappings[i].used)
+       i++;
+-   if (i == MAX_MAPPINGS) {
+-      pthread_mutex_unlock(&g_lock);
++   if (i == MAX_MAPPINGS)
+       return -1;
+-   }
+    if (i == g_nmappings)
+       g_nmappings++;
+-   g_mappings[i] = (struct mapping){addr, size, type, 1};
+-   pthread_mutex_unlock(&g_lock);
++   *slot_out = i;
+    return 0;
+ }
+ 
++static void mapping_clear_slot_locked(unsigned idx)
++{
++   g_mappings[idx] = (struct mapping){0};
++   while (g_nmappings > 0 && !g_mappings[g_nmappings - 1].used)
++      g_nmappings--;
++}
++
+ #define MAPPING_HOST 0xffffffffu   /* mapping record of a host BO: nothing to unmap */
+ #define USER_MMIO_OFFSET_64 (1ull << 56)
+ #define USER_MMIO_OFFSET_32 (1ull << 43)
++
++static int mapping_add_host(void *addr, size_t size)
++{
++   pthread_mutex_lock(&g_lock);
++   for (unsigned i = 0; i < g_nmappings; i++) {
++      if (g_mappings[i].used && !g_mappings[i].busy &&
++          g_mappings[i].type == MAPPING_HOST && g_mappings[i].addr == addr) {
++         if (g_mappings[i].refs == UINT32_MAX) {
++            pthread_mutex_unlock(&g_lock);
++            return -1;
++         }
++         g_mappings[i].refs++;
++         if (size > g_mappings[i].size)
++            g_mappings[i].size = size;
++         pthread_mutex_unlock(&g_lock);
++         return 0;
++      }
++   }
++   unsigned idx = 0;
++   if (mapping_alloc_slot_locked(&idx) != 0) {
++      pthread_mutex_unlock(&g_lock);
++      return -1;
++   }
++   g_mappings[idx] = (struct mapping){addr, size, MAPPING_HOST, 1, 0, 1};
++   pthread_mutex_unlock(&g_lock);
++   return 0;
++}
+ 
+ /* os_mmap of Mesa. A buffer object: the offset is what BO_MMAP_OFFSET returned (handle << 12); the flush id page: a page of zeroes. */
+ void *drm_darwin_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+@@ -725,54 +757,116 @@
+       return MAP_FAILED;
+    }
+    const uint32_t handle = (uint32_t)((uint64_t)offset >> 12);
+-   size_t size = 0;
++   if (handle == MAPPING_HOST) {
++      errno = EINVAL;
++      return MAP_FAILED;
++   }
+    {
+       void *host = NULL;
+       size_t host_size = 0;
+       if (host_bo_lookup(handle, &host, &host_size)) {
+-         if (host_size < length || mapping_add(host, host_size, MAPPING_HOST) != 0) {
++         if (host_size < length || mapping_add_host(host, host_size) != 0) {
+             errno = ENOMEM;
+             return MAP_FAILED;
+          }
+          return host;
++      }
++   }
++   /* IOConnectMapMemory64 without kIOMapUnique returns the same VA for every
++    * mapping of a BO and XNU does not refcount it; keep one live kernel mapping
++    * per BO handle and serialize map/unmap transitions across threads. */
++   unsigned idx = 0;
++   pthread_mutex_lock(&g_lock);
++   for (;;) {
++      int found = -1;
++      for (unsigned i = 0; i < g_nmappings; i++) {
++         if (g_mappings[i].used && g_mappings[i].type == handle) {
++            found = (int)i;
++            break;
++         }
++      }
++      if (found >= 0) {
++         if (g_mappings[found].busy) {
++            pthread_cond_wait(&g_map_cond, &g_lock);
++            continue;
++         }
++         if (g_mappings[found].size < length || g_mappings[found].refs == UINT32_MAX) {
++            pthread_mutex_unlock(&g_lock);
++            errno = ENOMEM;
++            return MAP_FAILED;
++         }
++         g_mappings[found].refs++;
++         void *existing = g_mappings[found].addr;
++         pthread_mutex_unlock(&g_lock);
++         return existing;
+       }
++      if (mapping_alloc_slot_locked(&idx) != 0) {
++         pthread_mutex_unlock(&g_lock);
++         errno = ENOMEM;
++         return MAP_FAILED;
++      }
++      g_mappings[idx] = (struct mapping){NULL, 0, handle, 1, 1, 1};
++      break;
+    }
++   pthread_mutex_unlock(&g_lock);
++
++   size_t size = 0;
+    void *p = kmap(handle, &size);
+    if (!p || size < length) {
+       if (p)
+          IOConnectUnmapMemory64(g_conn, handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)p);
++      pthread_mutex_lock(&g_lock);
++      mapping_clear_slot_locked(idx);
++      pthread_cond_broadcast(&g_map_cond);
++      pthread_mutex_unlock(&g_lock);
+       errno = ENOMEM;
+       return MAP_FAILED;
+    }
+-   if (mapping_add(p, size, handle) != 0) {
+-      IOConnectUnmapMemory64(g_conn, handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)p);
+-      errno = ENOMEM;
+-      return MAP_FAILED;
+-   }
++   pthread_mutex_lock(&g_lock);
++   g_mappings[idx].addr = p;
++   g_mappings[idx].size = size;
++   g_mappings[idx].busy = 0;
++   pthread_cond_broadcast(&g_map_cond);
++   pthread_mutex_unlock(&g_lock);
+    return p;
+ }
+ 
+ int drm_darwin_munmap(void *addr, size_t length)
+ {
+    uint32_t type = 0;
++   unsigned idx = 0;
++   int unmap_kernel = 0;
+    int found = 0;
+    pthread_mutex_lock(&g_lock);
+    for (unsigned i = 0; i < g_nmappings; i++) {
+-      if (g_mappings[i].used && g_mappings[i].addr == addr) {
+-         type = g_mappings[i].type;
+-         g_mappings[i].used = 0;
++      if (g_mappings[i].used && !g_mappings[i].busy && g_mappings[i].addr == addr) {
+          found = 1;
++         type = g_mappings[i].type;
++         if (g_mappings[i].refs > 1) {
++            g_mappings[i].refs--;
++         } else if (type == MAPPING_HOST) {
++            mapping_clear_slot_locked(i);
++         } else {
++            g_mappings[i].refs = 0;
++            g_mappings[i].busy = 1;
++            idx = i;
++            unmap_kernel = 1;
++         }
+          break;
+       }
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (!found)
+       return munmap(addr, length);
+-   if (type == MAPPING_HOST)
++   if (!unmap_kernel)
+       return 0;
+    const uint64_t began = stat_now();
+    const kern_return_t kr = IOConnectUnmapMemory64(g_conn, type, mach_task_self(), (mach_vm_address_t)(uintptr_t)addr);
+    stat_add(STAT_UNMAP, began);
++   pthread_mutex_lock(&g_lock);
++   mapping_clear_slot_locked(idx);
++   pthread_cond_broadcast(&g_map_cond);
++   pthread_mutex_unlock(&g_lock);
+    return kr == KERN_SUCCESS ? 0 : -1;
+ }
+ 
+@@ -1283,12 +1377,26 @@
+ int drmCloseBufferHandle(int fd, uint32_t handle)
+ {
+    (void)fd;
++   pthread_mutex_lock(&g_lock);
++   if (handle != MAPPING_HOST) {
++      for (;;) {
++         int busy = 0;
++         for (unsigned i = 0; i < g_nmappings; i++) {
++            if (g_mappings[i].used && g_mappings[i].type == handle && g_mappings[i].busy) {
++               busy = 1;
++               break;
++            }
++         }
++         if (!busy)
++            break;
++         pthread_cond_wait(&g_map_cond, &g_lock);
++      }
++   }
+    if (handle && handle <= MAX_HOST_BOS) {
+-      pthread_mutex_lock(&g_lock);
+       g_host_bo[handle - 1].ptr = NULL;
+       g_host_bo[handle - 1].size = 0;
+-      pthread_mutex_unlock(&g_lock);
+    }
++   pthread_mutex_unlock(&g_lock);
+    struct mali_bo_destroy_in in = {handle, 0};
+    kern_return_t kr = kcall(MALI_BO_DESTROY, &in, sizeof in, NULL, 0);
+    if (kr != KERN_SUCCESS) {
