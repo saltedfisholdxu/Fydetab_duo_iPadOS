@@ -344,13 +344,17 @@ static void activity() {
   request(7, kIOReturnOverrun);
   malformed = false;
   assert(driverLog.find("fydetab-venc: stopped frames=6 y_changed=3 y_major=1 idr=1 bytes=" +
-                        std::to_string(avc.size() + 5 * pred.size()) + "\n") != std::string::npos);
+                        std::to_string(avc.size() + 5 * pred.size()) +
+                        " uv_changed=1 uv_nonzero=6\n") != std::string::npos);
+  memset(pixels.data() + 1024, 0, 512);  // all-zero chroma (green-screen regression probe)
   request(4);
   request(7);
   driverLog.clear();
   request(5);
   assert(driverLog.find("fydetab-venc: stopped frames=1 y_changed=0 y_major=0 idr=1 bytes=" +
-                        std::to_string(avc.size()) + "\n") != std::string::npos);
+                        std::to_string(avc.size()) +
+                        " uv_changed=0 uv_nonzero=0\n") != std::string::npos);
+  memset(pixels.data() + 1024, 128, 512);
   expectedInput = nullptr;
 }
 

@@ -18,6 +18,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <sys/proc.h>
 #include "Rk3588Venc.h"
+extern "C" void flush_dcache64(unsigned long long addr, unsigned count, int phys);
 namespace {
 #include "Ave2Surface.inc"
 }
@@ -81,29 +82,43 @@ struct Rates {
 
 // Read the validated IOSurface while the request is still held. The DMA
 // source is write-combined and must not be read back. Keep one 16x16 grid
-// of Y samples in the session only, never in the log.
+// of Y/UV samples in the session only, never in the log.
 struct Activity {
   uint8_t previous[16][16] = {};
-  uint32_t changed = 0, major = 0, idr = 0;
+  uint8_t prevU[16][16] = {}, prevV[16][16] = {};
+  uint32_t changed = 0, major = 0, idr = 0, uvChanged = 0, uvNonzero = 0;
   uint64_t bytes = 0;
 
   void record(const Input &input, const Rk3588VencCoreResult &packet) {
-    unsigned different = 0, large = 0;
+    unsigned different = 0, large = 0, uvDiff = 0, uvNonZeroPts = 0;
+    const uint64_t uvH = input.height / 2, uvW = input.width / 2;
     for (unsigned row = 0; row < 16; ++row) {
       const auto y = (2 * row + 1) * input.height / 32;
       const auto *line = input.data + input.luma.offset + y * input.luma.stride;
+      const auto uy = (2 * row + 1) * uvH / 32;
+      const auto *uvLine = input.data + input.chroma.offset + uy * input.chroma.stride;
       for (unsigned col = 0; col < 16; ++col) {
         const auto value = line[(2 * col + 1) * input.width / 32];
         const int delta = value - previous[row][col];
         different += delta != 0;
         large += delta >= 8 || delta <= -8;
         previous[row][col] = value;
+
+        const auto ux = (2 * col + 1) * uvW / 32;
+        const uint8_t u = uvLine[2 * ux];
+        const uint8_t v = uvLine[2 * ux + 1];
+        uvNonZeroPts += (u != 0 || v != 0);
+        uvDiff += (u != prevU[row][col] || v != prevV[row][col]);
+        prevU[row][col] = u;
+        prevV[row][col] = v;
       }
     }
     if (bytes) {  // The first nonempty packet establishes the baseline.
       changed += different != 0;
       major += large >= 16;
+      uvChanged += uvDiff != 0;
     }
+    uvNonzero += uvNonZeroPts != 0;
     idr += packet.isIdr != 0;
     bytes += packet.length;
   }
@@ -129,9 +144,10 @@ struct Session {
     writer = {};
     for (auto &set : buffers) for (auto &b : set) b.clear();
     header.clear();
-    printf("fydetab-venc: stopped frames=%u y_changed=%u y_major=%u idr=%u bytes=%llu\n",
+    printf("fydetab-venc: stopped frames=%u y_changed=%u y_major=%u idr=%u bytes=%llu uv_changed=%u uv_nonzero=%u\n",
            count, activity.changed, activity.major, activity.idr,
-           static_cast<unsigned long long>(activity.bytes));
+           static_cast<unsigned long long>(activity.bytes),
+           activity.uvChanged, activity.uvNonzero);
     activity = {};
     count = 0;
     started = false;
@@ -172,6 +188,19 @@ struct Session {
     const Input input{pixels.kva, pixels.length, pixels.width, pixels.height,
                       {y.offset, y.stride, y.height}, {uv.offset, uv.stride, uv.height}};
     if (!input.valid()) return kIOReturnBadArgument;
+#ifndef FYDETAB_AVE2_HOST
+    // Ensure the kernel's cacheable IOSurface VA sees userspace/GPU writebacks
+    // (especially CbCr written by backboardd's rgb_to_420f pass) before copyNV12.
+    auto flushPlane = [&](const Plane &p, uint64_t rows) {
+      const uint64_t span = (rows - 1) * p.stride + input.width;
+      if (span && span <= UINT32_MAX) {
+        flush_dcache64(reinterpret_cast<unsigned long long>(pixels.kva + p.offset),
+                       static_cast<unsigned>(span), 0);
+      }
+    };
+    flushPlane(input.luma, input.height);
+    flushPlane(input.chroma, input.height / 2);
+#endif
     if (!core) {
       width = static_cast<uint32_t>(input.width);
       height = static_cast<uint32_t>(input.height);

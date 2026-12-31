@@ -63,7 +63,7 @@ dram_size = "0xF8000000"
 panic_screen = false
 trust_cache_sha256 = [
   "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
-  "ae1cbf764d476c0fa787f156c5c652e156388f435813f26f38f057565fc53e0f",
+  "cf18041543bfad9f72ec2613a74bf6128974e4a122b4dcecebce71c6a1aa0553",
 ]
 # Preserve all 4 ipados-17.7.11-21H461 profile text_fixups (profiles.py replaces lists rather than appending),
 # plus the classic Wildcat keyboard selection and docked-width checks below.

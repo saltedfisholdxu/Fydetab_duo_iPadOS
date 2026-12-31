@@ -190,9 +190,8 @@ old_sched = '''            char wait[8];
                 setenv("M2V_YCBCR_FILTER", filter, 0);'''
 new_sched = '''            char wait[8];
             if (bootArgValue("mali-sched-wait", wait, sizeof wait)) {
-                if (!server || wait[0] == '2')
-                    setenv("NATIVE_METAL_SCHED_WAIT", wait, 1);
-            } else if (!server) {
+                setenv("NATIVE_METAL_SCHED_WAIT", wait, 1);
+            } else {
                 setenv("NATIVE_METAL_SCHED_WAIT", "1", 1);
             }
         }
@@ -462,6 +461,15 @@ fe_blit_new = fe_blit_old + '''
 }'''
 assert fe_blit_old in fe_src, 'copyFromTexture:toTexture: anchor not found in NativeBridgeMetalFrontend.mm'
 fe_src = fe_src.replace(fe_blit_old, fe_blit_new, 1)
+
+# 5. Defer didSchedule until GPU completion + flushSurfaces for backboardd compute dispatches
+#    (QuartzCore rgb_to_420f screen-recording NV12 conversion), so waitUntilScheduled never hands
+#    the IOSurface to AppleAVE2Driver before the CbCr shadow writeback completes (fixes all-green
+#    screen recordings without adding latency to normal 60 Hz render compositing).
+fe_sched_old = ''' if(schedWaitOn() && (schedWaitMode()==2 || !gCountsSurfaceUse) && !self.failedLocally && _surfaces.count) {'''
+fe_sched_new = ''' if(schedWaitOn() && (schedWaitMode()==2 || !gCountsSurfaceUse || encodedWork.dispatches>0) && !self.failedLocally && _surfaces.count) {'''
+assert fe_src.count(fe_sched_old) == 1, 'didSchedule schedWaitOn anchor not found in NativeBridgeMetalFrontend.mm'
+fe_src = fe_src.replace(fe_sched_old, fe_sched_new, 1)
 
 Path(sys.argv[4]).write_text(fe_src)
 print(f'Patched NativeBridgeMetalFrontend.mm -> {sys.argv[4]}')
