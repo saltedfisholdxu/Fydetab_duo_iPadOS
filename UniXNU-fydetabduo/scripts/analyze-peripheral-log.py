@@ -68,7 +68,7 @@ WIFI_NET = re.compile(
     r"fydetab: wifi-net: en0 ip (?:none|(?:\d{1,3}\.){3}\d{1,3}), "
     r"(in \d{1,20} out \d{1,20} \(rx ok \d{1,10} err \d{1,10}, tx drop \d{1,10}\))")
 TL_SYNC = re.compile(r"mali: user: tl sync (\d{1,18})")
-ACTIVITY = r"(?: y_changed=\d{1,10} y_major=\d{1,10} idr=\d{1,10} bytes=\d{1,20})?"
+ACTIVITY = r"(?: y_changed=\d{1,10} y_major=\d{1,10} idr=\d{1,10} bytes=\d{1,20}(?: uv_changed=\d{1,10} uv_nonzero=\d{1,10})?)?"
 STOP = re.compile(r"fydetab-venc: stopped frames=[1-9]\d{0,9}" + ACTIVITY)
 RENAME = re.compile(r"fydetab: photo proc=assets pid=\d{1,10} op=rename kind=movie err=0")
 BT_STATUS = "|".join("""
@@ -114,6 +114,8 @@ EVENT = re.compile(
     r"(?: reason=\d{1,10}/0x[0-9a-f]{1,16}(?= desc=|$))?"
     r"|fydetab: capture-stack pid=\d+ (?:depth=\d+(?: stop=(?:limit|misaligned-fp|fp-range|unreadable|"
     r"invalid-lr|nonascending|end|no-fp))?|unavailable=(?:not-current|no-registers)|cache=unavailable)"
+    r"|fydetab: cpu-burn (?:(?:mediaparserd|mediaplaybackd|replayd|assetsd) pid=\d+ unavailable=no-registers"
+    r"|pid=\d+ (?:depth=\d+ stop=(?:limit|misaligned-fp|fp-range|unreadable|invalid-lr|nonascending|end|no-fp)|cache=unavailable))$"
     r"|mali: (?:backboardd|SpringBoard|MobileSafari) closes its connection")
 
 

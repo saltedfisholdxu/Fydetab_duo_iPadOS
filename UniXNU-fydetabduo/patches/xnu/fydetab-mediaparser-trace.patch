@@ -1,0 +1,141 @@
+--- a/osfmk/kern/bsd_kern.c
++++ b/osfmk/kern/bsd_kern.c
+@@ -2322,5 +2322,91 @@
+ 	vm_map_unlock_read(map);
+ 	vm_map_deallocate(map);
+ 	return backed;
+ }
++
++/* FYDE_CPUBURN_BEGIN */
++extern volatile int evb10_trace_exits;
++
++static uint64_t
++fyde_cpu_burn_addr(uint64_t pc)
++{
++	return (pc >= 0x100000000ULL && pc < MACH_VM_MAX_ADDRESS && !(pc & 3)) ? pc : 0;
++}
++
++void fydetab_cpu_burn_stack(task_t task, thread_t thread, const char *procname, int pid);
++void
++fydetab_cpu_burn_stack(task_t task, thread_t thread, const char *procname, int pid)
++{
++	static unsigned seen;
++	enum { max_frames = 20, per_line = 6 };
++	uint64_t ctx[20], sr[3], frame[2], chain[max_frames];
++	unsigned depth = 0;
++
++	if (evb10_trace_exits != 2 || task == TASK_NULL || thread == THREAD_NULL || !procname) {
++		return;
++	}
++	if (strcmp(procname, "mediaparserd") != 0 && strcmp(procname, "mediaplaybackd") != 0 &&
++	    strcmp(procname, "replayd") != 0 && strcmp(procname, "assetsd") != 0) {
++		return;
++	}
++	if (__atomic_fetch_add(&seen, 1u, __ATOMIC_RELAXED) >= 8u) {
++		return;
++	}
++	if (evb10_user_context(thread, ctx) != 0) {
++		printf("fydetab: cpu-burn %s pid=%d unavailable=no-registers\n", procname, pid);
++		return;
++	}
++	printf("fydetab: cpu-burn %s pid=%d tid=%llu pc=0x%llx lr=0x%llx\n", procname, pid,
++	    (unsigned long long)thread->thread_id,
++	    (unsigned long long)fyde_cpu_burn_addr(ctx[0]),
++	    (unsigned long long)fyde_cpu_burn_addr(ctx[1]));
++	if (evb10_shared_region(task, sr) == 0) {
++		printf("fydetab: cpu-burn pid=%d base=0x%llx slide=0x%llx\n", pid,
++		    (unsigned long long)sr[0], (unsigned long long)sr[2]);
++	} else {
++		printf("fydetab: cpu-burn pid=%d cache=unavailable\n", pid);
++	}
++
++	uint64_t fp = ctx[3];
++	const char *stop = "limit";
++	while (fp && depth < max_frames) {
++		if (fp & 7) {
++			stop = "misaligned-fp";
++			break;
++		}
++		if (ctx[2] < 0x100000000ULL || fp < ctx[2] ||
++		    fp - ctx[2] > 8 * 1024 * 1024 - sizeof(frame) ||
++		    fp > MACH_VM_MAX_ADDRESS - sizeof(frame)) {
++			stop = "fp-range";
++			break;
++		}
++		if (vm_map_read_user(task->map, (vm_map_offset_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++			stop = "unreadable";
++			break;
++		}
++		if (!fyde_cpu_burn_addr(frame[1])) {
++			stop = "invalid-lr";
++			break;
++		}
++		chain[depth++] = frame[1];
++		if (frame[0] && frame[0] <= fp) {
++			stop = "nonascending";
++			break;
++		}
++		fp = frame[0];
++	}
++	if (!fp) {
++		stop = depth ? "end" : "no-fp";
++	}
++	for (unsigned i = 0; i < depth; i += per_line) {
++		char text[per_line * 19 + 1];
++		size_t n = 0;
++		for (unsigned j = i; j < depth && j < i + per_line; j++) {
++			n += snprintf(text + n, sizeof(text) - n, " 0x%llx", (unsigned long long)chain[j]);
++		}
++		printf("fydetab: cpu-burn pid=%d up=%u%s\n", pid, i, text);
++	}
++	printf("fydetab: cpu-burn pid=%d depth=%u stop=%s\n", pid, depth, stop);
++}
++/* FYDE_CPUBURN_END */
+ #endif /* DEVELOPMENT || DEBUG */
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -2539,6 +2539,10 @@
+ 		SENDING_NOTIFICATION__THIS_THREAD_IS_CONSUMING_TOO_MUCH_CPU();
+ 	}
+ }
++
++#if DEVELOPMENT || DEBUG
++extern void fydetab_cpu_burn_stack(task_t task, thread_t thread, const char *procname, int pid);
++#endif
+ 
+ void __attribute__((noinline))
+ SENDING_NOTIFICATION__THIS_THREAD_IS_CONSUMING_TOO_MUCH_CPU(void)
+@@ -2627,6 +2631,9 @@
+ 	printf("  mabs limit: %llu; mabs period: %llu ns; last refill: %llu ns%s.\n",
+ 	    lei.lei_limit, lei.lei_refill_period, lei.lei_last_refill,
+ 	    (fatal ? " [fatal violation]" : ""));
++#if DEVELOPMENT || DEBUG
++	fydetab_cpu_burn_stack(task, thread, procname, pid);
++#endif
+ 
+ 	/*
+ 	 *  For now, send RESOURCE_NOTIFY in parallel with EXC_RESOURCE.  Once
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9602,6 +9602,10 @@
+ 		fydetab_photo_lifecycle(p, WTERMSIG(rv), WEXITSTATUS(rv));
+ 		if (WTERMSIG(rv) == SIGKILL && !strcmp(p->p_name, "mediaplaybackd")) {
+ 			fyde_playback_kill(p, reason);
++			if (reason != OS_REASON_NULL && reason->osr_namespace == OS_REASON_SIGNAL &&
++			    reason->osr_code == SIGKILL) {
++				fydetab_capture_stack(p, SIGKILL);
++			}
+ 		}
+ 		if ((!strcmp(p->p_name, "bluetoothd") || !strcmp(p->p_name, "BlueTool")) && fyde_bt_enabled()) {
+ 			printf("fydetab-bt: exit %s pid=%d signal=%d code=%d\n", p->p_name, proc_getpid(p),
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -731,7 +731,7 @@
+ 				} else if (media_deny_logged < 16 &&
+ 				    (strcmp(pname, "mediaserverd") == 0 || strcmp(pname, "audiomxd") == 0 ||
+ 				     strcmp(pname, "tccd") == 0 || strcmp(pname, "mediaplaybackd") == 0 ||
+-				     strcmp(pname, "replayd") == 0)) {
++				     strcmp(pname, "replayd") == 0 || strcmp(pname, "mediaparserd") == 0)) {
+ 					media_deny_logged++;
+ 					log_it = true;
+ 				}

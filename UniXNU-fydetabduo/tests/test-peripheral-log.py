@@ -46,6 +46,10 @@ class PeripheralLog(unittest.TestCase):
         result = report(first.replace(stop, stop[:-1] + activity + b"\n") + last)
         self.assertIn(activity.decode(), result)
         self.assertIn("event gap=2300..4900 ms", result)
+        activity_uv = activity + b" uv_changed=2 uv_nonzero=3"
+        result_uv = report(first.replace(stop, stop[:-1] + activity_uv + b"\n") + last)
+        self.assertIn(activity_uv.decode(), result_uv)
+        self.assertIn("event gap=2300..4900 ms", result_uv)
         for data in (IPAD + stop + last, first + last[:-1], first + stop + last,
                      first + clock % 1900000 + last, first + clock % 19000000 + rename + clock % 20000000,
                      first + b"mali: user: tl sync private\n" + last,
@@ -180,11 +184,15 @@ class PeripheralLog(unittest.TestCase):
         data += b"fydetab: capture-exit backboardd pid=77 signal=6 code=0 reason=2/0x6 desc=private\n"
         data += b"fydetab: capture-stack pid=77 depth=4 stop=end\n"
         data += b"fydetab: capture-stack pid=77 up=0 0xabcdef00\n"
+        data += b"fydetab: cpu-burn mediaparserd pid=91 tid=500 pc=0xabcdef04 lr=0xabcdef08\n"
+        data += b"fydetab: cpu-burn pid=91 up=0 0xabcdef0c\n"
+        data += b"fydetab: cpu-burn pid=91 depth=3 stop=end\n"
         text = report(data.replace(b"totals:", b"tot\x00als:"))
         for token in ("L3 UART9 H4 ready", "L5 sk session=1 tx=8 rx=12", "encrypted=1",
-                      "sk session=2", "hit=120", "nonzero=80", "backboardd pid=77 signal=6", "depth=4"):
+                      "sk session=2", "hit=120", "nonzero=80", "backboardd pid=77 signal=6",
+                      "capture-stack pid=77 depth=4", "cpu-burn pid=91 depth=3 stop=end"):
             self.assertIn(token, text)
-        for token in ("session=1 tx=4", "nonzero=40", "private", "abcdef00", "paired"):
+        for token in ("session=1 tx=4", "nonzero=40", "private", "abcdef00", "abcdef04", "abcdef0c", "paired"):
             self.assertNotIn(token, text)
 
     def test_shutdown_exits_and_encoder(self):

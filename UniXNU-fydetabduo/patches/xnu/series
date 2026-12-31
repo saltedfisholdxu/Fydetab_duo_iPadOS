@@ -43,3 +43,6 @@ fydetab-bt-bootstrap.patch
 fydetab-bt-vmm-hide.patch
 # Filtered PDM tracing only. Observe recording and photo library operations without logging paths.
 fydetab-photo-import.patch
+# Filtered PDM tracing only. Sample mediaparserd CPU-burn stack, mediaplaybackd self-kill stack,
+# and mediaparserd MIG kobject sandbox denials without logging paths or register values.
+fydetab-mediaparser-trace.patch
