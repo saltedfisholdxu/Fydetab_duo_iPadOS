@@ -220,7 +220,11 @@ struct Session {
     if (!out.open(buffers[0][slot].id) || !params.open(buffers[1][slot].id) ||
         !headers.open(header.id)) return kIOReturnNoMemory;
     Rk3588VencCoreResult result{};
-    if (!rk3588_venc_core_encode(core, count, 0, &result)) return kIOReturnError;
+    // 21H461 AVE_GetPerFrameData writes kVTEncodeFrameOptionKey_ForceKeyFrame (1 or 2)
+    // to AVEPerFrameData+0x0, copied by DriverEncodeFrame to record+0x928.
+    const uint32_t forceKey = field<uint32_t>(record, 0x928);
+    const int forceIdr = (forceKey == 1 || forceKey == 2) ? 1 : 0;
+    if (!rk3588_venc_core_encode(core, count, forceIdr, &result)) return kIOReturnError;
     if (!result.length || result.length > source.yStride * source.vStride * 3 / 2 ||
         !writer.write(hevc, result.data, result.length, out.kva, out.length, params.kva,
                       params.length, headers.kva, headers.length, record, kRecord))

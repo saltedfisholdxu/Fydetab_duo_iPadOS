@@ -40,9 +40,12 @@ static const Bytes hevc = {
 static const Bytes pred = {0,0,0,1,0x41,0x9a,0x3b,0x10,0x4b,0xff,0xfe,0xb5,0xc0};
 static const Bytes *expectedInput = nullptr;
 
-int rk3588_venc_core_encode(Rk3588VencCoreStream *core, int64_t pts, int, Rk3588VencCoreResult *result) {
+static int lastForceIdr = -1;
+
+int rk3588_venc_core_encode(Rk3588VencCoreStream *core, int64_t pts, int forceIdr, Rk3588VencCoreResult *result) {
   const auto &s = core->settings;
   assert(s.bitrate == 2000000 && s.fpsNum == 25 && s.fpsDen == 1 && s.gop == 12);
+  lastForceIdr = forceIdr;
   if (expectedInput) {
     assert(!memcmp(core->y, expectedInput->data(), sizeof(core->y)));
     assert(!memcmp(core->uv, expectedInput->data() + sizeof(core->y), sizeof(core->uv)));
@@ -51,7 +54,7 @@ int rk3588_venc_core_encode(Rk3588VencCoreStream *core, int64_t pts, int, Rk3588
     for (auto uv : core->uv) assert(uv == 128);
   }
   if (failEncode) return 0;
-  const bool predicted = expectedInput && pts != 0;
+  const bool predicted = expectedInput && pts != 0 && !forceIdr;
   const auto &payload = predicted ? pred : s.hevc ? hevc : avc;
   *result = {payload.data(), malformed ? 5u : static_cast<uint32_t>(payload.size()), !predicted, 28, 23, 16};
   return 1;
@@ -296,7 +299,8 @@ static void stream(bool h265) {
     const auto &params = surfaces.at(ids[1][slot])->bytes;
     const auto bits = get(p, 0x5528), slice = get(params.data(), 0x180);
     assert(bits && !(bits % 8) && bits == get(params.data(), 0x98));
-    assert(get(params.data(), 0xf0) == 1 && bits / 8 + slice == packet.size());
+    assert(get(params.data(), 0xf0) == 0 && get(params.data(), 0x180 + 0x220) == 0 &&
+           bits / 8 + slice == packet.size());
     assert(!memcmp(headers.data(), packet.data(), bits / 8));
     assert(!memcmp(out.data(), packet.data() + bits / 8, slice));
     if (!i) x.request(7, 2, kIOReturnBadArgument);
@@ -349,10 +353,19 @@ static void activity() {
   memset(pixels.data() + 1024, 0, 512);  // all-zero chroma (green-screen regression probe)
   request(4);
   request(7);
+  // Per-frame ForceKeyFrame at record+0x928 (1 or 2 -> forceIdr=1; other values -> 0).
+  auto *fk1 = x.prepare(7, seq);
+  put(fk1, 0x928, 1);
+  x.request(7, seq++);
+  assert(lastForceIdr == 1 && get(fk1, 0x5b34) == 3);
+  auto *fk3 = x.prepare(7, seq);
+  put(fk3, 0x928, 3);
+  x.request(7, seq++);
+  assert(lastForceIdr == 0 && get(fk3, 0x5b34) == 1);
   driverLog.clear();
   request(5);
-  assert(driverLog.find("fydetab-venc: stopped frames=1 y_changed=0 y_major=0 idr=1 bytes=" +
-                        std::to_string(avc.size()) +
+  assert(driverLog.find("fydetab-venc: stopped frames=3 y_changed=0 y_major=0 idr=2 bytes=" +
+                        std::to_string(2 * avc.size() + pred.size()) +
                         " uv_changed=0 uv_nonzero=0\n") != std::string::npos);
   memset(pixels.data() + 1024, 128, 512);
   expectedInput = nullptr;

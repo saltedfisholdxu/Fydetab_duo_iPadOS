@@ -229,7 +229,9 @@ struct SampleWriter {
       if (bytes) copyNal(out + offset, annex, slices[i]);
       offset += bytes;
     }
-    put32(params + 0xf0, count);
+    // 21H461 H264H9 CollectSlicesSizes reads params+0xf0 as m_numCABACzeroWordToBeInserted
+    // (appending 3*val bytes of 00 00 03 to the final slice); slice count is terminated by 0.
+    put32(params + 0xf0, 0);
     return true;
   }
 };

@@ -58,21 +58,23 @@ struct Fixture {
   }
 
   // Read back only what the receiver can see through its descriptors.
-  Bytes read(Bytes &sets) const {
-    const unsigned bits = word(params, 0x98), n = word(params, 0xf0);
+  Bytes read(Bytes &sets, unsigned *sliceCount = nullptr) const {
+    const unsigned bits = word(params, 0x98);
     assert(bits && !(bits & 7) && bits / 8 <= header.size() && bits == word(record, 0x5528));
     sets.assign(header.begin(), header.begin() + bits / 8);
-    assert(n && n <= 31);
+    assert(word(params, 0xf0) == 0);  // m_numCABACzeroWordToBeInserted must be 0
     assert(std::all_of(params.begin() + 0xf4, params.begin() + 0x100, [](uint8_t b) { return !b; }));
-    unsigned bytes = 0;
-    for (unsigned i = 0; i <= n; ++i) {
-      const unsigned at = 0x180 + i * 0x220, size = word(params, at);
+    unsigned bytes = 0, n = 0;
+    for (; n <= 31; ++n) {
+      const unsigned at = 0x180 + n * 0x220, size = word(params, at);
       assert(params.at(at + 0x20c) == 0);
-      if (i == n) { assert(!size); break; }
-      assert(size > 4 && size <= out.size() - bytes);
+      if (!size) break;
+      assert(n < 31 && size > 4 && size <= out.size() - bytes);
       assert(!memcmp(out.data() + bytes, "\0\0\0\1", 4));
       bytes += size;
     }
+    assert(n && n <= 31);
+    if (sliceCount) *sliceCount = n;
     return Bytes(out.begin(), out.begin() + bytes);
   }
 };
@@ -86,8 +88,9 @@ static void sessions() {
   f.reject(false, pack({sps,pps,pred}));
   f.reject(true, pack({hidr}));
   assert(f.write(false, avc));
-  assert(f.read(sets) == pack({idr}) && sets == pack({sps,pps}));
-  assert(word(f.record, 0x5b34) == 3 && word(f.params, 0xf0) == 1);
+  unsigned slices = 0;
+  assert(f.read(sets, &slices) == pack({idr}) && sets == pack({sps,pps}));
+  assert(word(f.record, 0x5b34) == 3 && word(f.params, 0xf0) == 0 && slices == 1);
   assert(f.out[4 + idr.size()] == 0xaa && f.header[sets.size()] == 0xcc);
   f.reject(true, pack({hpred}));
   f.reject(false, pack({sps,idr}));
@@ -171,12 +174,13 @@ static void limits() {
   g.out.push_back(0);
   assert(g.write(true, multi));
   Bytes sets;
-  assert(word(g.params, 0xf0) == 31 && g.read(sets) == payload);
+  unsigned slices = 0;
+  assert(g.read(sets, &slices) == payload && slices == 31 && word(g.params, 0xf0) == 0);
   multi.insert(multi.end(), next.begin(), next.end());
   g.out.resize(payload.size() + next.size());
   g.reject(true, multi);
   assert(g.write(true, pack({hpred})));
-  assert(g.read(sets) == pack({hpred}) && word(g.params, 0xf0) == 1);
+  assert(g.read(sets, &slices) == pack({hpred}) && slices == 1 && word(g.params, 0xf0) == 0);
 }
 
 int main(int argc, char **argv) {
