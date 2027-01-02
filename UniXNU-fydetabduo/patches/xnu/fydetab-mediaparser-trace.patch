@@ -94,18 +94,29 @@
  #endif /* DEVELOPMENT || DEBUG */
 --- a/osfmk/kern/thread.c
 +++ b/osfmk/kern/thread.c
-@@ -2539,6 +2539,10 @@
- 		SENDING_NOTIFICATION__THIS_THREAD_IS_CONSUMING_TOO_MUCH_CPU();
- 	}
- }
-+
+@@ -2513,7 +2513,21 @@
 +#if DEVELOPMENT || DEBUG
 +extern void fydetab_cpu_burn_stack(task_t task, thread_t thread, const char *procname, int pid);
 +#endif
- 
- void __attribute__((noinline))
- SENDING_NOTIFICATION__THIS_THREAD_IS_CONSUMING_TOO_MUCH_CPU(void)
-@@ -2627,6 +2631,9 @@
++
+ static void
+ thread_cputime_callback(int warning, __unused const void *arg0, __unused const void *arg1)
+ {
+ 	if (warning == LEDGER_WARNING_ROSE_ABOVE) {
++#if (DEVELOPMENT || DEBUG) && defined(MACH_BSD)
++		{
++			task_t warn_task = current_task();
++			void *warn_bsd = get_bsdtask_info(warn_task);
++			if (warn_bsd != NULL) {
++				fydetab_cpu_burn_stack(warn_task, current_thread(),
++				    proc_name_address(warn_bsd), proc_selfpid());
++			}
++		}
++#endif
+ #if CONFIG_TELEMETRY
+ 		/*
+ 		 * This thread is in danger of violating the CPU usage monitor. Enable telemetry
+@@ -2627,6 +2641,9 @@
  	printf("  mabs limit: %llu; mabs period: %llu ns; last refill: %llu ns%s.\n",
  	    lei.lei_limit, lei.lei_refill_period, lei.lei_last_refill,
  	    (fatal ? " [fatal violation]" : ""));
@@ -130,12 +141,16 @@
  			printf("fydetab-bt: exit %s pid=%d signal=%d code=%d\n", p->p_name, proc_getpid(p),
 --- a/osfmk/kern/ipc_kobject.c
 +++ b/osfmk/kern/ipc_kobject.c
-@@ -731,7 +731,7 @@
+@@ -731,7 +731,11 @@
  				} else if (media_deny_logged < 16 &&
  				    (strcmp(pname, "mediaserverd") == 0 || strcmp(pname, "audiomxd") == 0 ||
  				     strcmp(pname, "tccd") == 0 || strcmp(pname, "mediaplaybackd") == 0 ||
 -				     strcmp(pname, "replayd") == 0)) {
-+				     strcmp(pname, "replayd") == 0 || strcmp(pname, "mediaparserd") == 0)) {
++				     strcmp(pname, "replayd") == 0 || strcmp(pname, "mediaparserd") == 0 ||
++				     strcmp(pname, "assetsd") == 0 || strcmp(pname, "photolibraryd") == 0 ||
++				     strcmp(pname, "MobileSlideShow") == 0 || strcmp(pname, "PhotosPicker") == 0 ||
++				     strcmp(pname, "PhotosFileProvid") == 0 || strcmp(pname, "VideoConversionS") == 0 ||
++				     strcmp(pname, "ImageConversionS") == 0)) {
  					media_deny_logged++;
  					log_it = true;
  				}

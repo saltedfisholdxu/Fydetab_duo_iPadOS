@@ -15,8 +15,11 @@ class MediaparserTrace(unittest.TestCase):
         self.assertLess(series.index("fydetab-photo-import.patch"), series.index(PATCH.name))
         text = PATCH.read_text()
         self.assertIn("fydetab_cpu_burn_stack(task, thread, procname, pid);", text)
+        self.assertIn("fydetab_cpu_burn_stack(warn_task, current_thread(),", text)
         self.assertIn("fydetab_capture_stack(p, SIGKILL);", text)
-        self.assertIn('strcmp(pname, "mediaparserd") == 0', text)
+        for name in ("mediaparserd", "assetsd", "photolibraryd", "MobileSlideShow",
+                     "PhotosPicker", "PhotosFileProvid", "VideoConversionS", "ImageConversionS"):
+            self.assertIn(f'strcmp(pname, "{name}") == 0', text)
 
     def test_cpu_burn_sampler_privacy_and_bounds(self):
         text = PATCH.read_text()
