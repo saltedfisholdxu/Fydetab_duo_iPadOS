@@ -120,6 +120,19 @@ text_fixups = [
   "dyld_shared_cache_arm64.03,2939f40,16008052,1f2003d5",
   "dyld_shared_cache_arm64.03,2939f84,08456839,28008052",
   "dyld_shared_cache_arm64.03,271f7e4,08456839,28008052",
+  # 21H461 MediaToolbox PartialSampleTable (4 KiB page parity + backward-retry infinite loop):
+  # Fydetab XNU runs 4 KiB pages (_vm_page_size=4096) vs real J120 iPad Pro 16 KiB pages.
+  # _FigSampleCursorServer_SetSampleCursorProperties allocates maximumStoragePages * _vm_page_size
+  # (default 1 -> 4096 B on Fydetab vs 16384 B on J120). VFR screen recordings use 280-336 B/frame,
+  # fitting only 9-10 frames (< 15) in 4 KiB; backward StepInDecodeOrder(-15) in
+  # _FigPartialSampleTableBuildFromFigSampleCursorAndWriteToBlockBuffer then misses orig_cursor and
+  # enters a latent Apple infinite loop (retry clears maxBackward [sp,#0xb0] but leaves direction
+  # [sp,#0xb8] = -1, burning 100% user CPU in mediaparserd for 122s and triggering 10s SIGKILL in
+  # mediaplaybackd on Photos playback, post-record trim, and Safari PhotoPicker export).
+  #   1. VA 0x1980b5c54 (maximumStoragePages default): mov w2, #0x1 -> mov w2, #0x4 (4*4096 = 16384 B)
+  #   2. VA 0x19829ce4c (retry block): str xzr, [sp, #0xb0] -> str wzr, [sp, #0xb8] (direction=0 -> single-frame exit)
+  "dyld_shared_cache_arm64.07,37edc54,22008052,82008052",
+  "dyld_shared_cache_arm64.07,39d4e4c,ff5b00f9,ffbb00b9",
 ]
 
 # Phase 3 default boot arguments (under 1000-byte limit):

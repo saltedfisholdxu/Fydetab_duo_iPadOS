@@ -169,6 +169,7 @@ if any(marker not in kernel for marker in (b"fydetab-venc: AVE2 ready", b"AppleA
                                           b"videocodecd,mediaserverd,replayd",
                                           b"fydetab-venc: frame=", b"fydetab-venc: job failed",
                                           b"fydetab: capture-exit ", b"fydetab: capture-stack ",
+                                          b"fydetab: cpu-burn ", b"fydetab: playback-kill ",
                                           b"fydetab: photo proc=", b"op=exec kind=none", b"op=%s kind=%s err=%d",
                                           b"fydetab: profile bt=%u trace=%u venc=%u")):
     raise SystemExit("FATAL [Gate 1b]: missing RKVENC0, AVE2 service/grant or capture diagnostics")
@@ -248,6 +249,14 @@ with tempfile.TemporaryDirectory() as td:
                     and row.split(",")[1] in {"271f7e4", "2930090", "2939f40", "2939f84"})
     if qc_got != qc_want:
         raise SystemExit(f"FATAL [Gate 3]: inconsistent QuartzCore GPU clone fixups: {qc_got!r}")
+    mt_want = [
+        "dyld_shared_cache_arm64.07,37edc54,22008052,82008052",
+        "dyld_shared_cache_arm64.07,39d4e4c,ff5b00f9,ffbb00b9",
+    ]
+    mt_got = sorted(row for row in fixups if row.startswith("dyld_shared_cache_arm64.07,")
+                    and row.split(",")[1] in {"37edc54", "39d4e4c"})
+    if mt_got != mt_want:
+        raise SystemExit(f"FATAL [Gate 3]: inconsistent MediaToolbox PartialSampleTable fixups: {mt_got!r}")
     print(f"  [PASS Gate 3] ADT text-fixups match board.toml ({len(fixups)} records)")
     seed_magic = open(data_ramdisk, "rb").read(8)
     if seed_magic == b"DBRDISK1":

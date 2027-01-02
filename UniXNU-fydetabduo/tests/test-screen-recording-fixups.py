@@ -20,6 +20,11 @@ EXPECTED_FIXUPS = {
     0x271f7e4: ("08456839", "28008052"),  # CA::OGL::MetalContext::copy_surface
 }
 
+EXPECTED_MEDIATOOLBOX_FIXUPS = {
+    0x37edc54: ("22008052", "82008052"),  # maximumStoragePages default 1 -> 4 (4*4096 = 16384 B parity with J120)
+    0x39d4e4c: ("ff5b00f9", "ffbb00b9"),  # PartialSampleTable retry: clear direction [sp,#0xb8] to prevent infinite loop
+}
+
 
 class ScreenRecordingFixups(unittest.TestCase):
     def test_board_toml_quartzcore_fixups_and_limits(self):
@@ -47,6 +52,23 @@ class ScreenRecordingFixups(unittest.TestCase):
                     f.seek(off)
                     got = f.read(4).hex()
                     self.assertEqual(got, orig_hex, f"DSC03 mismatch at {off:#x}")
+
+        mt_found = {}
+        for row in fixups:
+            parts = row.split(",")
+            if len(parts) == 4 and parts[0] == "dyld_shared_cache_arm64.07":
+                off = int(parts[1], 16)
+                if off in EXPECTED_MEDIATOOLBOX_FIXUPS:
+                    mt_found[off] = (parts[2].lower(), parts[3].lower())
+        self.assertEqual(mt_found, EXPECTED_MEDIATOOLBOX_FIXUPS)
+
+        dsc07 = os.environ.get("FYDETAB_DSC07")
+        if dsc07 and Path(dsc07).is_file():
+            with open(dsc07, "rb") as f:
+                for off, (orig_hex, _) in EXPECTED_MEDIATOOLBOX_FIXUPS.items():
+                    f.seek(off)
+                    got = f.read(4).hex()
+                    self.assertEqual(got, orig_hex, f"DSC07 mismatch at {off:#x}")
 
     def test_ave2_sandbox_grant_property(self):
         text = AVE2_CPP.read_text()
